@@ -366,8 +366,18 @@ static void emit_cqo(McBuf *b) {
     mc_buf_push_u8(b, 0x99);
 }
 
+static void emit_cdq(McBuf *b) {
+    mc_buf_push_u8(b, 0x99);
+}
+
 static void emit_div_r64(McBuf *b, X64Reg src, bool is_signed) {
     emit_rex_w(b, X64_RAX, src);
+    mc_buf_push_u8(b, 0xF7);
+    mc_buf_push_u8(b, modrm_byte(3, is_signed ? 7 : 6, (uint8_t)src));
+}
+
+static void emit_div_r32(McBuf *b, X64Reg src, bool is_signed) {
+    emit_rex_opt(b, false, X64_RAX, src);
     mc_buf_push_u8(b, 0xF7);
     mc_buf_push_u8(b, modrm_byte(3, is_signed ? 7 : 6, (uint8_t)src));
 }
@@ -988,6 +998,9 @@ typedef struct {
     size_t  frame_size;
     size_t  save_area;
     size_t  xmm_save_area;
+    bool    omit_frame_pointer;
+    bool    rsp_only;
+    size_t  rsp_sub;
 } McFrameLayout;
 
 typedef struct {
@@ -1034,7 +1047,8 @@ static bool mc_is_coalesceable_producer(IROp op) {
     return op == IR_MOV || op == IR_ADD || op == IR_SUB ||
            op == IR_AND || op == IR_OR || op == IR_XOR ||
            op == IR_MUL || op == IR_SHL || op == IR_SHR ||
-           op == IR_NEG || op == IR_BITNOT || op == IR_LOAD;
+           op == IR_NEG || op == IR_BITNOT || op == IR_LOAD ||
+           op == IR_CAST;
 }
 
 static bool mc_is_chainable_alu(IROp op) {
@@ -1147,13 +1161,17 @@ static void mc_analyze_func(const IRFunc *f, McFuncAnalysis *fa) {
                         (size_t)target.as.local_id < f->local_count &&
                         f->local_sizes[target.as.local_id] <= 8) {
                         IRType lt = f->local_types[target.as.local_id];
-                        if (in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(lt) ||
-                            ir_type_size(lt) == 8) {
+                        if ((in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(lt) ||
+                             ir_type_size(lt) == 8) &&
+                            (in->op != IR_CAST || (ir_type_size(in->type) == ir_type_size(lt) &&
+                             is_float_type(in->type) == is_float_type(lt)))) {
                             dst_ok = true;
                         }
                     } else if (target.kind == OP_TEMP && target.as.temp_id != tid) {
-                        if (in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(target.type) ||
-                            ir_type_size(target.type) == 8) {
+                        if ((in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(target.type) ||
+                             ir_type_size(target.type) == 8) &&
+                            (in->op != IR_CAST || (ir_type_size(in->type) == ir_type_size(target.type) &&
+                             is_float_type(in->type) == is_float_type(target.type)))) {
                             dst_ok = true;
                         }
                     }
@@ -1208,6 +1226,17 @@ static void mc_free_func_analysis(McFuncAnalysis *fa) {
     memset(fa, 0, sizeof(*fa));
 }
 
+static const IRFunc *mc_find_internal_func(const IRModule *mod, const char *name) {
+    if (!mod || !name) return NULL;
+    for (size_t i = 0; i < mod->func_count; i++) {
+        const IRFunc *fn = &mod->funcs[i];
+        if (!fn->is_extern && fn->name && strcmp(fn->name, name) == 0) {
+            return fn;
+        }
+    }
+    return NULL;
+}
+
 static bool mc_is_intrinsic_call(const IRInstr *in) {
     if (!in || in->op != IR_CALL || !in->call_name) return false;
     const char *nm = in->call_name;
@@ -1231,7 +1260,177 @@ static bool mc_is_intrinsic_call(const IRInstr *in) {
     return false;
 }
 
+static int mc_op_var_id(const IROperand *op, size_t n_locals, size_t n_temps) {
+    if (op->kind == OP_LOCAL && op->as.local_id >= 0 && (size_t)op->as.local_id < n_locals) {
+        return op->as.local_id;
+    }
+    if (op->kind == OP_TEMP && op->as.temp_id >= 0 && (size_t)op->as.temp_id < n_temps) {
+        return (int)(n_locals + (size_t)op->as.temp_id);
+    }
+    return -1;
+}
+
+static void mc_compute_call_liveness(const IRFunc *f, const McFuncAnalysis *fa,
+                                     bool *local_live_across_call,
+                                     bool *temp_live_across_call) {
+    size_t n_locals = f->local_count;
+    size_t n_temps = f->next_temp_id > 0 ? (size_t)f->next_temp_id : 0;
+    size_t n_vars = n_locals + n_temps;
+    size_t n_ins = f->instr_count;
+    if (n_vars == 0 || n_ins == 0) return;
+
+    if (n_vars > 4096) {
+        for (size_t i = 0; i < n_locals; i++) local_live_across_call[i] = true;
+        for (size_t i = 0; i < n_temps; i++) temp_live_across_call[i] = true;
+        return;
+    }
+
+    size_t words = (n_vars + 63) / 64;
+    int max_lbl = f->next_label_id > 0 ? f->next_label_id : 1;
+    uint64_t *live_in = (uint64_t *)calloc(n_ins * words, sizeof(uint64_t));
+    uint64_t *tmp_out = (uint64_t *)malloc(words * sizeof(uint64_t));
+    uint64_t *tmp_in  = (uint64_t *)malloc(words * sizeof(uint64_t));
+    int *lbl_instr    = (int *)malloc((size_t)max_lbl * sizeof(int));
+    if (!live_in || !tmp_out || !tmp_in || !lbl_instr) {
+        free(live_in);
+        free(tmp_out);
+        free(tmp_in);
+        free(lbl_instr);
+        for (size_t i = 0; i < n_locals; i++) local_live_across_call[i] = true;
+        for (size_t i = 0; i < n_temps; i++) temp_live_across_call[i] = true;
+        return;
+    }
+
+    for (int li = 0; li < max_lbl; li++) lbl_instr[li] = -1;
+    for (size_t i = 0; i < n_ins; i++) {
+        const IRInstr *in = &f->instrs[i];
+        if (!in->dead && in->op == IR_LABEL && in->dst.kind == OP_LABEL &&
+            in->dst.as.label_id >= 0 && in->dst.as.label_id < max_lbl) {
+            lbl_instr[in->dst.as.label_id] = (int)i;
+        }
+    }
+
+    bool changed = true;
+    int max_iters = 64;
+    while (changed && max_iters-- > 0) {
+        changed = false;
+        for (size_t rev = n_ins; rev > 0; rev--) {
+            size_t i = rev - 1;
+            const IRInstr *in = &f->instrs[i];
+            if (in->dead || (fa && fa->skip_instr && fa->skip_instr[i])) {
+                if (i + 1 < n_ins) {
+                    memcpy(tmp_in, &live_in[(i + 1) * words], words * sizeof(uint64_t));
+                } else {
+                    memset(tmp_in, 0, words * sizeof(uint64_t));
+                }
+            } else {
+                if (in->op == IR_RET) {
+                    memset(tmp_out, 0, words * sizeof(uint64_t));
+                } else if (in->op == IR_JMP) {
+                    memset(tmp_out, 0, words * sizeof(uint64_t));
+                    if (in->dst.kind == OP_LABEL && in->dst.as.label_id >= 0 &&
+                        in->dst.as.label_id < max_lbl && lbl_instr[in->dst.as.label_id] >= 0) {
+                        size_t tgt = (size_t)lbl_instr[in->dst.as.label_id];
+                        memcpy(tmp_out, &live_in[tgt * words], words * sizeof(uint64_t));
+                    }
+                } else if (in->op == IR_JZ || in->op == IR_JNZ) {
+                    if (i + 1 < n_ins) {
+                        memcpy(tmp_out, &live_in[(i + 1) * words], words * sizeof(uint64_t));
+                    } else {
+                        memset(tmp_out, 0, words * sizeof(uint64_t));
+                    }
+                    if (in->dst.kind == OP_LABEL && in->dst.as.label_id >= 0 &&
+                        in->dst.as.label_id < max_lbl && lbl_instr[in->dst.as.label_id] >= 0) {
+                        size_t tgt = (size_t)lbl_instr[in->dst.as.label_id];
+                        for (size_t w = 0; w < words; w++) {
+                            tmp_out[w] |= live_in[tgt * words + w];
+                        }
+                    }
+                } else {
+                    if (i + 1 < n_ins) {
+                        memcpy(tmp_out, &live_in[(i + 1) * words], words * sizeof(uint64_t));
+                    } else {
+                        memset(tmp_out, 0, words * sizeof(uint64_t));
+                    }
+                }
+
+                memcpy(tmp_in, tmp_out, words * sizeof(uint64_t));
+                const IROperand *edst = (fa && fa->eff_dst) ? &fa->eff_dst[i] : &in->dst;
+                if (in->op != IR_STORE && in->op != IR_JMP && in->op != IR_JZ &&
+                    in->op != IR_JNZ && in->op != IR_LABEL && in->op != IR_RET &&
+                    in->op != IR_NOP && in->op != IR_ASM) {
+                    int vid = mc_op_var_id(edst, n_locals, n_temps);
+                    if (vid >= 0) {
+                        tmp_in[(size_t)vid >> 6] &= ~(1ULL << ((size_t)vid & 63));
+                    }
+                }
+
+                const IROperand *esrc1 = (fa && fa->eff_src1) ? &fa->eff_src1[i] : &in->src1;
+                int u1 = mc_op_var_id(esrc1, n_locals, n_temps);
+                if (u1 >= 0) tmp_in[(size_t)u1 >> 6] |= (1ULL << ((size_t)u1 & 63));
+                int u2 = mc_op_var_id(&in->src2, n_locals, n_temps);
+                if (u2 >= 0) tmp_in[(size_t)u2 >> 6] |= (1ULL << ((size_t)u2 & 63));
+                if (in->op == IR_STORE) {
+                    int ud = mc_op_var_id(&in->dst, n_locals, n_temps);
+                    if (ud >= 0) tmp_in[(size_t)ud >> 6] |= (1ULL << ((size_t)ud & 63));
+                }
+                for (size_t ak = 0; ak < in->arg_count; ak++) {
+                    int ua = mc_op_var_id(&in->args[ak], n_locals, n_temps);
+                    if (ua >= 0) tmp_in[(size_t)ua >> 6] |= (1ULL << ((size_t)ua & 63));
+                }
+            }
+            if (memcmp(&live_in[i * words], tmp_in, words * sizeof(uint64_t)) != 0) {
+                memcpy(&live_in[i * words], tmp_in, words * sizeof(uint64_t));
+                changed = true;
+            }
+        }
+    }
+
+    if (changed) {
+        for (size_t i = 0; i < n_locals; i++) local_live_across_call[i] = true;
+        for (size_t i = 0; i < n_temps; i++) temp_live_across_call[i] = true;
+    } else {
+        for (size_t i = 0; i < n_ins; i++) {
+            const IRInstr *in = &f->instrs[i];
+            if (in->dead || (fa && fa->skip_instr && fa->skip_instr[i])) continue;
+            if (in->op == IR_CALL && !mc_is_intrinsic_call(in)) {
+                if (i + 1 >= n_ins) continue;
+                const uint64_t *lout = &live_in[(i + 1) * words];
+                const IROperand *edst = (fa && fa->eff_dst) ? &fa->eff_dst[i] : &in->dst;
+                int def_vid = mc_op_var_id(edst, n_locals, n_temps);
+                for (size_t w = 0; w < words; w++) {
+                    uint64_t bits = lout[w];
+                    if (def_vid >= 0 && ((size_t)def_vid >> 6) == w) {
+                        bits &= ~(1ULL << ((size_t)def_vid & 63));
+                    }
+                    while (bits) {
+                        unsigned long bit = 0;
+                        uint64_t lsb = bits & (~bits + 1ULL);
+                        uint64_t tmp = lsb;
+                        while (tmp > 1ULL) { tmp >>= 1; bit++; }
+                        size_t vid = (w << 6) + (size_t)bit;
+                        if (vid < n_locals) {
+                            local_live_across_call[vid] = true;
+                        } else if (vid - n_locals < n_temps) {
+                            temp_live_across_call[vid - n_locals] = true;
+                        }
+                        bits &= ~lsb;
+                    }
+                }
+            }
+        }
+    }
+
+    free(live_in);
+    free(tmp_out);
+    free(tmp_in);
+    free(lbl_instr);
+}
+
 static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McFuncAnalysis *fa, bool is_win64) {
+    static const X64Reg leaf_pool[9] = {
+        X64_R10, X64_R11, X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15, X64_RSI, X64_RDI
+    };
     static const X64Reg callee_pool[7] = {
         X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15, X64_RSI, X64_RDI
     };
@@ -1239,14 +1438,27 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
     fl->used_xmm_callee_count = 0;
 
     bool is_leaf = true;
+    bool has_asm = false;
+    size_t max_int_call_args = 0;
     for (size_t ii = 0; ii < f->instr_count; ii++) {
         const IRInstr *in = &f->instrs[ii];
-        if (!in->dead && in->op == IR_CALL && !mc_is_intrinsic_call(in)) {
+        if (in->dead) continue;
+        if (in->op == IR_ASM) has_asm = true;
+        if (in->op == IR_CALL && !mc_is_intrinsic_call(in)) {
             is_leaf = false;
-            break;
+            if (is_win64) {
+                if (in->arg_count > max_int_call_args) max_int_call_args = in->arg_count;
+            } else {
+                size_t ic = 0;
+                for (size_t ak = 0; ak < in->arg_count; ak++) {
+                    if (!is_float_type(in->args[ak].type) && in->args[ak].kind != OP_IMM_FLOAT) ic++;
+                }
+                if (ic > max_int_call_args) max_int_call_args = ic;
+            }
         }
     }
-    size_t pool_limit = (is_win64 && is_leaf) ? 7 : 5;
+    const X64Reg *gpr_pool = is_leaf ? leaf_pool : callee_pool;
+    size_t pool_limit = is_leaf ? (is_win64 ? 9 : 7) : (is_win64 ? 7 : 5);
 
     size_t n_locals = f->local_count;
     size_t n_temps = f->next_temp_id > 0 ? (size_t)f->next_temp_id : 0;
@@ -1268,7 +1480,7 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
     int *temp_score = n_temps ? (int *)calloc(n_temps, sizeof(int)) : NULL;
     bool *temp_is_float = n_temps ? (bool *)calloc(n_temps, sizeof(bool)) : NULL;
     bool *temp_is_int = n_temps ? (bool *)calloc(n_temps, sizeof(bool)) : NULL;
-    bool *in_loop = f->instr_count ? (bool *)calloc(f->instr_count, sizeof(bool)) : NULL;
+    int *loop_depth = f->instr_count ? (int *)calloc(f->instr_count, sizeof(int)) : NULL;
 
     for (size_t li = 0; li < n_locals; li++) {
         if (f->local_sizes[li] > 8) {
@@ -1294,7 +1506,7 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
             int target_ii = lbl_idx[in->dst.as.label_id];
             if (target_ii >= 0 && (size_t)target_ii <= ii) {
                 for (size_t k = (size_t)target_ii; k <= ii; k++) {
-                    in_loop[k] = true;
+                    loop_depth[k]++;
                 }
             }
         }
@@ -1320,7 +1532,9 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
             }
         }
 
-        int w = (in_loop && in_loop[ii]) ? 4 : 1;
+        int ld = loop_depth ? loop_depth[ii] : 0;
+        if (ld > 7) ld = 7;
+        int w = 1 << (ld * 3);
         const IROperand *ops[3] = { &in->dst, &in->src1, &in->src2 };
         for (int oi = 0; oi < 3; oi++) {
             const IROperand *op = ops[oi];
@@ -1394,31 +1608,196 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
                 }
             }
         }
-        if (cand_count > 1) {
-            qsort(cands, cand_count, sizeof(RegCand), cmp_reg_cand_desc);
-        }
-        size_t assign_n = cand_count < pool_limit ? cand_count : pool_limit;
-        for (size_t i = 0; i < assign_n; i++) {
-            X64Reg r = callee_pool[i];
-            fl->used_callee[fl->used_callee_count++] = r;
-            if (cands[i].is_local) {
-                fl->local_reg[cands[i].id] = (int)r;
-            } else {
-                fl->temp_reg[cands[i].id] = (int)r;
+        if (is_leaf) {
+            if (cand_count > 1) {
+                qsort(cands, cand_count, sizeof(RegCand), cmp_reg_cand_desc);
             }
+            size_t assign_n = cand_count < pool_limit ? cand_count : pool_limit;
+            for (size_t i = 0; i < assign_n; i++) {
+                X64Reg r = gpr_pool[i];
+                if (r != X64_R10 && r != X64_R11) {
+                    fl->used_callee[fl->used_callee_count++] = r;
+                }
+                if (cands[i].is_local) {
+                    fl->local_reg[cands[i].id] = (int)r;
+                } else {
+                    fl->temp_reg[cands[i].id] = (int)r;
+                }
+            }
+        } else {
+            bool *local_live = n_locals ? (bool *)calloc(n_locals, sizeof(bool)) : NULL;
+            bool *temp_live = n_temps ? (bool *)calloc(n_temps, sizeof(bool)) : NULL;
+            mc_compute_call_liveness(f, fa, local_live, temp_live);
+
+            RegCand *live_cands = (RegCand *)malloc((cand_count > 0 ? cand_count : 1) * sizeof(RegCand));
+            RegCand *nonlive_cands = (RegCand *)malloc((cand_count > 0 ? cand_count : 1) * sizeof(RegCand));
+            size_t live_n = 0, nonlive_n = 0;
+            for (size_t i = 0; i < cand_count; i++) {
+                bool is_live = cands[i].is_local
+                    ? (local_live && local_live[cands[i].id])
+                    : (temp_live && temp_live[cands[i].id]);
+                if (is_live) live_cands[live_n++] = cands[i];
+                else nonlive_cands[nonlive_n++] = cands[i];
+            }
+            if (live_n > 1) qsort(live_cands, live_n, sizeof(RegCand), cmp_reg_cand_desc);
+            if (nonlive_n > 1) qsort(nonlive_cands, nonlive_n, sizeof(RegCand), cmp_reg_cand_desc);
+
+            X64Reg vol_pool[4];
+            size_t vol_limit = 0;
+            if (!has_asm) {
+                vol_pool[vol_limit++] = X64_R10;
+                vol_pool[vol_limit++] = X64_R11;
+                if (is_win64) {
+                    if (max_int_call_args < 3 && f->param_count < 3) vol_pool[vol_limit++] = X64_R8;
+                    if (max_int_call_args < 4 && f->param_count < 4) vol_pool[vol_limit++] = X64_R9;
+                } else {
+                    size_t int_p = 0;
+                    for (size_t pi = 0; pi < f->param_count && pi < n_locals; pi++) {
+                        if (!is_float_type(f->local_types[pi])) int_p++;
+                    }
+                    if (max_int_call_args < 5 && int_p < 5) vol_pool[vol_limit++] = X64_R8;
+                    if (max_int_call_args < 6 && int_p < 6) vol_pool[vol_limit++] = X64_R9;
+                }
+            }
+
+            /* Tek temel blok icindeki tek-tanimli temp'ler volatile register'lari paylasabilir */
+            int *t_def_idx = n_temps ? (int *)malloc(n_temps * sizeof(int)) : NULL;
+            int *t_use_idx = n_temps ? (int *)malloc(n_temps * sizeof(int)) : NULL;
+            bool *t_local_bb = n_temps ? (bool *)calloc(n_temps, sizeof(bool)) : NULL;
+            if (t_def_idx && t_use_idx && t_local_bb) {
+                for (size_t ti = 0; ti < n_temps; ti++) { t_def_idx[ti] = -1; t_use_idx[ti] = -1; }
+                for (size_t ii = 0; ii < f->instr_count; ii++) {
+                    const IRInstr *in = &f->instrs[ii];
+                    if (in->dead || (fa && fa->skip_instr && fa->skip_instr[ii])) continue;
+                    const IROperand *edst = (fa && fa->eff_dst) ? &fa->eff_dst[ii] : &in->dst;
+                    if (in->op != IR_STORE && edst->kind == OP_TEMP && edst->as.temp_id >= 0 &&
+                        (size_t)edst->as.temp_id < n_temps) {
+                        int tid = edst->as.temp_id;
+                        if (t_def_idx[tid] == -1) t_def_idx[tid] = (int)ii;
+                        else t_def_idx[tid] = -2;
+                    }
+                    const IROperand *esrc1 = (fa && fa->eff_src1) ? &fa->eff_src1[ii] : &in->src1;
+                    const IROperand *uops[3] = { esrc1, &in->src2, (in->op == IR_STORE) ? &in->dst : NULL };
+                    for (int ui = 0; ui < 3; ui++) {
+                        if (uops[ui] && uops[ui]->kind == OP_TEMP && uops[ui]->as.temp_id >= 0 &&
+                            (size_t)uops[ui]->as.temp_id < n_temps) {
+                            int tid = uops[ui]->as.temp_id;
+                            if (t_use_idx[tid] == -1) t_use_idx[tid] = (int)ii;
+                            else t_use_idx[tid] = -2;
+                        }
+                    }
+                    for (size_t ak = 0; ak < in->arg_count; ak++) {
+                        if (in->args[ak].kind == OP_TEMP && in->args[ak].as.temp_id >= 0 &&
+                            (size_t)in->args[ak].as.temp_id < n_temps) {
+                            int tid = in->args[ak].as.temp_id;
+                            if (t_use_idx[tid] == -1) t_use_idx[tid] = (int)ii;
+                            else t_use_idx[tid] = -2;
+                        }
+                    }
+                }
+                for (size_t ti = 0; ti < n_temps; ti++) {
+                    if (t_def_idx[ti] >= 0 && t_use_idx[ti] > t_def_idx[ti]) {
+                        bool same_bb = true;
+                        for (int k = t_def_idx[ti] + 1; k <= t_use_idx[ti]; k++) {
+                            const IRInstr *kin = &f->instrs[k];
+                            if (kin->dead) continue;
+                            if (kin->op == IR_LABEL || kin->op == IR_JMP ||
+                                kin->op == IR_JZ || kin->op == IR_JNZ || kin->op == IR_RET) {
+                                same_bb = false;
+                                break;
+                            }
+                        }
+                        t_local_bb[ti] = same_bb;
+                    }
+                }
+            }
+
+            bool vol_exclusive[4] = {false, false, false, false};
+            int vol_iv_start[4][64];
+            int vol_iv_end[4][64];
+            size_t vol_iv_cnt[4] = {0, 0, 0, 0};
+            bool *nonlive_assigned = (bool *)calloc(nonlive_n > 0 ? nonlive_n : 1, sizeof(bool));
+
+            for (size_t i = 0; i < nonlive_n; i++) {
+                bool is_bb_temp = !nonlive_cands[i].is_local && t_local_bb &&
+                                  t_local_bb[nonlive_cands[i].id];
+                int s_idx = is_bb_temp ? t_def_idx[nonlive_cands[i].id] : 0;
+                int e_idx = is_bb_temp ? t_use_idx[nonlive_cands[i].id] : 0;
+                for (size_t vi = 0; vi < vol_limit; vi++) {
+                    if (vol_exclusive[vi]) continue;
+                    if (!is_bb_temp) {
+                        if (vol_iv_cnt[vi] > 0) continue;
+                        vol_exclusive[vi] = true;
+                    } else {
+                        if (vol_iv_cnt[vi] >= 64) continue;
+                        bool conflict = false;
+                        for (size_t iv = 0; iv < vol_iv_cnt[vi]; iv++) {
+                            if (s_idx < vol_iv_end[vi][iv] && vol_iv_start[vi][iv] < e_idx) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        if (conflict) continue;
+                        vol_iv_start[vi][vol_iv_cnt[vi]] = s_idx;
+                        vol_iv_end[vi][vol_iv_cnt[vi]] = e_idx;
+                        vol_iv_cnt[vi]++;
+                    }
+                    X64Reg r = vol_pool[vi];
+                    if (nonlive_cands[i].is_local) fl->local_reg[nonlive_cands[i].id] = (int)r;
+                    else fl->temp_reg[nonlive_cands[i].id] = (int)r;
+                    nonlive_assigned[i] = true;
+                    break;
+                }
+            }
+
+            size_t callee_used = live_n < pool_limit ? live_n : pool_limit;
+            for (size_t i = 0; i < callee_used; i++) {
+                X64Reg r = callee_pool[i];
+                fl->used_callee[fl->used_callee_count++] = r;
+                if (live_cands[i].is_local) fl->local_reg[live_cands[i].id] = (int)r;
+                else fl->temp_reg[live_cands[i].id] = (int)r;
+            }
+
+            for (size_t i = 0; i < nonlive_n && callee_used < pool_limit; i++) {
+                if (nonlive_assigned && nonlive_assigned[i]) continue;
+                X64Reg r = callee_pool[callee_used++];
+                fl->used_callee[fl->used_callee_count++] = r;
+                if (nonlive_cands[i].is_local) fl->local_reg[nonlive_cands[i].id] = (int)r;
+                else fl->temp_reg[nonlive_cands[i].id] = (int)r;
+            }
+
+            free(nonlive_assigned);
+            free(t_def_idx);
+            free(t_use_idx);
+            free(t_local_bb);
+
+            free(live_cands);
+            free(nonlive_cands);
+            free(local_live);
+            free(temp_live);
         }
 
         /* XMM register allocation */
-        static const uint8_t win64_leaf_xmm[6] = { 4, 5, 6, 7, 8, 9 };
-        static const uint8_t win64_call_xmm[4] = { 6, 7, 8, 9 };
-        static const uint8_t sysv_leaf_xmm[8]  = { 4, 5, 6, 7, 8, 9, 10, 11 };
-        static const uint8_t sysv_leaf_hi[4]   = { 8, 9, 10, 11 };
+        static const uint8_t win64_leaf_xmm_lo[8] = { 2, 3, 4, 5, 6, 7, 8, 9 };
+        static const uint8_t win64_leaf_xmm[6]    = { 4, 5, 6, 7, 8, 9 };
+        static const uint8_t win64_call_xmm[4]    = { 6, 7, 8, 9 };
+        static const uint8_t sysv_leaf_xmm[8]     = { 4, 5, 6, 7, 8, 9, 10, 11 };
+        static const uint8_t sysv_leaf_hi[4]      = { 8, 9, 10, 11 };
         const uint8_t *xmm_pool = NULL;
         size_t xmm_limit = 0;
         if (is_win64) {
             if (is_leaf) {
-                xmm_pool = win64_leaf_xmm;
-                xmm_limit = 6;
+                size_t sse_p = 0;
+                for (size_t pi = 0; pi < f->param_count && pi < n_locals && pi < 4; pi++) {
+                    if (is_float_type(f->local_types[pi])) sse_p++;
+                }
+                if (sse_p <= 2) {
+                    xmm_pool = win64_leaf_xmm_lo;
+                    xmm_limit = 8;
+                } else {
+                    xmm_pool = win64_leaf_xmm;
+                    xmm_limit = 6;
+                }
             } else {
                 xmm_pool = win64_call_xmm;
                 xmm_limit = 4;
@@ -1460,7 +1839,7 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
     free(temp_score);
     free(temp_is_float);
     free(temp_is_int);
-    free(in_loop);
+    free(loop_depth);
 }
 
 static int mc_get_op_reg(const IROperand *op, const IRFunc *f, const McFrameLayout *fl) {
@@ -2050,6 +2429,20 @@ static void mc_emit_float_binop(McObject *obj, uint8_t sse_op, bool commutative,
 }
 
 static void mc_emit_epilogue(McBuf *b, const McFrameLayout *fl) {
+    if (fl->omit_frame_pointer) {
+        emit_ret(b);
+        return;
+    }
+    if (fl->rsp_only) {
+        if (fl->rsp_sub > 0) {
+            emit_alu_r64_imm32(b, 0, X64_RSP, (int32_t)fl->rsp_sub);
+        }
+        for (size_t i = fl->used_callee_count; i > 0; i--) {
+            emit_pop(b, fl->used_callee[i - 1]);
+        }
+        emit_ret(b);
+        return;
+    }
     for (size_t xi = fl->used_xmm_callee_count; xi > 0; xi--) {
         int32_t xoff = -(int32_t)(fl->save_area + xi * 16);
         emit_movdqu_load_disp(b, fl->used_xmm_callee[xi - 1], X64_RBP, xoff);
@@ -2069,6 +2462,238 @@ static void mc_emit_epilogue(McBuf *b, const McFrameLayout *fl) {
 /* =========================================================================
  * IR -> Makine Kodu Derleyici
  * ========================================================================= */
+
+static IROperand mc_remap_op(IROperand op, size_t local_base, int temp_base, int label_base) {
+    if (op.kind == OP_LOCAL && op.as.local_id >= 0) {
+        op.as.local_id += (int)local_base;
+    } else if (op.kind == OP_TEMP && op.as.temp_id >= 0) {
+        op.as.temp_id += temp_base;
+    } else if (op.kind == OP_LABEL && op.as.label_id >= 0) {
+        op.as.label_id += label_base;
+    }
+    return op;
+}
+
+static void mc_free_ir_func_clone(IRFunc *f) {
+    if (!f) return;
+    free(f->name);
+    free(f->local_sizes);
+    free(f->local_offsets);
+    free(f->local_types);
+    for (size_t i = 0; i < f->instr_count; i++) {
+        free(f->instrs[i].call_name);
+        free(f->instrs[i].args);
+        free(f->instrs[i].asm_text);
+    }
+    free(f->instrs);
+    memset(f, 0, sizeof(*f));
+}
+
+static bool mc_clone_ir_func(const IRFunc *src, IRFunc *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->name = src->name ? mc_strdup(src->name) : NULL;
+    dst->return_type = src->return_type;
+    dst->param_count = src->param_count;
+    dst->local_count = src->local_count;
+    dst->local_cap = src->local_count;
+    dst->next_temp_id = src->next_temp_id;
+    dst->next_label_id = src->next_label_id;
+    dst->is_extern = src->is_extern;
+    dst->is_inline = src->is_inline;
+    dst->is_export = src->is_export;
+
+    if (src->local_count > 0) {
+        dst->local_sizes = (size_t *)malloc(src->local_count * sizeof(size_t));
+        dst->local_offsets = (size_t *)malloc(src->local_count * sizeof(size_t));
+        dst->local_types = (IRType *)malloc(src->local_count * sizeof(IRType));
+        if (!dst->local_sizes || !dst->local_offsets || !dst->local_types) {
+            mc_free_ir_func_clone(dst);
+            return false;
+        }
+        memcpy(dst->local_sizes, src->local_sizes, src->local_count * sizeof(size_t));
+        memcpy(dst->local_offsets, src->local_offsets, src->local_count * sizeof(size_t));
+        memcpy(dst->local_types, src->local_types, src->local_count * sizeof(IRType));
+    }
+
+    dst->instr_count = src->instr_count;
+    dst->instr_cap = src->instr_count;
+    if (src->instr_count > 0) {
+        dst->instrs = (IRInstr *)calloc(src->instr_count, sizeof(IRInstr));
+        if (!dst->instrs) {
+            mc_free_ir_func_clone(dst);
+            return false;
+        }
+        for (size_t i = 0; i < src->instr_count; i++) {
+            dst->instrs[i] = src->instrs[i];
+            dst->instrs[i].call_name = src->instrs[i].call_name ? mc_strdup(src->instrs[i].call_name) : NULL;
+            dst->instrs[i].asm_text = src->instrs[i].asm_text ? mc_strdup(src->instrs[i].asm_text) : NULL;
+            if (src->instrs[i].arg_count > 0 && src->instrs[i].args) {
+                dst->instrs[i].args = (IROperand *)malloc(src->instrs[i].arg_count * sizeof(IROperand));
+                if (!dst->instrs[i].args) {
+                    mc_free_ir_func_clone(dst);
+                    return false;
+                }
+                memcpy(dst->instrs[i].args, src->instrs[i].args, src->instrs[i].arg_count * sizeof(IROperand));
+            } else {
+                dst->instrs[i].args = NULL;
+            }
+        }
+    }
+    return true;
+}
+
+static bool mc_inline_one_self_call(IRFunc *cur, const IRFunc *orig) {
+    size_t call_idx = (size_t)-1;
+    for (size_t i = 0; i < cur->instr_count; i++) {
+        const IRInstr *in = &cur->instrs[i];
+        if (!in->dead && in->op == IR_CALL && in->call_name && orig->name &&
+            strcmp(in->call_name, orig->name) == 0 && in->arg_count == orig->param_count) {
+            call_idx = i;
+            break;
+        }
+    }
+    if (call_idx == (size_t)-1) return false;
+
+    size_t local_base = cur->local_count;
+    int temp_base = cur->next_temp_id > 0 ? cur->next_temp_id : 0;
+    int label_base = cur->next_label_id > 0 ? cur->next_label_id : 0;
+    int done_lbl = label_base + (orig->next_label_id > 0 ? orig->next_label_id : 0);
+
+    size_t new_local_count = local_base + orig->local_count;
+    if (new_local_count > 0) {
+        size_t *nls = (size_t *)realloc(cur->local_sizes, new_local_count * sizeof(size_t));
+        size_t *nlo = (size_t *)realloc(cur->local_offsets, new_local_count * sizeof(size_t));
+        IRType *nlt = (IRType *)realloc(cur->local_types, new_local_count * sizeof(IRType));
+        if (!nls || !nlo || !nlt) {
+            if (nls) cur->local_sizes = nls;
+            if (nlo) cur->local_offsets = nlo;
+            if (nlt) cur->local_types = nlt;
+            return false;
+        }
+        cur->local_sizes = nls;
+        cur->local_offsets = nlo;
+        cur->local_types = nlt;
+        if (orig->local_count > 0) {
+            memcpy(cur->local_sizes + local_base, orig->local_sizes, orig->local_count * sizeof(size_t));
+            memcpy(cur->local_offsets + local_base, orig->local_offsets, orig->local_count * sizeof(size_t));
+            memcpy(cur->local_types + local_base, orig->local_types, orig->local_count * sizeof(IRType));
+        }
+        cur->local_count = new_local_count;
+        cur->local_cap = new_local_count;
+    }
+    cur->next_temp_id = temp_base + (orig->next_temp_id > 0 ? orig->next_temp_id : 0);
+    cur->next_label_id = done_lbl + 1;
+
+    size_t max_new = cur->instr_count + orig->param_count + orig->instr_count * 2 + 2;
+    IRInstr *new_ins = (IRInstr *)calloc(max_new, sizeof(IRInstr));
+    if (!new_ins) return false;
+    size_t ni = 0;
+
+    for (size_t i = 0; i < call_idx; i++) {
+        new_ins[ni++] = cur->instrs[i];
+    }
+
+    IRInstr *call_in = &cur->instrs[call_idx];
+    for (size_t pi = 0; pi < orig->param_count; pi++) {
+        IRInstr mv;
+        memset(&mv, 0, sizeof(mv));
+        mv.op = IR_MOV;
+        mv.type = orig->local_types[pi];
+        mv.dst.kind = OP_LOCAL;
+        mv.dst.type = orig->local_types[pi];
+        mv.dst.as.local_id = (int)(local_base + pi);
+        mv.src1 = call_in->args[pi];
+        new_ins[ni++] = mv;
+    }
+
+    for (size_t k = 0; k < orig->instr_count; k++) {
+        const IRInstr *oin = &orig->instrs[k];
+        if (oin->dead) continue;
+        if (oin->op == IR_RET) {
+            if (call_in->dst.kind != OP_NONE && oin->src1.kind != OP_NONE) {
+                IRInstr mv;
+                memset(&mv, 0, sizeof(mv));
+                mv.op = IR_MOV;
+                mv.type = call_in->type;
+                mv.dst = call_in->dst;
+                mv.src1 = mc_remap_op(oin->src1, local_base, temp_base, label_base);
+                new_ins[ni++] = mv;
+            }
+            IRInstr jmp;
+            memset(&jmp, 0, sizeof(jmp));
+            jmp.op = IR_JMP;
+            jmp.dst.kind = OP_LABEL;
+            jmp.dst.as.label_id = done_lbl;
+            new_ins[ni++] = jmp;
+        } else {
+            IRInstr ci = *oin;
+            ci.dst = mc_remap_op(oin->dst, local_base, temp_base, label_base);
+            ci.src1 = mc_remap_op(oin->src1, local_base, temp_base, label_base);
+            ci.src2 = mc_remap_op(oin->src2, local_base, temp_base, label_base);
+            ci.call_name = oin->call_name ? mc_strdup(oin->call_name) : NULL;
+            ci.asm_text = oin->asm_text ? mc_strdup(oin->asm_text) : NULL;
+            if (oin->arg_count > 0 && oin->args) {
+                ci.args = (IROperand *)malloc(oin->arg_count * sizeof(IROperand));
+                for (size_t ak = 0; ak < oin->arg_count; ak++) {
+                    ci.args[ak] = mc_remap_op(oin->args[ak], local_base, temp_base, label_base);
+                }
+            } else {
+                ci.args = NULL;
+            }
+            new_ins[ni++] = ci;
+        }
+    }
+
+    IRInstr dlbl;
+    memset(&dlbl, 0, sizeof(dlbl));
+    dlbl.op = IR_LABEL;
+    dlbl.dst.kind = OP_LABEL;
+    dlbl.dst.as.label_id = done_lbl;
+    new_ins[ni++] = dlbl;
+
+    free(call_in->call_name);
+    free(call_in->args);
+    free(call_in->asm_text);
+
+    for (size_t i = call_idx + 1; i < cur->instr_count; i++) {
+        new_ins[ni++] = cur->instrs[i];
+    }
+
+    free(cur->instrs);
+    cur->instrs = new_ins;
+    cur->instr_count = ni;
+    cur->instr_cap = max_new;
+    return true;
+}
+
+static bool mc_try_self_inline(const IRFunc *orig, IRFunc *out, int depth) {
+    if (!orig || !orig->name || orig->instr_count == 0 || orig->instr_count > 24) return false;
+    if (orig->local_count > 16 || orig->param_count > 4) return false;
+    size_t live_cnt = 0;
+    size_t self_calls = 0;
+    for (size_t i = 0; i < orig->instr_count; i++) {
+        const IRInstr *in = &orig->instrs[i];
+        if (in->dead) continue;
+        live_cnt++;
+        if (in->op == IR_ASM || in->op == IR_ADDR_OF) return false;
+        if (in->op == IR_CALL) {
+            if (!in->call_name || strcmp(in->call_name, orig->name) != 0 ||
+                in->arg_count != orig->param_count) {
+                return false;
+            }
+            self_calls++;
+        }
+    }
+    if (live_cnt > 20 || self_calls != 1) return false;
+    if (!mc_clone_ir_func(orig, out)) return false;
+    for (int d = 0; d < depth; d++) {
+        if (!mc_inline_one_self_call(out, orig)) {
+            mc_free_ir_func_clone(out);
+            return false;
+        }
+    }
+    return true;
+}
 
 bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *obj) {
     if (!mod || !opts || !obj) return false;
@@ -2135,8 +2760,15 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
     static const X64Reg sysv_regs[6]  = {X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9};
 
     for (size_t fi = 0; fi < mod->func_count; fi++) {
-        const IRFunc *f = &mod->funcs[fi];
-        if (f->is_extern) continue;
+        const IRFunc *orig_f = &mod->funcs[fi];
+        if (orig_f->is_extern) continue;
+
+        IRFunc inlined_f;
+        bool has_inlined = false;
+        if (opts->opt_level >= 2) {
+            has_inlined = mc_try_self_inline(orig_f, &inlined_f, 6);
+        }
+        const IRFunc *f = has_inlined ? &inlined_f : orig_f;
 
         /* Fonksiyonu 16-byte hizala (NOP dolgu) */
         while (obj->text.len % 16 != 0) {
@@ -2161,32 +2793,85 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
         size_t locals_size = 0;
         for (size_t li = 0; li < f->local_count; li++) {
+            if (fl.local_reg[li] >= 0 || fl.local_xmm[li] >= 0) continue;
             size_t sz = f->local_sizes[li] > 0 ? f->local_sizes[li] : 8;
-            size_t end_off = f->local_offsets[li] + sz;
-            fl.local_rbp_off[li] = fl.save_area + fl.xmm_save_area + end_off;
-            if (end_off > locals_size) locals_size = end_off;
+            size_t al = (sz >= 8) ? 8 : (sz >= 4 ? 4 : (sz >= 2 ? 2 : 1));
+            locals_size = mc_align_up(locals_size, al);
+            locals_size += sz;
+            fl.local_rbp_off[li] = fl.save_area + fl.xmm_save_area + locals_size;
         }
         locals_size = mc_align_up(locals_size, 8);
 
+        size_t temps_size = 0;
         for (int ti = 0; ti < f->next_temp_id; ti++) {
-            fl.temp_rbp_off[ti] = fl.save_area + fl.xmm_save_area + locals_size + (size_t)(ti + 1) * 8;
+            bool used = !(fa.temp_eliminated && fa.temp_eliminated[ti]) &&
+                        fl.temp_reg[ti] < 0 && fl.temp_xmm[ti] < 0 &&
+                        ((fa.temp_def_count && fa.temp_def_count[ti] > 0) ||
+                         (fa.temp_use_count && fa.temp_use_count[ti] > 0));
+            if (used) {
+                temps_size += 8;
+                fl.temp_rbp_off[ti] = fl.save_area + fl.xmm_save_area + locals_size + temps_size;
+            }
         }
-        size_t temps_size = (size_t)(f->next_temp_id > 0 ? f->next_temp_id : 0) * 8;
 
+        bool has_calls = false;
+        bool needs_win64_shadow = false;
         size_t max_call_args = 0;
         for (size_t ii = 0; ii < f->instr_count; ii++) {
             const IRInstr *in = &f->instrs[ii];
-            if (!in->dead && in->op == IR_CALL && in->arg_count > max_call_args) {
-                max_call_args = in->arg_count;
+            if (!in->dead && in->op == IR_CALL && !mc_is_intrinsic_call(in)) {
+                has_calls = true;
+                if (in->arg_count > max_call_args) {
+                    max_call_args = in->arg_count;
+                }
+                if (is_win64 && !needs_win64_shadow) {
+                    const IRFunc *callee = mc_find_internal_func(mod, in->call_name);
+                    if (!callee || in->arg_count > 4 || callee->param_count > 4) {
+                        needs_win64_shadow = true;
+                    }
+                }
             }
         }
         size_t out_arg_space = 0;
+        if (has_calls) {
+            if (is_win64) {
+                if (needs_win64_shadow) {
+                    out_arg_space = 32 + (max_call_args > 4 ? (max_call_args - 4) * 8 : 0);
+                }
+            } else {
+                out_arg_space = (max_call_args > 6 ? (max_call_args - 6) * 8 : 0);
+            }
+        }
+        bool has_stack_params = false;
         if (is_win64) {
-            out_arg_space = 32 + (max_call_args > 4 ? (max_call_args - 4) * 8 : 0);
+            has_stack_params = (f->param_count > 4);
         } else {
-            out_arg_space = (max_call_args > 6 ? (max_call_args - 6) * 8 : 0);
+            size_t int_p = 0, sse_p = 0;
+            for (size_t pi = 0; pi < f->param_count && pi < f->local_count; pi++) {
+                if (is_float_type(f->local_types[pi])) {
+                    if (sse_p >= 8) { has_stack_params = true; break; }
+                    sse_p++;
+                } else {
+                    if (int_p >= 6) { has_stack_params = true; break; }
+                    int_p++;
+                }
+            }
         }
         fl.frame_size = mc_align_up(fl.save_area + fl.xmm_save_area + locals_size + temps_size + out_arg_space, 16);
+        fl.omit_frame_pointer = (fl.used_callee_count == 0 &&
+                                 fl.used_xmm_callee_count == 0 &&
+                                 fl.frame_size == 0 &&
+                                 !has_calls &&
+                                 !has_stack_params);
+        fl.rsp_only = false;
+        fl.rsp_sub = 0;
+        if (!fl.omit_frame_pointer && locals_size == 0 && temps_size == 0 &&
+            fl.used_xmm_callee_count == 0 && !has_stack_params) {
+            fl.rsp_only = true;
+            size_t pushed = 8 + fl.save_area;
+            size_t total = mc_align_up(pushed + out_arg_space, 16);
+            fl.rsp_sub = total - pushed;
+        }
 
         int max_lbl = f->next_label_id > 0 ? f->next_label_id : 1;
         int32_t *label_offsets = (int32_t *)malloc((size_t)max_lbl * sizeof(int32_t));
@@ -2197,18 +2882,230 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
         McBuf *b = &obj->text;
 
+        /* Shrink-Wrapping: erken donus (base case) hizli yolu */
+        size_t instr_start = 0;
+        bool sw_self_fast = false;
+        bool sw_self_has_prefix = false;
+        uint8_t sw_cc = 0;
+        int32_t sw_cmp_imm = 0;
+        IRType sw_cmp_pt = IR_I64;
+        int sw_ret_kind = 0;
+        int64_t sw_ret_imm = 0;
+        if (!fl.omit_frame_pointer && !is_float_type(f->return_type) && f->param_count > 0) {
+            int param_in_reg[16];
+            for (size_t pi = 0; pi < 16; pi++) param_in_reg[pi] = -1;
+            if (is_win64) {
+                for (size_t pi = 0; pi < f->param_count && pi < f->local_count && pi < 4; pi++) {
+                    if (!is_float_type(f->local_types[pi])) {
+                        param_in_reg[pi] = (int)win64_regs[pi];
+                    }
+                }
+            } else {
+                size_t int_p = 0;
+                for (size_t pi = 0; pi < f->param_count && pi < f->local_count && pi < 16; pi++) {
+                    if (!is_float_type(f->local_types[pi])) {
+                        if (int_p < 6) param_in_reg[pi] = (int)sysv_regs[int_p];
+                        int_p++;
+                    }
+                }
+            }
+            size_t scan = 0;
+            uint64_t zero_init_mask = 0;
+            bool has_prefix = false;
+            while (scan < f->instr_count) {
+                while (scan < f->instr_count && f->instrs[scan].dead) scan++;
+                if (scan >= f->instr_count) break;
+                const IRInstr *p_in = &f->instrs[scan];
+                if (p_in->op == IR_MOV && p_in->dst.kind == OP_LOCAL &&
+                    p_in->dst.as.local_id >= (int)f->param_count &&
+                    p_in->dst.as.local_id < 64 &&
+                    !is_float_type(f->local_types[p_in->dst.as.local_id]) &&
+                    p_in->src1.kind == OP_IMM_INT && p_in->src1.as.imm_int == 0) {
+                    zero_init_mask |= (1ULL << (uint64_t)p_in->dst.as.local_id);
+                    has_prefix = true;
+                    scan++;
+                    continue;
+                }
+                if (p_in->op == IR_LABEL) {
+                    has_prefix = true;
+                    scan++;
+                    continue;
+                }
+                break;
+            }
+
+            while (scan < f->instr_count) {
+                while (scan < f->instr_count && f->instrs[scan].dead) scan++;
+                if (scan >= f->instr_count) break;
+                const IRInstr *c_in = &f->instrs[scan];
+                if (c_in->op < IR_CMP_EQ || c_in->op > IR_CMP_GE ||
+                    is_float_type(c_in->src1.type) || is_float_type(c_in->src2.type) ||
+                    !fa.fuse_partner || fa.fuse_partner[scan] < 0) {
+                    break;
+                }
+                size_t j_idx = (size_t)fa.fuse_partner[scan];
+                const IRInstr *j_in = &f->instrs[j_idx];
+                if (j_in->op != IR_JZ || j_in->dst.kind != OP_LABEL) break;
+                int skip_lbl = j_in->dst.as.label_id;
+                if (skip_lbl < 0 || skip_lbl >= max_lbl) break;
+                if (c_in->src1.kind != OP_LOCAL || c_in->src1.as.local_id < 0 ||
+                    (size_t)c_in->src1.as.local_id >= f->param_count ||
+                    (size_t)c_in->src1.as.local_id >= 16 ||
+                    param_in_reg[c_in->src1.as.local_id] < 0) {
+                    break;
+                }
+                if (c_in->src2.kind != OP_IMM_INT ||
+                    c_in->src2.as.imm_int < INT32_MIN ||
+                    c_in->src2.as.imm_int > INT32_MAX) {
+                    break;
+                }
+                size_t k_idx = j_idx + 1;
+                while (k_idx < f->instr_count && f->instrs[k_idx].dead) k_idx++;
+                if (k_idx >= f->instr_count) break;
+
+                int ret_kind = 0; /* 0=none, 1=imm, 2=param_local */
+                int64_t ret_imm = 0;
+                int ret_param_id = -1;
+                size_t r_idx = k_idx;
+
+                if (f->instrs[k_idx].op == IR_ADD && f->instrs[k_idx].dst.kind == OP_TEMP) {
+                    const IRInstr *a_in = &f->instrs[k_idx];
+                    size_t k2 = k_idx + 1;
+                    while (k2 < f->instr_count && f->instrs[k2].dead) k2++;
+                    if (k2 >= f->instr_count || f->instrs[k2].op != IR_RET) break;
+                    const IRInstr *r_in = &f->instrs[k2];
+                    if (r_in->src1.kind != OP_TEMP || r_in->src1.as.temp_id != a_in->dst.as.temp_id) break;
+                    bool s1_zero = (a_in->src1.kind == OP_LOCAL && a_in->src1.as.local_id >= 0 &&
+                                    a_in->src1.as.local_id < 64 &&
+                                    ((zero_init_mask >> (uint64_t)a_in->src1.as.local_id) & 1ULL));
+                    bool s2_zero = (a_in->src2.kind == OP_LOCAL && a_in->src2.as.local_id >= 0 &&
+                                    a_in->src2.as.local_id < 64 &&
+                                    ((zero_init_mask >> (uint64_t)a_in->src2.as.local_id) & 1ULL));
+                    if (s1_zero && a_in->src2.kind == OP_LOCAL && a_in->src2.as.local_id >= 0 &&
+                        (size_t)a_in->src2.as.local_id < f->param_count &&
+                        (size_t)a_in->src2.as.local_id < 16 &&
+                        param_in_reg[a_in->src2.as.local_id] >= 0) {
+                        ret_kind = 2;
+                        ret_param_id = a_in->src2.as.local_id;
+                    } else if (s2_zero && a_in->src1.kind == OP_LOCAL && a_in->src1.as.local_id >= 0 &&
+                               (size_t)a_in->src1.as.local_id < f->param_count &&
+                               (size_t)a_in->src1.as.local_id < 16 &&
+                               param_in_reg[a_in->src1.as.local_id] >= 0) {
+                        ret_kind = 2;
+                        ret_param_id = a_in->src1.as.local_id;
+                    } else if (s1_zero && a_in->src2.kind == OP_IMM_INT) {
+                        ret_kind = 1;
+                        ret_imm = a_in->src2.as.imm_int;
+                    } else if (s2_zero && a_in->src1.kind == OP_IMM_INT) {
+                        ret_kind = 1;
+                        ret_imm = a_in->src1.as.imm_int;
+                    } else {
+                        break;
+                    }
+                    r_idx = k2;
+                } else if (f->instrs[k_idx].op == IR_RET) {
+                    const IRInstr *r_in = &f->instrs[k_idx];
+                    if (r_in->src1.kind == OP_NONE) {
+                        ret_kind = 0;
+                    } else if (r_in->src1.kind == OP_IMM_INT) {
+                        ret_kind = 1;
+                        ret_imm = r_in->src1.as.imm_int;
+                    } else if (r_in->src1.kind == OP_LOCAL && r_in->src1.as.local_id >= 0 &&
+                               (size_t)r_in->src1.as.local_id < f->param_count &&
+                               (size_t)r_in->src1.as.local_id < 16 &&
+                               param_in_reg[r_in->src1.as.local_id] >= 0) {
+                        ret_kind = 2;
+                        ret_param_id = r_in->src1.as.local_id;
+                    } else if (r_in->src1.kind == OP_LOCAL && r_in->src1.as.local_id >= 0 &&
+                               r_in->src1.as.local_id < 64 &&
+                               ((zero_init_mask >> (uint64_t)r_in->src1.as.local_id) & 1ULL)) {
+                        ret_kind = 1;
+                        ret_imm = 0;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+
+                size_t m_idx = r_idx + 1;
+                while (m_idx < f->instr_count && f->instrs[m_idx].dead) m_idx++;
+                if (m_idx >= f->instr_count || f->instrs[m_idx].op != IR_LABEL ||
+                    f->instrs[m_idx].dst.kind != OP_LABEL ||
+                    f->instrs[m_idx].dst.as.label_id != skip_lbl) {
+                    break;
+                }
+
+                int pid = c_in->src1.as.local_id;
+                X64Reg pr = (X64Reg)param_in_reg[pid];
+                IRType pt = f->local_types[pid];
+                if (ir_type_size(pt) < 8) {
+                    emit_extend_rr(b, X64_RAX, pr, pt);
+                    emit_alu_r64_imm32(b, 7, X64_RAX, (int32_t)c_in->src2.as.imm_int);
+                } else {
+                    emit_alu_r64_imm32(b, 7, pr, (int32_t)c_in->src2.as.imm_int);
+                }
+                bool unsig = is_unsigned_type(c_in->src1.type) || is_unsigned_type(c_in->src2.type);
+                uint8_t cc = cmp_cc_code(c_in->op, unsig);
+                if (has_prefix) {
+                    mc_buf_push_u8(b, (uint8_t)(0x70 | (cc ^ 1)));
+                    size_t disp_off = b->len;
+                    mc_buf_push_u8(b, 0);
+                    if (ret_kind == 1) {
+                        emit_mov_r64_imm64(b, X64_RAX, ret_imm);
+                    } else if (ret_kind == 2) {
+                        emit_extend_rr(b, X64_RAX, (X64Reg)param_in_reg[ret_param_id], f->local_types[ret_param_id]);
+                    }
+                    emit_ret(b);
+                    b->data[disp_off] = (uint8_t)(b->len - (disp_off + 1));
+                } else {
+                    emit_jcc_rel32(b, (uint8_t)(cc ^ 1), &patches, skip_lbl);
+                    if (ret_kind == 1) {
+                        emit_mov_r64_imm64(b, X64_RAX, ret_imm);
+                    } else if (ret_kind == 2) {
+                        emit_extend_rr(b, X64_RAX, (X64Reg)param_in_reg[ret_param_id], f->local_types[ret_param_id]);
+                    }
+                    emit_ret(b);
+                    instr_start = m_idx;
+                }
+                if (f->param_count == 1 && pid == 0 &&
+                    (ret_kind == 1 || (ret_kind == 2 && ret_param_id == 0))) {
+                    sw_self_fast = true;
+                    sw_self_has_prefix = has_prefix;
+                    sw_cc = cc;
+                    sw_cmp_imm = (int32_t)c_in->src2.as.imm_int;
+                    sw_cmp_pt = pt;
+                    sw_ret_kind = ret_kind;
+                    sw_ret_imm = ret_imm;
+                }
+                break;
+            }
+        }
+
         /* Prologue */
-        emit_push(b, X64_RBP);
-        emit_mov_rr64(b, X64_RBP, X64_RSP);
-        for (size_t ci = 0; ci < fl.used_callee_count; ci++) {
-            emit_push(b, fl.used_callee[ci]);
-        }
-        if (fl.frame_size > fl.save_area) {
-            emit_sub_rsp_imm32(b, (int32_t)(fl.frame_size - fl.save_area));
-        }
-        for (size_t xi = 0; xi < fl.used_xmm_callee_count; xi++) {
-            int32_t xoff = -(int32_t)(fl.save_area + (xi + 1) * 16);
-            emit_movdqu_store_disp(b, X64_RBP, xoff, fl.used_xmm_callee[xi]);
+        size_t slow_entry_off = b->len;
+        if (!fl.omit_frame_pointer) {
+            if (fl.rsp_only) {
+                for (size_t ci = 0; ci < fl.used_callee_count; ci++) {
+                    emit_push(b, fl.used_callee[ci]);
+                }
+                if (fl.rsp_sub > 0) {
+                    emit_sub_rsp_imm32(b, (int32_t)fl.rsp_sub);
+                }
+            } else {
+                emit_push(b, X64_RBP);
+                emit_mov_rr64(b, X64_RBP, X64_RSP);
+                for (size_t ci = 0; ci < fl.used_callee_count; ci++) {
+                    emit_push(b, fl.used_callee[ci]);
+                }
+                if (fl.frame_size > fl.save_area) {
+                    emit_sub_rsp_imm32(b, (int32_t)(fl.frame_size - fl.save_area));
+                }
+                for (size_t xi = 0; xi < fl.used_xmm_callee_count; xi++) {
+                    int32_t xoff = -(int32_t)(fl.save_area + (xi + 1) * 16);
+                    emit_movdqu_store_disp(b, X64_RBP, xoff, fl.used_xmm_callee[xi]);
+                }
+            }
         }
 
         /* Parametreleri register veya stack yuvalarina kaydet */
@@ -2317,7 +3214,7 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
         bool last_was_ret = false;
         bool ok = true;
-        for (size_t ii = 0; ii < f->instr_count && ok; ii++) {
+        for (size_t ii = instr_start; ii < f->instr_count && ok; ii++) {
             const IRInstr *in = &f->instrs[ii];
             if (in->dead || (fa.skip_instr && fa.skip_instr[ii])) continue;
             last_was_ret = (in->op == IR_RET);
@@ -2578,27 +3475,49 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 }
 
                 case IR_DIV:
-                case IR_MOD:
+                case IR_MOD: {
                     if (is_float_type(in->type) && in->op == IR_DIV) {
                         mc_emit_float_binop(obj, 0x5E, false,
                                             &eff_dst, &in->src1, &in->src2,
                                             f, &fl, &fpool, in->type);
                         break;
                     }
+                    int s2reg = mc_get_op_reg(&in->src2, f, &fl);
+                    X64Reg rhs = (s2reg >= 0 && s2reg != X64_RAX && s2reg != X64_RDX)
+                                 ? (X64Reg)s2reg : X64_RCX;
                     mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
-                    if (is_unsigned_type(in->type)) {
-                        emit_xor_rr32(b, X64_RDX, X64_RDX);
-                        emit_div_r64(b, X64_RCX, false);
+                    if (rhs == X64_RCX) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    bool is_32bit = (ir_type_size(in->type) <= 4);
+                    bool is_unsig = is_unsigned_type(in->type);
+                    if (is_32bit) {
+                        if (is_unsig) {
+                            emit_xor_rr32(b, X64_RDX, X64_RDX);
+                            emit_div_r32(b, rhs, false);
+                        } else {
+                            emit_cdq(b);
+                            emit_div_r32(b, rhs, true);
+                        }
+                        if (in->op == IR_MOD) {
+                            emit_mov_rr32(b, X64_RAX, X64_RDX);
+                        }
+                        if (!is_unsig && eff_dst.kind != OP_LOCAL) {
+                            emit_extend_rr(b, X64_RAX, X64_RAX, in->type);
+                        }
                     } else {
-                        emit_cqo(b);
-                        emit_div_r64(b, X64_RCX, true);
-                    }
-                    if (in->op == IR_MOD) {
-                        emit_mov_rr64(b, X64_RAX, X64_RDX);
+                        if (is_unsig) {
+                            emit_xor_rr32(b, X64_RDX, X64_RDX);
+                            emit_div_r64(b, rhs, false);
+                        } else {
+                            emit_cqo(b);
+                            emit_div_r64(b, rhs, true);
+                        }
+                        if (in->op == IR_MOD) {
+                            emit_mov_rr64(b, X64_RAX, X64_RDX);
+                        }
                     }
                     mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
                     break;
+                }
 
                 case IR_SHL:
                 case IR_SHR: {
@@ -2930,10 +3849,40 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                         }
                         emit_mov_r64_imm64(b, X64_RAX, (int64_t)(sse_idx <= 8 ? sse_idx : 8));
                     }
+                    bool self_direct_call = false;
+                    if (sw_self_fast && in->arg_count == 1 && in->call_name && f->name &&
+                        strcmp(in->call_name, f->name) == 0) {
+                        X64Reg arg0_r = is_win64 ? win64_regs[0] : sysv_regs[0];
+                        if (ir_type_size(sw_cmp_pt) < 8) {
+                            emit_extend_rr(b, X64_RAX, arg0_r, sw_cmp_pt);
+                            emit_alu_r64_imm32(b, 7, X64_RAX, sw_cmp_imm);
+                        } else {
+                            emit_alu_r64_imm32(b, 7, arg0_r, sw_cmp_imm);
+                        }
+                        mc_buf_push_u8(b, (uint8_t)(0x70 | (sw_cc ^ 1)));
+                        size_t jcc_off = b->len;
+                        mc_buf_push_u8(b, 0);
+                        if (sw_ret_kind == 1) {
+                            emit_mov_r64_imm64(b, X64_RAX, sw_ret_imm);
+                        } else {
+                            emit_extend_rr(b, X64_RAX, arg0_r, sw_cmp_pt);
+                        }
+                        mc_buf_push_u8(b, 0xEB); /* jmp rel8 +5 (over 5-byte call) */
+                        mc_buf_push_u8(b, 5);
+                        b->data[jcc_off] = (uint8_t)(b->len - (jcc_off + 1));
+                        if (sw_self_has_prefix) {
+                            self_direct_call = true;
+                        }
+                    }
                     mc_buf_push_u8(b, 0xE8); /* call rel32 */
-                    size_t rel_off = b->len;
-                    mc_buf_push_u32(b, 0);
-                    mc_add_reloc(obj, rel_off, in->call_name, true);
+                    if (self_direct_call) {
+                        int32_t rel = (int32_t)slow_entry_off - (int32_t)(b->len + 4);
+                        mc_buf_push_u32(b, (uint32_t)rel);
+                    } else {
+                        size_t rel_off = b->len;
+                        mc_buf_push_u32(b, 0);
+                        mc_add_reloc(obj, rel_off, in->call_name, true);
+                    }
                     if (in->dst.kind != OP_NONE) {
                         if (is_float_type(in->dst.type) || is_float_type(in->type)) {
                             IRType rt = is_float_type(in->dst.type) ? in->dst.type : in->type;
@@ -2994,6 +3943,9 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
         free(fl.local_xmm);
         free(fl.temp_xmm);
         mc_free_func_analysis(&fa);
+        if (has_inlined) {
+            mc_free_ir_func_clone(&inlined_f);
+        }
 
         if (!ok) {
             free(pool.items);
