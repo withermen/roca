@@ -176,13 +176,56 @@ fn kmain() -> i64 {
 "@
 & $roca build $fsSrc -c --freestanding --target arctian-x64 -o $fsObj
 if ($LASTEXITCODE -eq 0 -and (Test-Path $fsObj)) {
-    $sz = (Get-Item $fsObj).Length
-    Write-Host "[PASS] freestanding arctian-x64 .o uretildi ($sz bayt)" -ForegroundColor Green
-    $passed++
+    $absObj = (Resolve-Path $fsObj).Path
+    $bytes = [System.IO.File]::ReadAllBytes($absObj)
+    $elfOk = ($bytes.Length -ge 64 -and $bytes[0] -eq 0x7F -and $bytes[1] -eq 0x45 -and $bytes[2] -eq 0x4C -and $bytes[3] -eq 0x46)
+    $disOk = $true
+    if (Get-Command objdump -ErrorAction SilentlyContinue) {
+        $disOut = & objdump -d $absObj 2>&1
+        if ($LASTEXITCODE -ne 0 -or -not ($disOut -match "kmain")) {
+            $disOk = $false
+        }
+    }
+    if ($elfOk -and $disOk) {
+        $sz = $bytes.Length
+        Write-Host "[PASS] freestanding arctian-x64 ELF64 .o uretildi ve dogrulandi ($sz bayt)" -ForegroundColor Green
+        $passed++
+    } else {
+        Write-Host "[FAIL] freestanding arctian-x64 .o ELF64 dogrulamasi basarisiz (elfOk=$elfOk disOk=$disOk)" -ForegroundColor Red
+        $failed++
+    }
 } else {
     Write-Host "[FAIL] freestanding arctian-x64 .o uretilemedi" -ForegroundColor Red
     $failed++
 }
+
+# 11. --emit-bin flat binary uretimi
+$binPath = Join-Path $tmpDir "test_flat.bin"
+& $roca build $fsSrc --emit-bin -o $binPath
+if ($LASTEXITCODE -eq 0 -and (Test-Path $binPath) -and ((Get-Item $binPath).Length -gt 0)) {
+    $bsz = (Get-Item $binPath).Length
+    Write-Host "[PASS] --emit-bin flat binary uretildi ($bsz bayt)" -ForegroundColor Green
+    $passed++
+} else {
+    Write-Host "[FAIL] --emit-bin flat binary uretilemedi" -ForegroundColor Red
+    $failed++
+}
+
+# 12. String literal + global + bitwise/shift/cast/div/mod
+Run-RocaTest -Name "test_globals_strings_ops" -ExpectedExit 55 -Code @"
+extern fn strlen(s: *u8) -> u64
+
+let mut g_val: i64 = 40
+
+fn main() -> i64 {
+    let s: *u8 = "merhaba"
+    let len = strlen(s) as i64
+    let mut x = (g_val + len) as i64
+    let bits = (1 << 3) | 0
+    x = x + bits
+    return x
+}
+"@
 
 # Temizlik
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir

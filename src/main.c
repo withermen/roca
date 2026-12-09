@@ -5,6 +5,7 @@
 #include "ir.h"
 #include "opt.h"
 #include "codegen.h"
+#include "mc_x64.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +66,7 @@ static void print_usage(void) {
     printf("  --freestanding         Libc olmadan bare-metal/OS modu\n");
     printf("  --target <hedef>       host | arctian-x64 | linux-x64 | win-x64\n");
     printf("  --emit-asm             Uretilen assembly kodunu sakla (.s)\n");
+    printf("  --emit-bin             Ham makine kodu dosyasi uret (.bin)\n");
     printf("  --emit-ir              Roca IR ciktisini yazdir\n");
     printf("  -O0 | -O1 | -O2        Optimizasyon seviyesi (varsayilan -O2)\n");
 }
@@ -106,6 +108,8 @@ int main(int argc, char **argv) {
             opts.freestanding = true;
         } else if (strcmp(argv[i], "--emit-asm") == 0) {
             opts.emit_asm = true;
+        } else if (strcmp(argv[i], "--emit-bin") == 0) {
+            opts.emit_bin = true;
         } else if (strcmp(argv[i], "--emit-ir") == 0) {
             opts.emit_ir = true;
         } else if (strcmp(argv[i], "-O0") == 0) {
@@ -186,6 +190,64 @@ int main(int argc, char **argv) {
     char stem[512];
     derive_stem(opts.input_path, stem, sizeof(stem));
 
+    if (opts.emit_asm) {
+        char asm_path[544];
+        snprintf(asm_path, sizeof(asm_path), "%s.s", stem);
+        if (!codegen_x64(ir, &opts, asm_path)) {
+            fprintf(stderr, "Hata: Assembly uretimi basarisiz: %s\n", asm_path);
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            free(src);
+            return 1;
+        }
+    }
+
+    McObject mc_obj;
+    if (!mc_compile_ir(ir, &opts, &mc_obj)) {
+        fprintf(stderr, "Hata: Makine kodu uretimi basarisiz (mc_x64).\n");
+        ir_free(ir);
+        sema_free(&sema);
+        ast_free_program(&prog);
+        free(src);
+        return 1;
+    }
+
+    if (opts.emit_bin) {
+        char bin_path[544];
+        const char *bpath = opts.output_path ? opts.output_path : bin_path;
+        if (!opts.output_path) {
+            snprintf(bin_path, sizeof(bin_path), "%s.bin", stem);
+        }
+        if (!mc_write_flat_bin(&mc_obj, bpath)) {
+            fprintf(stderr, "Hata: Flat binary yazilamadi: %s\n", bpath);
+            mc_object_free(&mc_obj);
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            free(src);
+            return 1;
+        }
+        if (!opts.compile_only && !opts.freestanding && !opts.run_after) {
+            mc_object_free(&mc_obj);
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            free(src);
+            return 0;
+        }
+    }
+
+    RocaTarget eff_target = opts.target;
+    if (eff_target == TARGET_HOST) {
+#ifdef _WIN32
+        eff_target = TARGET_WIN_X64;
+#else
+        eff_target = TARGET_LINUX_X64;
+#endif
+    }
+    bool use_elf = (eff_target == TARGET_ARCTIAN_X64 || eff_target == TARGET_LINUX_X64);
+
     char default_out[544];
     const char *out_path = opts.output_path;
     bool is_obj = opts.freestanding || opts.compile_only;
@@ -202,64 +264,68 @@ int main(int argc, char **argv) {
         out_path = default_out;
     }
 
-    char asm_path[544];
-    if (opts.emit_asm) {
-        snprintf(asm_path, sizeof(asm_path), "%s.s", stem);
-    } else {
-        snprintf(asm_path, sizeof(asm_path), "%s.roca_tmp.s", stem);
-    }
-
-    if (!codegen_x64(ir, &opts, asm_path)) {
-        fprintf(stderr, "Hata: Assembly uretimi basarisiz: %s\n", asm_path);
-        ir_free(ir);
-        sema_free(&sema);
-        ast_free_program(&prog);
-        free(src);
-        return 1;
-    }
-
-    char cmd[1280];
     if (is_obj) {
-        snprintf(cmd, sizeof(cmd),
-                 "gcc -c -ffreestanding -mno-red-zone \"%s\" -o \"%s\"",
-                 asm_path, out_path);
-    } else {
-        snprintf(cmd, sizeof(cmd),
-                 "gcc \"%s\" -o \"%s\"",
-                 asm_path, out_path);
-    }
-
-    int rc = system(cmd);
-    if (!opts.emit_asm) {
-        remove(asm_path);
-    }
-
-    if (rc != 0) {
-        fprintf(stderr, "Hata: gcc basarisiz (kod=%d).\n", rc);
-        ir_free(ir);
-        sema_free(&sema);
-        ast_free_program(&prog);
-        free(src);
-        return 1;
-    }
-
-    if (opts.run_after && !is_obj) {
-        char run_cmd[600];
-#ifdef _WIN32
-        snprintf(run_cmd, sizeof(run_cmd), "\"%s\"", out_path);
-        exit_code = system(run_cmd);
-#else
-        snprintf(run_cmd, sizeof(run_cmd), "./\"%s\"", out_path);
-        int wstat = system(run_cmd);
-        exit_code = WIFEXITED(wstat) ? WEXITSTATUS(wstat) : 1;
-#endif
-        if (!opts.output_path) {
-            remove(out_path);
+        bool ok = use_elf ? mc_write_elf64_obj(&mc_obj, out_path)
+                          : mc_write_coff_obj(&mc_obj, out_path);
+        if (!ok) {
+            fprintf(stderr, "Hata: Object dosyasi yazilamadi: %s\n", out_path);
+            mc_object_free(&mc_obj);
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            free(src);
+            return 1;
         }
-    } else {
         exit_code = 0;
+    } else {
+        char tmp_obj[544];
+        snprintf(tmp_obj, sizeof(tmp_obj), "%s.roca_tmp.%s", stem, use_elf ? "o" : "obj");
+        bool ok = use_elf ? mc_write_elf64_obj(&mc_obj, tmp_obj)
+                          : mc_write_coff_obj(&mc_obj, tmp_obj);
+        if (!ok) {
+            fprintf(stderr, "Hata: Gecici object dosyasi yazilamadi: %s\n", tmp_obj);
+            mc_object_free(&mc_obj);
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            free(src);
+            return 1;
+        }
+
+        char cmd[1280];
+        snprintf(cmd, sizeof(cmd), "gcc \"%s\" -o \"%s\"", tmp_obj, out_path);
+        int rc = system(cmd);
+        remove(tmp_obj);
+
+        if (rc != 0) {
+            fprintf(stderr, "Hata: gcc linker basarisiz (kod=%d).\n", rc);
+            mc_object_free(&mc_obj);
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            free(src);
+            return 1;
+        }
+
+        if (opts.run_after) {
+            char run_cmd[600];
+#ifdef _WIN32
+            snprintf(run_cmd, sizeof(run_cmd), "\"%s\"", out_path);
+            exit_code = system(run_cmd);
+#else
+            snprintf(run_cmd, sizeof(run_cmd), "./\"%s\"", out_path);
+            int wstat = system(run_cmd);
+            exit_code = WIFEXITED(wstat) ? WEXITSTATUS(wstat) : 1;
+#endif
+            if (!opts.output_path) {
+                remove(out_path);
+            }
+        } else {
+            exit_code = 0;
+        }
     }
 
+    mc_object_free(&mc_obj);
     ir_free(ir);
     sema_free(&sema);
     ast_free_program(&prog);

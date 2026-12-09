@@ -1,0 +1,1720 @@
+#include "mc_x64.h"
+#include <ctype.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* =========================================================================
+ * Yardimci Bellek ve Buffer Fonksiyonlari
+ * ========================================================================= */
+
+static char *mc_strdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    char *p = (char *)malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n + 1);
+    return p;
+}
+
+static size_t mc_align_up(size_t val, size_t align) {
+    if (align <= 1) return val;
+    size_t rem = val % align;
+    return rem == 0 ? val : val + (align - rem);
+}
+
+void mc_buf_init(McBuf *b) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void mc_buf_free(McBuf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static bool mc_buf_reserve(McBuf *b, size_t extra) {
+    if (b->len + extra <= b->cap) return true;
+    size_t ncap = b->cap ? b->cap * 2 : 256;
+    while (ncap < b->len + extra) {
+        ncap *= 2;
+    }
+    uint8_t *ndata = (uint8_t *)realloc(b->data, ncap);
+    if (!ndata) return false;
+    b->data = ndata;
+    b->cap = ncap;
+    return true;
+}
+
+bool mc_buf_push_u8(McBuf *b, uint8_t v) {
+    if (!mc_buf_reserve(b, 1)) return false;
+    b->data[b->len++] = v;
+    return true;
+}
+
+bool mc_buf_push_u16(McBuf *b, uint16_t v) {
+    if (!mc_buf_reserve(b, 2)) return false;
+    b->data[b->len++] = (uint8_t)(v & 0xFF);
+    b->data[b->len++] = (uint8_t)((v >> 8) & 0xFF);
+    return true;
+}
+
+bool mc_buf_push_u32(McBuf *b, uint32_t v) {
+    if (!mc_buf_reserve(b, 4)) return false;
+    b->data[b->len++] = (uint8_t)(v & 0xFF);
+    b->data[b->len++] = (uint8_t)((v >> 8) & 0xFF);
+    b->data[b->len++] = (uint8_t)((v >> 16) & 0xFF);
+    b->data[b->len++] = (uint8_t)((v >> 24) & 0xFF);
+    return true;
+}
+
+bool mc_buf_push_u64(McBuf *b, uint64_t v) {
+    if (!mc_buf_reserve(b, 8)) return false;
+    for (int i = 0; i < 8; i++) {
+        b->data[b->len++] = (uint8_t)((v >> (i * 8)) & 0xFF);
+    }
+    return true;
+}
+
+bool mc_buf_push_bytes(McBuf *b, const void *ptr, size_t n) {
+    if (n == 0) return true;
+    if (!mc_buf_reserve(b, n)) return false;
+    memcpy(b->data + b->len, ptr, n);
+    b->len += n;
+    return true;
+}
+
+static void mc_buf_patch_i32(McBuf *b, size_t offset, int32_t v) {
+    uint32_t u = (uint32_t)v;
+    b->data[offset + 0] = (uint8_t)(u & 0xFF);
+    b->data[offset + 1] = (uint8_t)((u >> 8) & 0xFF);
+    b->data[offset + 2] = (uint8_t)((u >> 16) & 0xFF);
+    b->data[offset + 3] = (uint8_t)((u >> 24) & 0xFF);
+}
+
+void mc_object_init(McObject *obj) {
+    mc_buf_init(&obj->text);
+    mc_buf_init(&obj->rodata);
+    mc_buf_init(&obj->data);
+    obj->bss_size = 0;
+    obj->syms = NULL;
+    obj->sym_count = 0;
+    obj->sym_cap = 0;
+    obj->relocs = NULL;
+    obj->reloc_count = 0;
+    obj->reloc_cap = 0;
+}
+
+void mc_object_free(McObject *obj) {
+    if (!obj) return;
+    mc_buf_free(&obj->text);
+    mc_buf_free(&obj->rodata);
+    mc_buf_free(&obj->data);
+    for (size_t i = 0; i < obj->sym_count; i++) {
+        free(obj->syms[i].name);
+    }
+    free(obj->syms);
+    for (size_t i = 0; i < obj->reloc_count; i++) {
+        free(obj->relocs[i].symbol);
+    }
+    free(obj->relocs);
+    memset(obj, 0, sizeof(*obj));
+}
+
+static bool mc_add_symbol(McObject *obj, const char *name, McSectionKind sec,
+                          size_t offset, size_t size, bool is_global, bool is_func) {
+    if (obj->sym_count == obj->sym_cap) {
+        size_t ncap = obj->sym_cap ? obj->sym_cap * 2 : 32;
+        McSymbol *ns = (McSymbol *)realloc(obj->syms, ncap * sizeof(McSymbol));
+        if (!ns) return false;
+        obj->syms = ns;
+        obj->sym_cap = ncap;
+    }
+    McSymbol *s = &obj->syms[obj->sym_count++];
+    s->name = mc_strdup(name);
+    if (!s->name) return false;
+    s->section = sec;
+    s->offset = offset;
+    s->size = size;
+    s->is_global = is_global;
+    s->is_func = is_func;
+    return true;
+}
+
+static bool mc_add_reloc(McObject *obj, size_t offset, const char *symbol, bool is_call) {
+    if (obj->reloc_count == obj->reloc_cap) {
+        size_t ncap = obj->reloc_cap ? obj->reloc_cap * 2 : 32;
+        McReloc *nr = (McReloc *)realloc(obj->relocs, ncap * sizeof(McReloc));
+        if (!nr) return false;
+        obj->relocs = nr;
+        obj->reloc_cap = ncap;
+    }
+    McReloc *r = &obj->relocs[obj->reloc_count++];
+    r->offset = offset;
+    r->symbol = mc_strdup(symbol);
+    if (!r->symbol) return false;
+    r->is_call = is_call;
+    return true;
+}
+
+/* =========================================================================
+ * x86_64 Instruction Encoder
+ * ========================================================================= */
+
+static uint8_t rex_byte(bool w, X64Reg reg, X64Reg idx, X64Reg rm) {
+    uint8_t r = 0x40;
+    if (w) r |= 0x08;
+    if (((int)reg >> 3) & 1) r |= 0x04;
+    if (((int)idx >> 3) & 1) r |= 0x02;
+    if (((int)rm >> 3) & 1) r |= 0x01;
+    return r;
+}
+
+static uint8_t modrm_byte(uint8_t mod, uint8_t reg, uint8_t rm) {
+    return (uint8_t)(((mod & 3) << 6) | ((reg & 7) << 3) | (rm & 7));
+}
+
+static void emit_rex_opt(McBuf *b, bool w, X64Reg reg, X64Reg rm) {
+    uint8_t r = rex_byte(w, reg, X64_RAX, rm);
+    if (r != 0x40) mc_buf_push_u8(b, r);
+}
+
+static void emit_rex_w(McBuf *b, X64Reg reg, X64Reg rm) {
+    mc_buf_push_u8(b, rex_byte(true, reg, X64_RAX, rm));
+}
+
+static void emit_modrm_disp(McBuf *b, uint8_t reg_field, X64Reg base, int32_t disp) {
+    uint8_t b3 = (uint8_t)base & 7;
+    if (disp == 0 && b3 != 5) {
+        mc_buf_push_u8(b, modrm_byte(0, reg_field, b3));
+        if (b3 == 4) mc_buf_push_u8(b, 0x24);
+    } else if (disp >= -128 && disp <= 127) {
+        mc_buf_push_u8(b, modrm_byte(1, reg_field, b3));
+        if (b3 == 4) mc_buf_push_u8(b, 0x24);
+        mc_buf_push_u8(b, (uint8_t)(int8_t)disp);
+    } else {
+        mc_buf_push_u8(b, modrm_byte(2, reg_field, b3));
+        if (b3 == 4) mc_buf_push_u8(b, 0x24);
+        mc_buf_push_u32(b, (uint32_t)disp);
+    }
+}
+
+static void emit_push(McBuf *b, X64Reg r) {
+    if ((int)r >= 8) mc_buf_push_u8(b, 0x41);
+    mc_buf_push_u8(b, (uint8_t)(0x50 + ((int)r & 7)));
+}
+
+static void emit_pop(McBuf *b, X64Reg r) {
+    if ((int)r >= 8) mc_buf_push_u8(b, 0x41);
+    mc_buf_push_u8(b, (uint8_t)(0x58 + ((int)r & 7)));
+}
+
+static void emit_ret(McBuf *b) {
+    mc_buf_push_u8(b, 0xC3);
+}
+
+static void emit_mov_rr64(McBuf *b, X64Reg dst, X64Reg src) {
+    emit_rex_w(b, src, dst);
+    mc_buf_push_u8(b, 0x89);
+    mc_buf_push_u8(b, modrm_byte(3, (uint8_t)src, (uint8_t)dst));
+}
+
+static void emit_mov_rr32(McBuf *b, X64Reg dst, X64Reg src) {
+    emit_rex_opt(b, false, src, dst);
+    mc_buf_push_u8(b, 0x89);
+    mc_buf_push_u8(b, modrm_byte(3, (uint8_t)src, (uint8_t)dst));
+}
+
+static void emit_xor_rr32(McBuf *b, X64Reg dst, X64Reg src) {
+    emit_rex_opt(b, false, src, dst);
+    mc_buf_push_u8(b, 0x31);
+    mc_buf_push_u8(b, modrm_byte(3, (uint8_t)src, (uint8_t)dst));
+}
+
+static void emit_mov_r64_imm64(McBuf *b, X64Reg dst, int64_t val) {
+    if (val == 0) {
+        emit_xor_rr32(b, dst, dst);
+    } else if (val > 0 && val <= (int64_t)UINT32_MAX) {
+        if ((int)dst >= 8) mc_buf_push_u8(b, 0x41);
+        mc_buf_push_u8(b, (uint8_t)(0xB8 + ((int)dst & 7)));
+        mc_buf_push_u32(b, (uint32_t)(uint64_t)val);
+    } else if (val >= INT32_MIN && val <= INT32_MAX) {
+        emit_rex_w(b, X64_RAX, dst);
+        mc_buf_push_u8(b, 0xC7);
+        mc_buf_push_u8(b, modrm_byte(3, 0, (uint8_t)dst));
+        mc_buf_push_u32(b, (uint32_t)(int32_t)val);
+    } else {
+        emit_rex_w(b, X64_RAX, dst);
+        mc_buf_push_u8(b, (uint8_t)(0xB8 + ((int)dst & 7)));
+        mc_buf_push_u64(b, (uint64_t)val);
+    }
+}
+
+static void emit_sub_rsp_imm32(McBuf *b, int32_t imm) {
+    if (imm == 0) return;
+    emit_rex_w(b, X64_RAX, X64_RSP);
+    if (imm >= -128 && imm <= 127) {
+        mc_buf_push_u8(b, 0x83);
+        mc_buf_push_u8(b, modrm_byte(3, 5, X64_RSP));
+        mc_buf_push_u8(b, (uint8_t)(int8_t)imm);
+    } else {
+        mc_buf_push_u8(b, 0x81);
+        mc_buf_push_u8(b, modrm_byte(3, 5, X64_RSP));
+        mc_buf_push_u32(b, (uint32_t)imm);
+    }
+}
+
+static void emit_alu_rr64(McBuf *b, uint8_t opcode, X64Reg dst, X64Reg src) {
+    emit_rex_w(b, src, dst);
+    mc_buf_push_u8(b, opcode);
+    mc_buf_push_u8(b, modrm_byte(3, (uint8_t)src, (uint8_t)dst));
+}
+
+static void emit_imul_rr64(McBuf *b, X64Reg dst, X64Reg src) {
+    emit_rex_w(b, dst, src);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0xAF);
+    mc_buf_push_u8(b, modrm_byte(3, (uint8_t)dst, (uint8_t)src));
+}
+
+static void emit_cqo(McBuf *b) {
+    mc_buf_push_u8(b, 0x48);
+    mc_buf_push_u8(b, 0x99);
+}
+
+static void emit_div_r64(McBuf *b, X64Reg src, bool is_signed) {
+    emit_rex_w(b, X64_RAX, src);
+    mc_buf_push_u8(b, 0xF7);
+    mc_buf_push_u8(b, modrm_byte(3, is_signed ? 7 : 6, (uint8_t)src));
+}
+
+static void emit_shift_cl64(McBuf *b, uint8_t subop, X64Reg dst) {
+    emit_rex_w(b, X64_RAX, dst);
+    mc_buf_push_u8(b, 0xD3);
+    mc_buf_push_u8(b, modrm_byte(3, subop, (uint8_t)dst));
+}
+
+static void emit_unary_r64(McBuf *b, uint8_t subop, X64Reg dst) {
+    emit_rex_w(b, X64_RAX, dst);
+    mc_buf_push_u8(b, 0xF7);
+    mc_buf_push_u8(b, modrm_byte(3, subop, (uint8_t)dst));
+}
+
+static void emit_lea_rbp_disp(McBuf *b, X64Reg dst, int32_t disp) {
+    emit_rex_w(b, dst, X64_RBP);
+    mc_buf_push_u8(b, 0x8D);
+    emit_modrm_disp(b, (uint8_t)dst, X64_RBP, disp);
+}
+
+static void emit_lea_rip(McObject *obj, X64Reg dst, const char *sym) {
+    emit_rex_w(&obj->text, dst, X64_RAX);
+    mc_buf_push_u8(&obj->text, 0x8D);
+    mc_buf_push_u8(&obj->text, modrm_byte(0, (uint8_t)dst, 5));
+    size_t rel_off = obj->text.len;
+    mc_buf_push_u32(&obj->text, 0);
+    mc_add_reloc(obj, rel_off, sym, false);
+}
+
+static bool is_unsigned_type(IRType t) {
+    return t == IR_U8 || t == IR_U16 || t == IR_U32 ||
+           t == IR_U64 || t == IR_PTR || t == IR_BOOL;
+}
+
+static size_t ir_type_size(IRType t) {
+    switch (t) {
+        case IR_I8: case IR_U8: case IR_BOOL: return 1;
+        case IR_I16: case IR_U16:             return 2;
+        case IR_I32: case IR_U32: case IR_F32: return 4;
+        default:                              return 8;
+    }
+}
+
+static void emit_load_mem_disp(McBuf *b, X64Reg dst, X64Reg base, int32_t disp, IRType t) {
+    size_t sz = ir_type_size(t);
+    bool unsig = is_unsigned_type(t);
+    if (sz == 1) {
+        if (unsig) {
+            emit_rex_opt(b, false, dst, base);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xB6);
+        } else {
+            emit_rex_w(b, dst, base);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xBE);
+        }
+        emit_modrm_disp(b, (uint8_t)dst, base, disp);
+    } else if (sz == 2) {
+        if (unsig) {
+            emit_rex_opt(b, false, dst, base);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xB7);
+        } else {
+            emit_rex_w(b, dst, base);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xBF);
+        }
+        emit_modrm_disp(b, (uint8_t)dst, base, disp);
+    } else if (sz == 4) {
+        if (unsig) {
+            emit_rex_opt(b, false, dst, base);
+            mc_buf_push_u8(b, 0x8B);
+        } else {
+            emit_rex_w(b, dst, base);
+            mc_buf_push_u8(b, 0x63);
+        }
+        emit_modrm_disp(b, (uint8_t)dst, base, disp);
+    } else {
+        emit_rex_w(b, dst, base);
+        mc_buf_push_u8(b, 0x8B);
+        emit_modrm_disp(b, (uint8_t)dst, base, disp);
+    }
+}
+
+static void emit_store_mem_disp(McBuf *b, X64Reg base, int32_t disp, X64Reg src, size_t sz) {
+    if (sz == 1) {
+        uint8_t rex = rex_byte(false, src, X64_RAX, base);
+        if (rex != 0x40 || (int)src >= 4) {
+            mc_buf_push_u8(b, rex);
+        }
+        mc_buf_push_u8(b, 0x88);
+        emit_modrm_disp(b, (uint8_t)src, base, disp);
+    } else if (sz == 2) {
+        mc_buf_push_u8(b, 0x66);
+        emit_rex_opt(b, false, src, base);
+        mc_buf_push_u8(b, 0x89);
+        emit_modrm_disp(b, (uint8_t)src, base, disp);
+    } else if (sz == 4) {
+        emit_rex_opt(b, false, src, base);
+        mc_buf_push_u8(b, 0x89);
+        emit_modrm_disp(b, (uint8_t)src, base, disp);
+    } else {
+        emit_rex_w(b, src, base);
+        mc_buf_push_u8(b, 0x89);
+        emit_modrm_disp(b, (uint8_t)src, base, disp);
+    }
+}
+
+static void emit_load_rip_global(McObject *obj, X64Reg dst, const char *sym, IRType t) {
+    McBuf *b = &obj->text;
+    size_t sz = ir_type_size(t);
+    bool unsig = is_unsigned_type(t);
+    if (sz == 1) {
+        if (unsig) {
+            emit_rex_opt(b, false, dst, X64_RAX);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xB6);
+        } else {
+            emit_rex_w(b, dst, X64_RAX);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xBE);
+        }
+    } else if (sz == 2) {
+        if (unsig) {
+            emit_rex_opt(b, false, dst, X64_RAX);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xB7);
+        } else {
+            emit_rex_w(b, dst, X64_RAX);
+            mc_buf_push_u8(b, 0x0F);
+            mc_buf_push_u8(b, 0xBF);
+        }
+    } else if (sz == 4) {
+        if (unsig) {
+            emit_rex_opt(b, false, dst, X64_RAX);
+            mc_buf_push_u8(b, 0x8B);
+        } else {
+            emit_rex_w(b, dst, X64_RAX);
+            mc_buf_push_u8(b, 0x63);
+        }
+    } else {
+        emit_rex_w(b, dst, X64_RAX);
+        mc_buf_push_u8(b, 0x8B);
+    }
+    mc_buf_push_u8(b, modrm_byte(0, (uint8_t)dst, 5));
+    size_t rel_off = b->len;
+    mc_buf_push_u32(b, 0);
+    mc_add_reloc(obj, rel_off, sym, false);
+}
+
+static void emit_store_rip_global(McObject *obj, const char *sym, X64Reg src, size_t sz) {
+    McBuf *b = &obj->text;
+    if (sz == 1) {
+        uint8_t rex = rex_byte(false, src, X64_RAX, X64_RAX);
+        if (rex != 0x40 || (int)src >= 4) {
+            mc_buf_push_u8(b, rex);
+        }
+        mc_buf_push_u8(b, 0x88);
+    } else if (sz == 2) {
+        mc_buf_push_u8(b, 0x66);
+        emit_rex_opt(b, false, src, X64_RAX);
+        mc_buf_push_u8(b, 0x89);
+    } else if (sz == 4) {
+        emit_rex_opt(b, false, src, X64_RAX);
+        mc_buf_push_u8(b, 0x89);
+    } else {
+        emit_rex_w(b, src, X64_RAX);
+        mc_buf_push_u8(b, 0x89);
+    }
+    mc_buf_push_u8(b, modrm_byte(0, (uint8_t)src, 5));
+    size_t rel_off = b->len;
+    mc_buf_push_u32(b, 0);
+    mc_add_reloc(obj, rel_off, sym, false);
+}
+
+static uint8_t cmp_cc_code(IROp op, bool unsig) {
+    switch (op) {
+        case IR_CMP_EQ: return 0x04; /* e */
+        case IR_CMP_NE: return 0x05; /* ne */
+        case IR_CMP_LT: return unsig ? 0x02 : 0x0C; /* b / l */
+        case IR_CMP_LE: return unsig ? 0x06 : 0x0E; /* be / le */
+        case IR_CMP_GT: return unsig ? 0x07 : 0x0F; /* a / g */
+        case IR_CMP_GE: return unsig ? 0x03 : 0x0D; /* ae / ge */
+        default:        return 0x04;
+    }
+}
+
+static void emit_setcc_al(McBuf *b, uint8_t cc) {
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, (uint8_t)(0x90 | (cc & 0x0F)));
+    mc_buf_push_u8(b, 0xC0);
+}
+
+static void emit_movzx_eax_al(McBuf *b) {
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0xB6);
+    mc_buf_push_u8(b, 0xC0);
+}
+
+/* =========================================================================
+ * Inline ASM Kernel Opcode Encoder
+ * ========================================================================= */
+
+static bool mc_emit_asm_mnemonic(McBuf *b, const char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
+    if (len == 0) return true;
+
+    char cmd[64];
+    if (len >= sizeof(cmd)) {
+        fprintf(stderr, "Hata: inline asm komutu cok uzun: %s\n", s);
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        cmd[i] = (char)tolower((unsigned char)s[i]);
+    }
+    cmd[len] = '\0';
+
+    if (strcmp(cmd, "nop") == 0) {
+        mc_buf_push_u8(b, 0x90);
+    } else if (strcmp(cmd, "cli") == 0) {
+        mc_buf_push_u8(b, 0xFA);
+    } else if (strcmp(cmd, "sti") == 0) {
+        mc_buf_push_u8(b, 0xFB);
+    } else if (strcmp(cmd, "hlt") == 0) {
+        mc_buf_push_u8(b, 0xF4);
+    } else if (strcmp(cmd, "pause") == 0) {
+        mc_buf_push_u8(b, 0xF3);
+        mc_buf_push_u8(b, 0x90);
+    } else if (strcmp(cmd, "cld") == 0) {
+        mc_buf_push_u8(b, 0xFC);
+    } else if (strcmp(cmd, "std") == 0) {
+        mc_buf_push_u8(b, 0xFD);
+    } else if (strcmp(cmd, "lfence") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xAE);
+        mc_buf_push_u8(b, 0xE8);
+    } else if (strcmp(cmd, "mfence") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xAE);
+        mc_buf_push_u8(b, 0xF0);
+    } else if (strcmp(cmd, "sfence") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xAE);
+        mc_buf_push_u8(b, 0xF8);
+    } else if (strcmp(cmd, "cpuid") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xA2);
+    } else if (strcmp(cmd, "rdtsc") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x31);
+    } else if (strcmp(cmd, "syscall") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x05);
+    } else if (strcmp(cmd, "sysretq") == 0) {
+        mc_buf_push_u8(b, 0x48);
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x07);
+    } else if (strcmp(cmd, "iretq") == 0) {
+        mc_buf_push_u8(b, 0x48);
+        mc_buf_push_u8(b, 0xCF);
+    } else if (strcmp(cmd, "wbinvd") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x09);
+    } else if (strncmp(cmd, "invlpg", 6) == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x01);
+        mc_buf_push_u8(b, 0x38); /* invlpg [rax] */
+    } else if (strcmp(cmd, "ud2") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x0B);
+    } else if (strcmp(cmd, "int3") == 0) {
+        mc_buf_push_u8(b, 0xCC);
+    } else if (strcmp(cmd, "ret") == 0) {
+        mc_buf_push_u8(b, 0xC3);
+    } else if (strcmp(cmd, "leave") == 0) {
+        mc_buf_push_u8(b, 0xC9);
+    } else {
+        fprintf(stderr, "Hata: mc_x64 desteklenmeyen inline asm komutu: '%s'\n", cmd);
+        return false;
+    }
+    return true;
+}
+
+static bool mc_emit_inline_asm(McBuf *b, const char *asm_text) {
+    if (!asm_text || asm_text[0] == '\0') return true;
+    const char *p = asm_text;
+    while (*p) {
+        const char *sep = p;
+        while (*sep && *sep != ';' && *sep != '\n') sep++;
+        size_t n = (size_t)(sep - p);
+        char *line = (char *)malloc(n + 1);
+        if (!line) return false;
+        memcpy(line, p, n);
+        line[n] = '\0';
+        bool ok = mc_emit_asm_mnemonic(b, line);
+        free(line);
+        if (!ok) return false;
+        p = (*sep) ? sep + 1 : sep;
+    }
+    return true;
+}
+
+/* =========================================================================
+ * String Literal Havuzu ve Frame Layout
+ * ========================================================================= */
+
+typedef struct {
+    const char *data;
+    size_t      len;
+    size_t      rodata_off;
+    char        sym_name[32];
+} McStrEntry;
+
+typedef struct {
+    McStrEntry *items;
+    size_t      count;
+    size_t      cap;
+} McStrPool;
+
+static int mc_pool_add_str(McStrPool *pool, McObject *obj, const char *data, size_t len) {
+    for (size_t i = 0; i < pool->count; i++) {
+        if (pool->items[i].len == len &&
+            (len == 0 || memcmp(pool->items[i].data, data, len) == 0)) {
+            return (int)i;
+        }
+    }
+    if (pool->count == pool->cap) {
+        size_t ncap = pool->cap ? pool->cap * 2 : 16;
+        McStrEntry *narr = (McStrEntry *)realloc(pool->items, ncap * sizeof(McStrEntry));
+        if (!narr) return -1;
+        pool->items = narr;
+        pool->cap = ncap;
+    }
+    int idx = (int)pool->count++;
+    McStrEntry *e = &pool->items[idx];
+    e->data = data;
+    e->len = len;
+    e->rodata_off = obj->rodata.len;
+    snprintf(e->sym_name, sizeof(e->sym_name), ".Lstr_%d", idx);
+    mc_buf_push_bytes(&obj->rodata, data, len);
+    mc_buf_push_u8(&obj->rodata, 0);
+    mc_add_symbol(obj, e->sym_name, MC_SEC_RODATA, e->rodata_off, len + 1, false, false);
+    return idx;
+}
+
+static int mc_pool_find_str(const McStrPool *pool, const char *data, size_t len) {
+    for (size_t i = 0; i < pool->count; i++) {
+        if (pool->items[i].len == len &&
+            (len == 0 || memcmp(pool->items[i].data, data, len) == 0)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void mc_collect_strings(const IRModule *mod, McStrPool *pool, McObject *obj) {
+    for (size_t fi = 0; fi < mod->func_count; fi++) {
+        const IRFunc *f = &mod->funcs[fi];
+        if (f->is_extern) continue;
+        for (size_t ii = 0; ii < f->instr_count; ii++) {
+            const IRInstr *in = &f->instrs[ii];
+            if (in->dead) continue;
+            if (in->src1.kind == OP_IMM_STR) {
+                mc_pool_add_str(pool, obj, in->src1.as.imm_str.data, in->src1.as.imm_str.len);
+            }
+            if (in->src2.kind == OP_IMM_STR) {
+                mc_pool_add_str(pool, obj, in->src2.as.imm_str.data, in->src2.as.imm_str.len);
+            }
+            for (size_t k = 0; k < in->arg_count; k++) {
+                if (in->args[k].kind == OP_IMM_STR) {
+                    mc_pool_add_str(pool, obj, in->args[k].as.imm_str.data, in->args[k].as.imm_str.len);
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    size_t *local_rbp_off;
+    size_t *temp_rbp_off;
+    size_t  frame_size;
+} McFrameLayout;
+
+typedef struct {
+    size_t patch_off;
+    int    label_id;
+} McLabelPatch;
+
+typedef struct {
+    McLabelPatch *items;
+    size_t        count;
+    size_t        cap;
+} McPatchList;
+
+static void patch_list_add(McPatchList *pl, size_t off, int label_id) {
+    if (pl->count == pl->cap) {
+        size_t ncap = pl->cap ? pl->cap * 2 : 32;
+        McLabelPatch *np = (McLabelPatch *)realloc(pl->items, ncap * sizeof(McLabelPatch));
+        if (!np) return;
+        pl->items = np;
+        pl->cap = ncap;
+    }
+    pl->items[pl->count].patch_off = off;
+    pl->items[pl->count].label_id = label_id;
+    pl->count++;
+}
+
+static void mc_emit_load_op(McObject *obj, const IROperand *op, X64Reg reg,
+                            const IRFunc *f, const McFrameLayout *fl,
+                            const McStrPool *pool) {
+    McBuf *b = &obj->text;
+    switch (op->kind) {
+        case OP_IMM_INT:
+            emit_mov_r64_imm64(b, reg, op->as.imm_int);
+            break;
+        case OP_TEMP: {
+            int32_t off = -(int32_t)fl->temp_rbp_off[op->as.temp_id];
+            emit_load_mem_disp(b, reg, X64_RBP, off, IR_I64);
+            break;
+        }
+        case OP_LOCAL: {
+            int id = op->as.local_id;
+            int32_t off = -(int32_t)fl->local_rbp_off[id];
+            IRType lt = (id >= 0 && (size_t)id < f->local_count) ? f->local_types[id] : op->type;
+            emit_load_mem_disp(b, reg, X64_RBP, off, lt);
+            break;
+        }
+        case OP_GLOBAL:
+            emit_load_rip_global(obj, reg, op->as.global_name, op->type);
+            break;
+        case OP_IMM_STR: {
+            int sid = mc_pool_find_str(pool, op->as.imm_str.data, op->as.imm_str.len);
+            if (sid >= 0) {
+                emit_lea_rip(obj, reg, pool->items[sid].sym_name);
+            } else {
+                emit_xor_rr32(b, reg, reg);
+            }
+            break;
+        }
+        default:
+            emit_xor_rr32(b, reg, reg);
+            break;
+    }
+}
+
+static void mc_emit_store_op(McObject *obj, const IROperand *dst, X64Reg reg,
+                             const IRFunc *f, const McFrameLayout *fl) {
+    McBuf *b = &obj->text;
+    if (dst->kind == OP_TEMP) {
+        int32_t off = -(int32_t)fl->temp_rbp_off[dst->as.temp_id];
+        emit_store_mem_disp(b, X64_RBP, off, reg, 8);
+    } else if (dst->kind == OP_LOCAL) {
+        int id = dst->as.local_id;
+        int32_t off = -(int32_t)fl->local_rbp_off[id];
+        size_t sz = (id >= 0 && (size_t)id < f->local_count && f->local_sizes[id] > 0)
+                    ? f->local_sizes[id]
+                    : ir_type_size(dst->type);
+        emit_store_mem_disp(b, X64_RBP, off, reg, sz);
+    } else if (dst->kind == OP_GLOBAL) {
+        emit_store_rip_global(obj, dst->as.global_name, reg, ir_type_size(dst->type));
+    }
+}
+
+/* =========================================================================
+ * IR -> Makine Kodu Derleyici
+ * ========================================================================= */
+
+bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *obj) {
+    if (!mod || !opts || !obj) return false;
+    mc_object_init(obj);
+
+    RocaTarget target = opts->target;
+    if (target == TARGET_HOST) {
+#ifdef _WIN32
+        target = TARGET_WIN_X64;
+#else
+        target = TARGET_LINUX_X64;
+#endif
+    }
+    bool is_win64 = (target == TARGET_WIN_X64);
+
+    McStrPool pool;
+    memset(&pool, 0, sizeof(pool));
+    mc_collect_strings(mod, &pool, obj);
+
+    /* Globalleri yerlestir */
+    for (size_t i = 0; i < mod->global_count; i++) {
+        const IRGlobal *g = &mod->globals[i];
+        size_t al = g->align > 0 ? g->align : 8;
+        size_t sz = g->size > 0 ? g->size : 8;
+
+        if (g->is_const) {
+            while (obj->rodata.len % al != 0) mc_buf_push_u8(&obj->rodata, 0);
+            size_t off = obj->rodata.len;
+            if (g->has_init && g->init_int != 0) {
+                if (sz == 1) mc_buf_push_u8(&obj->rodata, (uint8_t)g->init_int);
+                else if (sz == 2) mc_buf_push_u16(&obj->rodata, (uint16_t)g->init_int);
+                else if (sz == 4) mc_buf_push_u32(&obj->rodata, (uint32_t)g->init_int);
+                else {
+                    mc_buf_push_u64(&obj->rodata, (uint64_t)g->init_int);
+                    for (size_t z = 8; z < sz; z++) mc_buf_push_u8(&obj->rodata, 0);
+                }
+            } else {
+                for (size_t z = 0; z < sz; z++) mc_buf_push_u8(&obj->rodata, 0);
+            }
+            mc_add_symbol(obj, g->name, MC_SEC_RODATA, off, sz, true, false);
+        } else if (g->has_init && g->init_int != 0) {
+            while (obj->data.len % al != 0) mc_buf_push_u8(&obj->data, 0);
+            size_t off = obj->data.len;
+            if (sz == 1) mc_buf_push_u8(&obj->data, (uint8_t)g->init_int);
+            else if (sz == 2) mc_buf_push_u16(&obj->data, (uint16_t)g->init_int);
+            else if (sz == 4) mc_buf_push_u32(&obj->data, (uint32_t)g->init_int);
+            else {
+                mc_buf_push_u64(&obj->data, (uint64_t)g->init_int);
+                for (size_t z = 8; z < sz; z++) mc_buf_push_u8(&obj->data, 0);
+            }
+            mc_add_symbol(obj, g->name, MC_SEC_DATA, off, sz, true, false);
+        } else {
+            obj->bss_size = mc_align_up(obj->bss_size, al);
+            size_t off = obj->bss_size;
+            obj->bss_size += sz;
+            mc_add_symbol(obj, g->name, MC_SEC_BSS, off, sz, true, false);
+        }
+    }
+
+    static const X64Reg win64_regs[4] = {X64_RCX, X64_RDX, X64_R8, X64_R9};
+    static const X64Reg sysv_regs[6]  = {X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9};
+    const X64Reg *arg_regs = is_win64 ? win64_regs : sysv_regs;
+    size_t reg_limit = is_win64 ? 4 : 6;
+
+    for (size_t fi = 0; fi < mod->func_count; fi++) {
+        const IRFunc *f = &mod->funcs[fi];
+        if (f->is_extern) continue;
+
+        /* Fonksiyonu 16-byte hizala (NOP dolgu) */
+        while (obj->text.len % 16 != 0) {
+            mc_buf_push_u8(&obj->text, 0x90);
+        }
+        size_t func_start = obj->text.len;
+
+        McFrameLayout fl;
+        memset(&fl, 0, sizeof(fl));
+        fl.local_rbp_off = f->local_count ? (size_t *)calloc(f->local_count, sizeof(size_t)) : NULL;
+        fl.temp_rbp_off = f->next_temp_id > 0 ? (size_t *)calloc((size_t)f->next_temp_id, sizeof(size_t)) : NULL;
+
+        size_t locals_size = 0;
+        for (size_t li = 0; li < f->local_count; li++) {
+            size_t sz = f->local_sizes[li] > 0 ? f->local_sizes[li] : 8;
+            size_t end_off = f->local_offsets[li] + sz;
+            fl.local_rbp_off[li] = end_off;
+            if (end_off > locals_size) locals_size = end_off;
+        }
+        locals_size = mc_align_up(locals_size, 8);
+
+        for (int ti = 0; ti < f->next_temp_id; ti++) {
+            fl.temp_rbp_off[ti] = locals_size + (size_t)(ti + 1) * 8;
+        }
+        size_t temps_size = (size_t)(f->next_temp_id > 0 ? f->next_temp_id : 0) * 8;
+
+        size_t max_call_args = 0;
+        for (size_t ii = 0; ii < f->instr_count; ii++) {
+            const IRInstr *in = &f->instrs[ii];
+            if (!in->dead && in->op == IR_CALL && in->arg_count > max_call_args) {
+                max_call_args = in->arg_count;
+            }
+        }
+        size_t out_arg_space = 0;
+        if (is_win64) {
+            out_arg_space = 32 + (max_call_args > 4 ? (max_call_args - 4) * 8 : 0);
+        } else {
+            out_arg_space = (max_call_args > 6 ? (max_call_args - 6) * 8 : 0);
+        }
+        fl.frame_size = mc_align_up(locals_size + temps_size + out_arg_space, 16);
+
+        int max_lbl = f->next_label_id > 0 ? f->next_label_id : 1;
+        int32_t *label_offsets = (int32_t *)malloc((size_t)max_lbl * sizeof(int32_t));
+        for (int li = 0; li < max_lbl; li++) label_offsets[li] = -1;
+        McPatchList patches = {NULL, 0, 0};
+
+        McBuf *b = &obj->text;
+
+        /* Prologue */
+        emit_push(b, X64_RBP);
+        emit_mov_rr64(b, X64_RBP, X64_RSP);
+        if (fl.frame_size > 0) {
+            emit_sub_rsp_imm32(b, (int32_t)fl.frame_size);
+        }
+
+        /* Parametreleri stack yuvalarina kaydet */
+        for (size_t pi = 0; pi < f->param_count && pi < f->local_count; pi++) {
+            size_t sz = f->local_sizes[pi] > 0 ? f->local_sizes[pi] : 8;
+            int32_t off = -(int32_t)fl.local_rbp_off[pi];
+            if (pi < reg_limit) {
+                emit_store_mem_disp(b, X64_RBP, off, arg_regs[pi], sz);
+            } else {
+                int32_t caller_off = (int32_t)((is_win64 ? 48 : 16) + (pi - reg_limit) * 8);
+                emit_load_mem_disp(b, X64_RAX, X64_RBP, caller_off, IR_I64);
+                emit_store_mem_disp(b, X64_RBP, off, X64_RAX, sz);
+            }
+        }
+
+        bool last_was_ret = false;
+        bool ok = true;
+        for (size_t ii = 0; ii < f->instr_count && ok; ii++) {
+            const IRInstr *in = &f->instrs[ii];
+            if (in->dead) continue;
+            last_was_ret = (in->op == IR_RET);
+
+            switch (in->op) {
+                case IR_NOP:
+                    break;
+
+                case IR_LABEL:
+                    if (in->dst.as.label_id >= 0 && in->dst.as.label_id < max_lbl) {
+                        label_offsets[in->dst.as.label_id] = (int32_t)b->len;
+                    }
+                    break;
+
+                case IR_JMP: {
+                    mc_buf_push_u8(b, 0xE9);
+                    size_t poff = b->len;
+                    mc_buf_push_u32(b, 0);
+                    patch_list_add(&patches, poff, in->dst.as.label_id);
+                    break;
+                }
+
+                case IR_JZ: {
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX); /* test rax, rax */
+                    mc_buf_push_u8(b, 0x0F);
+                    mc_buf_push_u8(b, 0x84); /* jz rel32 */
+                    size_t poff = b->len;
+                    mc_buf_push_u32(b, 0);
+                    patch_list_add(&patches, poff, in->dst.as.label_id);
+                    break;
+                }
+
+                case IR_JNZ: {
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX); /* test rax, rax */
+                    mc_buf_push_u8(b, 0x0F);
+                    mc_buf_push_u8(b, 0x85); /* jnz rel32 */
+                    size_t poff = b->len;
+                    mc_buf_push_u32(b, 0);
+                    patch_list_add(&patches, poff, in->dst.as.label_id);
+                    break;
+                }
+
+                case IR_MOV:
+                    if (in->dst.kind == OP_LOCAL && in->src1.kind == OP_LOCAL &&
+                        in->dst.as.local_id >= 0 && (size_t)in->dst.as.local_id < f->local_count &&
+                        f->local_sizes[in->dst.as.local_id] > 8) {
+                        size_t sz = f->local_sizes[in->dst.as.local_id];
+                        size_t dst_off = fl.local_rbp_off[in->dst.as.local_id];
+                        size_t src_off = fl.local_rbp_off[in->src1.as.local_id];
+                        size_t copied = 0;
+                        while (copied + 8 <= sz) {
+                            emit_load_mem_disp(b, X64_RAX, X64_RBP, -(int32_t)(src_off - copied), IR_I64);
+                            emit_store_mem_disp(b, X64_RBP, -(int32_t)(dst_off - copied), X64_RAX, 8);
+                            copied += 8;
+                        }
+                        while (copied < sz) {
+                            emit_load_mem_disp(b, X64_RAX, X64_RBP, -(int32_t)(src_off - copied), IR_U8);
+                            emit_store_mem_disp(b, X64_RBP, -(int32_t)(dst_off - copied), X64_RAX, 1);
+                            copied += 1;
+                        }
+                    } else {
+                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    }
+                    break;
+
+                case IR_ADD:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x01, X64_RAX, X64_RCX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_SUB:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x29, X64_RAX, X64_RCX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_MUL:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_imul_rr64(b, X64_RAX, X64_RCX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_DIV:
+                case IR_MOD:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    if (is_unsigned_type(in->type)) {
+                        emit_xor_rr32(b, X64_RDX, X64_RDX);
+                        emit_div_r64(b, X64_RCX, false);
+                    } else {
+                        emit_cqo(b);
+                        emit_div_r64(b, X64_RCX, true);
+                    }
+                    if (in->op == IR_MOD) {
+                        emit_mov_rr64(b, X64_RAX, X64_RDX);
+                    }
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_AND:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x21, X64_RAX, X64_RCX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_OR:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x09, X64_RAX, X64_RCX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_XOR:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x31, X64_RAX, X64_RCX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_SHL:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_shift_cl64(b, 4, X64_RAX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_SHR:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_shift_cl64(b, is_unsigned_type(in->type) ? 5 : 7, X64_RAX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_NEG:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    emit_unary_r64(b, 3, X64_RAX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_BITNOT:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    emit_unary_r64(b, 2, X64_RAX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_NOT:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX);
+                    emit_setcc_al(b, 0x04);
+                    emit_movzx_eax_al(b);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_CMP_EQ:
+                case IR_CMP_NE:
+                case IR_CMP_LT:
+                case IR_CMP_LE:
+                case IR_CMP_GT:
+                case IR_CMP_GE: {
+                    bool unsig = is_unsigned_type(in->src1.type) || is_unsigned_type(in->src2.type);
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x39, X64_RAX, X64_RCX); /* cmp rax, rcx */
+                    emit_setcc_al(b, cmp_cc_code(in->op, unsig));
+                    emit_movzx_eax_al(b);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+                }
+
+                case IR_LOAD:
+                    mc_emit_load_op(obj, &in->src1, X64_RCX, f, &fl, &pool);
+                    emit_load_mem_disp(b, X64_RAX, X64_RCX, 0, in->type);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_STORE:
+                    mc_emit_load_op(obj, &in->dst, X64_RCX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    emit_store_mem_disp(b, X64_RCX, 0, X64_RAX, ir_type_size(in->type));
+                    break;
+
+                case IR_ADDR_OF:
+                    if (in->src1.kind == OP_LOCAL) {
+                        int32_t off = -(int32_t)fl.local_rbp_off[in->src1.as.local_id];
+                        emit_lea_rbp_disp(b, X64_RAX, off);
+                    } else if (in->src1.kind == OP_GLOBAL) {
+                        emit_lea_rip(obj, X64_RAX, in->src1.as.global_name);
+                    } else {
+                        emit_xor_rr32(b, X64_RAX, X64_RAX);
+                    }
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_GEP:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                    emit_alu_rr64(b, 0x01, X64_RAX, X64_RCX);
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_CAST:
+                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    switch (in->type) {
+                        case IR_I8:
+                            mc_buf_push_u8(b, 0x48);
+                            mc_buf_push_u8(b, 0x0F);
+                            mc_buf_push_u8(b, 0xBE);
+                            mc_buf_push_u8(b, 0xC0);
+                            break;
+                        case IR_U8:
+                        case IR_BOOL:
+                            emit_movzx_eax_al(b);
+                            break;
+                        case IR_I16:
+                            mc_buf_push_u8(b, 0x48);
+                            mc_buf_push_u8(b, 0x0F);
+                            mc_buf_push_u8(b, 0xBF);
+                            mc_buf_push_u8(b, 0xC0);
+                            break;
+                        case IR_U16:
+                            mc_buf_push_u8(b, 0x0F);
+                            mc_buf_push_u8(b, 0xB7);
+                            mc_buf_push_u8(b, 0xC0);
+                            break;
+                        case IR_I32:
+                            mc_buf_push_u8(b, 0x48);
+                            mc_buf_push_u8(b, 0x63);
+                            mc_buf_push_u8(b, 0xC0);
+                            break;
+                        case IR_U32:
+                            emit_mov_rr32(b, X64_RAX, X64_RAX);
+                            break;
+                        default:
+                            break;
+                    }
+                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    break;
+
+                case IR_CALL: {
+                    for (size_t k = reg_limit; k < in->arg_count; k++) {
+                        int32_t stack_off = (int32_t)((is_win64 ? 32 : 0) + (k - reg_limit) * 8);
+                        mc_emit_load_op(obj, &in->args[k], X64_RAX, f, &fl, &pool);
+                        emit_store_mem_disp(b, X64_RSP, stack_off, X64_RAX, 8);
+                    }
+                    size_t reg_args = in->arg_count < reg_limit ? in->arg_count : reg_limit;
+                    for (size_t k = 0; k < reg_args; k++) {
+                        mc_emit_load_op(obj, &in->args[k], arg_regs[k], f, &fl, &pool);
+                    }
+                    mc_buf_push_u8(b, 0xE8); /* call rel32 */
+                    size_t rel_off = b->len;
+                    mc_buf_push_u32(b, 0);
+                    mc_add_reloc(obj, rel_off, in->call_name, true);
+                    if (in->dst.kind != OP_NONE) {
+                        mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    }
+                    break;
+                }
+
+                case IR_RET:
+                    if (in->src1.kind != OP_NONE) {
+                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    }
+                    emit_mov_rr64(b, X64_RSP, X64_RBP);
+                    emit_pop(b, X64_RBP);
+                    emit_ret(b);
+                    break;
+
+                case IR_ASM:
+                    if (!mc_emit_inline_asm(b, in->asm_text)) {
+                        ok = false;
+                    }
+                    break;
+            }
+        }
+
+        if (ok && !last_was_ret) {
+            emit_mov_rr64(b, X64_RSP, X64_RBP);
+            emit_pop(b, X64_RBP);
+            emit_ret(b);
+        }
+
+        /* Label'lari bagla */
+        for (size_t pi = 0; pi < patches.count; pi++) {
+            int lid = patches.items[pi].label_id;
+            size_t poff = patches.items[pi].patch_off;
+            if (lid >= 0 && lid < max_lbl && label_offsets[lid] >= 0) {
+                int32_t rel = label_offsets[lid] - (int32_t)(poff + 4);
+                mc_buf_patch_i32(b, poff, rel);
+            } else {
+                fprintf(stderr, "Hata: cozulemeyen label L%zu_%d\n", fi, lid);
+                ok = false;
+            }
+        }
+
+        size_t func_size = obj->text.len - func_start;
+        mc_add_symbol(obj, f->name, MC_SEC_TEXT, func_start, func_size, true, true);
+
+        free(patches.items);
+        free(label_offsets);
+        free(fl.local_rbp_off);
+        free(fl.temp_rbp_off);
+
+        if (!ok) {
+            free(pool.items);
+            mc_object_free(obj);
+            return false;
+        }
+    }
+
+    free(pool.items);
+    return true;
+}
+
+/* =========================================================================
+ * Sembol Arama Yardimcisi
+ * ========================================================================= */
+
+static int find_obj_symbol(const McObject *obj, const char *name) {
+    for (size_t i = 0; i < obj->sym_count; i++) {
+        if (strcmp(obj->syms[i].name, name) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* =========================================================================
+ * Flat Binary (.bin) Yazici
+ * ========================================================================= */
+
+bool mc_write_flat_bin(const McObject *obj, const char *path) {
+    if (!obj || !path) return false;
+
+    McBuf flat;
+    mc_buf_init(&flat);
+    mc_buf_push_bytes(&flat, obj->text.data, obj->text.len);
+
+    while (flat.len % 16 != 0) mc_buf_push_u8(&flat, 0);
+    size_t rodata_base = flat.len;
+    mc_buf_push_bytes(&flat, obj->rodata.data, obj->rodata.len);
+
+    while (flat.len % 16 != 0) mc_buf_push_u8(&flat, 0);
+    size_t data_base = flat.len;
+    mc_buf_push_bytes(&flat, obj->data.data, obj->data.len);
+
+    while (flat.len % 16 != 0) mc_buf_push_u8(&flat, 0);
+    size_t bss_base = flat.len;
+
+    for (size_t i = 0; i < obj->reloc_count; i++) {
+        const McReloc *r = &obj->relocs[i];
+        int si = find_obj_symbol(obj, r->symbol);
+        if (si < 0) {
+            fprintf(stderr, "Hata: flat binary icinde tanimsiz sembol: %s\n", r->symbol);
+            mc_buf_free(&flat);
+            return false;
+        }
+        const McSymbol *s = &obj->syms[si];
+        size_t target_off = s->offset;
+        if (s->section == MC_SEC_RODATA) target_off += rodata_base;
+        else if (s->section == MC_SEC_DATA) target_off += data_base;
+        else if (s->section == MC_SEC_BSS) target_off += bss_base;
+
+        int32_t rel = (int32_t)target_off - (int32_t)(r->offset + 4);
+        mc_buf_patch_i32(&flat, r->offset, rel);
+    }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        mc_buf_free(&flat);
+        return false;
+    }
+    bool ok = (flat.len == 0 || fwrite(flat.data, 1, flat.len, f) == flat.len);
+    fclose(f);
+    mc_buf_free(&flat);
+    return ok;
+}
+
+/* =========================================================================
+ * ELF64 ET_REL (.o) Yazici
+ * ========================================================================= */
+
+static uint32_t strtab_add(McBuf *strtab, const char *s) {
+    uint32_t off = (uint32_t)strtab->len;
+    mc_buf_push_bytes(strtab, s, strlen(s) + 1);
+    return off;
+}
+
+typedef struct {
+    char  *name;
+    bool   is_func;
+} ExternSymList;
+
+static int collect_externs(const McObject *obj, ExternSymList **out_list, size_t *out_count) {
+    ExternSymList *list = NULL;
+    size_t count = 0, cap = 0;
+    for (size_t i = 0; i < obj->reloc_count; i++) {
+        const char *sym = obj->relocs[i].symbol;
+        if (find_obj_symbol(obj, sym) >= 0) continue;
+        bool found = false;
+        for (size_t j = 0; j < count; j++) {
+            if (strcmp(list[j].name, sym) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (count == cap) {
+                size_t ncap = cap ? cap * 2 : 16;
+                ExternSymList *nl = (ExternSymList *)realloc(list, ncap * sizeof(ExternSymList));
+                if (!nl) {
+                    free(list);
+                    return -1;
+                }
+                list = nl;
+                cap = ncap;
+            }
+            list[count].name = mc_strdup(sym);
+            list[count].is_func = obj->relocs[i].is_call;
+            count++;
+        }
+    }
+    *out_list = list;
+    *out_count = count;
+    return 0;
+}
+
+static void elf_push_shdr(McBuf *b, uint32_t name, uint32_t type, uint64_t flags,
+                          uint64_t addr, uint64_t offset, uint64_t size,
+                          uint32_t link, uint32_t info, uint64_t addralign, uint64_t entsize) {
+    mc_buf_push_u32(b, name);
+    mc_buf_push_u32(b, type);
+    mc_buf_push_u64(b, flags);
+    mc_buf_push_u64(b, addr);
+    mc_buf_push_u64(b, offset);
+    mc_buf_push_u64(b, size);
+    mc_buf_push_u32(b, link);
+    mc_buf_push_u32(b, info);
+    mc_buf_push_u64(b, addralign);
+    mc_buf_push_u64(b, entsize);
+}
+
+static void elf_push_sym(McBuf *b, uint32_t name, uint8_t info, uint8_t other,
+                         uint16_t shndx, uint64_t value, uint64_t size) {
+    mc_buf_push_u32(b, name);
+    mc_buf_push_u8(b, info);
+    mc_buf_push_u8(b, other);
+    mc_buf_push_u16(b, shndx);
+    mc_buf_push_u64(b, value);
+    mc_buf_push_u64(b, size);
+}
+
+bool mc_write_elf64_obj(const McObject *obj, const char *path) {
+    if (!obj || !path) return false;
+
+    ExternSymList *externs = NULL;
+    size_t extern_count = 0;
+    if (collect_externs(obj, &externs, &extern_count) < 0) return false;
+
+    McBuf shstrtab, strtab, symtab, rela_text;
+    mc_buf_init(&shstrtab);
+    mc_buf_init(&strtab);
+    mc_buf_init(&symtab);
+    mc_buf_init(&rela_text);
+
+    mc_buf_push_u8(&shstrtab, 0);
+    mc_buf_push_u8(&strtab, 0);
+
+    uint32_t sh_text = strtab_add(&shstrtab, ".text");
+    uint32_t sh_rodata = strtab_add(&shstrtab, ".rodata");
+    uint32_t sh_data = strtab_add(&shstrtab, ".data");
+    uint32_t sh_bss = strtab_add(&shstrtab, ".bss");
+    uint32_t sh_rela_text = strtab_add(&shstrtab, ".rela.text");
+    uint32_t sh_symtab = strtab_add(&shstrtab, ".symtab");
+    uint32_t sh_strtab = strtab_add(&shstrtab, ".strtab");
+    uint32_t sh_shstrtab = strtab_add(&shstrtab, ".shstrtab");
+
+    /* Section indices:
+     * 0: NULL
+     * 1: .text
+     * 2: .rodata
+     * 3: .data
+     * 4: .bss
+     * 5: .rela.text
+     * 6: .symtab
+     * 7: .strtab
+     * 8: .shstrtab
+     */
+
+    /* Sembol tablosu: once NULL (0), sonra LOCAL semboller, sonra GLOBAL semboller */
+    elf_push_sym(&symtab, 0, 0, 0, 0, 0, 0);
+    uint32_t elf_sym_idx = 1;
+
+    uint32_t *local_sym_map = obj->sym_count ? (uint32_t *)calloc(obj->sym_count, sizeof(uint32_t)) : NULL;
+    for (size_t i = 0; i < obj->sym_count; i++) {
+        const McSymbol *s = &obj->syms[i];
+        if (s->is_global) continue;
+        uint32_t nm = strtab_add(&strtab, s->name);
+        uint16_t shndx = (uint16_t)s->section;
+        uint8_t st_type = s->is_func ? 2 : 1; /* STT_FUNC=2, STT_OBJECT=1 */
+        elf_push_sym(&symtab, nm, (uint8_t)((0 << 4) | st_type), 0, shndx, s->offset, s->size);
+        local_sym_map[i] = elf_sym_idx++;
+    }
+
+    uint32_t first_global = elf_sym_idx;
+
+    for (size_t i = 0; i < obj->sym_count; i++) {
+        const McSymbol *s = &obj->syms[i];
+        if (!s->is_global) continue;
+        uint32_t nm = strtab_add(&strtab, s->name);
+        uint16_t shndx = (uint16_t)s->section;
+        uint8_t st_type = s->is_func ? 2 : 1;
+        elf_push_sym(&symtab, nm, (uint8_t)((1 << 4) | st_type), 0, shndx, s->offset, s->size);
+        local_sym_map[i] = elf_sym_idx++;
+    }
+
+    uint32_t *ext_sym_map = extern_count ? (uint32_t *)calloc(extern_count, sizeof(uint32_t)) : NULL;
+    for (size_t i = 0; i < extern_count; i++) {
+        uint32_t nm = strtab_add(&strtab, externs[i].name);
+        elf_push_sym(&symtab, nm, (uint8_t)((1 << 4) | 0), 0, 0, 0, 0);
+        ext_sym_map[i] = elf_sym_idx++;
+    }
+
+    /* .rela.text */
+    for (size_t i = 0; i < obj->reloc_count; i++) {
+        const McReloc *r = &obj->relocs[i];
+        uint32_t sidx = 0;
+        int li = find_obj_symbol(obj, r->symbol);
+        if (li >= 0) {
+            sidx = local_sym_map[li];
+        } else {
+            for (size_t j = 0; j < extern_count; j++) {
+                if (strcmp(externs[j].name, r->symbol) == 0) {
+                    sidx = ext_sym_map[j];
+                    break;
+                }
+            }
+        }
+        uint32_t rtype = r->is_call ? 4u : 2u; /* R_X86_64_PLT32=4, R_X86_64_PC32=2 */
+        uint64_t r_info = ((uint64_t)sidx << 32) | (uint64_t)rtype;
+        mc_buf_push_u64(&rela_text, r->offset);
+        mc_buf_push_u64(&rela_text, r_info);
+        mc_buf_push_u64(&rela_text, (uint64_t)(int64_t)-4);
+    }
+
+    /* Dosya yerlesimini hesapla (ELF header = 64 byte) */
+    uint64_t off_text = 64;
+    uint64_t off_rodata = mc_align_up(off_text + obj->text.len, 8);
+    uint64_t off_data = mc_align_up(off_rodata + obj->rodata.len, 8);
+    uint64_t off_bss = mc_align_up(off_data + obj->data.len, 8);
+    uint64_t off_rela = off_bss; /* .bss SHT_NOBITS */
+    uint64_t off_symtab = mc_align_up(off_rela + rela_text.len, 8);
+    uint64_t off_strtab = off_symtab + symtab.len;
+    uint64_t off_shstrtab = off_strtab + strtab.len;
+    uint64_t off_shdrs = mc_align_up(off_shstrtab + shstrtab.len, 8);
+
+    McBuf file_buf;
+    mc_buf_init(&file_buf);
+
+    /* ELF64 Header */
+    uint8_t ident[16] = {
+        0x7F, 'E', 'L', 'F',
+        2, /* ELFCLASS64 */
+        1, /* ELFDATA2LSB */
+        1, /* EV_CURRENT */
+        0, /* ELFOSABI_NONE */
+        0, 0, 0, 0, 0, 0, 0, 0
+    };
+    mc_buf_push_bytes(&file_buf, ident, 16);
+    mc_buf_push_u16(&file_buf, 1);  /* ET_REL */
+    mc_buf_push_u16(&file_buf, 62); /* EM_X86_64 */
+    mc_buf_push_u32(&file_buf, 1);  /* EV_CURRENT */
+    mc_buf_push_u64(&file_buf, 0);  /* e_entry */
+    mc_buf_push_u64(&file_buf, 0);  /* e_phoff */
+    mc_buf_push_u64(&file_buf, off_shdrs); /* e_shoff */
+    mc_buf_push_u32(&file_buf, 0);  /* e_flags */
+    mc_buf_push_u16(&file_buf, 64); /* e_ehsize */
+    mc_buf_push_u16(&file_buf, 0);  /* e_phentsize */
+    mc_buf_push_u16(&file_buf, 0);  /* e_phnum */
+    mc_buf_push_u16(&file_buf, 64); /* e_shentsize */
+    mc_buf_push_u16(&file_buf, 9);  /* e_shnum */
+    mc_buf_push_u16(&file_buf, 8);  /* e_shstrndx */
+
+    /* Section Data */
+    mc_buf_push_bytes(&file_buf, obj->text.data, obj->text.len);
+    while (file_buf.len < off_rodata) mc_buf_push_u8(&file_buf, 0);
+    mc_buf_push_bytes(&file_buf, obj->rodata.data, obj->rodata.len);
+    while (file_buf.len < off_data) mc_buf_push_u8(&file_buf, 0);
+    mc_buf_push_bytes(&file_buf, obj->data.data, obj->data.len);
+    while (file_buf.len < off_rela) mc_buf_push_u8(&file_buf, 0);
+    mc_buf_push_bytes(&file_buf, rela_text.data, rela_text.len);
+    while (file_buf.len < off_symtab) mc_buf_push_u8(&file_buf, 0);
+    mc_buf_push_bytes(&file_buf, symtab.data, symtab.len);
+    mc_buf_push_bytes(&file_buf, strtab.data, strtab.len);
+    mc_buf_push_bytes(&file_buf, shstrtab.data, shstrtab.len);
+    while (file_buf.len < off_shdrs) mc_buf_push_u8(&file_buf, 0);
+
+    /* Section Headers (9 adet) */
+    /* 0: SHT_NULL */
+    elf_push_shdr(&file_buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    /* 1: .text */
+    elf_push_shdr(&file_buf, sh_text, 1 /*SHT_PROGBITS*/, 6 /*ALLOC|EXEC*/, 0, off_text, obj->text.len, 0, 0, 16, 0);
+    /* 2: .rodata */
+    elf_push_shdr(&file_buf, sh_rodata, 1 /*SHT_PROGBITS*/, 2 /*ALLOC*/, 0, off_rodata, obj->rodata.len, 0, 0, 8, 0);
+    /* 3: .data */
+    elf_push_shdr(&file_buf, sh_data, 1 /*SHT_PROGBITS*/, 3 /*ALLOC|WRITE*/, 0, off_data, obj->data.len, 0, 0, 8, 0);
+    /* 4: .bss */
+    elf_push_shdr(&file_buf, sh_bss, 8 /*SHT_NOBITS*/, 3 /*ALLOC|WRITE*/, 0, off_bss, obj->bss_size, 0, 0, 8, 0);
+    /* 5: .rela.text */
+    elf_push_shdr(&file_buf, sh_rela_text, 4 /*SHT_RELA*/, 0x40 /*INFO_LINK*/, 0, off_rela, rela_text.len, 6 /*.symtab*/, 1 /*.text*/, 8, 24);
+    /* 6: .symtab */
+    elf_push_shdr(&file_buf, sh_symtab, 2 /*SHT_SYMTAB*/, 0, 0, off_symtab, symtab.len, 7 /*.strtab*/, first_global, 8, 24);
+    /* 7: .strtab */
+    elf_push_shdr(&file_buf, sh_strtab, 3 /*SHT_STRTAB*/, 0, 0, off_strtab, strtab.len, 0, 0, 1, 0);
+    /* 8: .shstrtab */
+    elf_push_shdr(&file_buf, sh_shstrtab, 3 /*SHT_STRTAB*/, 0, 0, off_shstrtab, shstrtab.len, 0, 0, 1, 0);
+
+    FILE *f = fopen(path, "wb");
+    bool ok = false;
+    if (f) {
+        ok = (fwrite(file_buf.data, 1, file_buf.len, f) == file_buf.len);
+        fclose(f);
+    }
+
+    mc_buf_free(&file_buf);
+    mc_buf_free(&shstrtab);
+    mc_buf_free(&strtab);
+    mc_buf_free(&symtab);
+    mc_buf_free(&rela_text);
+    free(local_sym_map);
+    free(ext_sym_map);
+    for (size_t i = 0; i < extern_count; i++) free(externs[i].name);
+    free(externs);
+    return ok;
+}
+
+/* =========================================================================
+ * Windows PE/COFF x86_64 (.obj) Yazici
+ * ========================================================================= */
+
+static void coff_push_sym(McBuf *symtab, McBuf *strtab, const char *name,
+                          uint32_t value, int16_t sec_num, uint16_t type, uint8_t sclass) {
+    size_t len = strlen(name);
+    if (len <= 8) {
+        uint8_t short_name[8];
+        memset(short_name, 0, 8);
+        memcpy(short_name, name, len);
+        mc_buf_push_bytes(symtab, short_name, 8);
+    } else {
+        uint32_t str_off = (uint32_t)strtab->len;
+        mc_buf_push_bytes(strtab, name, len + 1);
+        mc_buf_push_u32(symtab, 0);
+        mc_buf_push_u32(symtab, str_off);
+    }
+    mc_buf_push_u32(symtab, value);
+    mc_buf_push_u16(symtab, (uint16_t)sec_num);
+    mc_buf_push_u16(symtab, type);
+    mc_buf_push_u8(symtab, sclass);
+    mc_buf_push_u8(symtab, 0); /* NumberOfAuxSymbols */
+}
+
+static void coff_push_shdr(McBuf *b, const char *name8, uint32_t raw_size,
+                           uint32_t raw_ptr, uint32_t reloc_ptr, uint16_t nreloc,
+                           uint32_t chars) {
+    uint8_t nm[8];
+    memset(nm, 0, 8);
+    size_t n = strlen(name8);
+    if (n > 8) n = 8;
+    memcpy(nm, name8, n);
+    mc_buf_push_bytes(b, nm, 8);
+    mc_buf_push_u32(b, 0); /* VirtualSize */
+    mc_buf_push_u32(b, 0); /* VirtualAddress */
+    mc_buf_push_u32(b, raw_size);
+    mc_buf_push_u32(b, raw_ptr);
+    mc_buf_push_u32(b, reloc_ptr);
+    mc_buf_push_u32(b, 0); /* PointerToLinenumbers */
+    mc_buf_push_u16(b, nreloc);
+    mc_buf_push_u16(b, 0); /* NumberOfLinenumbers */
+    mc_buf_push_u32(b, chars);
+}
+
+bool mc_write_coff_obj(const McObject *obj, const char *path) {
+    if (!obj || !path) return false;
+
+    ExternSymList *externs = NULL;
+    size_t extern_count = 0;
+    if (collect_externs(obj, &externs, &extern_count) < 0) return false;
+
+    McBuf symtab, strtab, relocs;
+    mc_buf_init(&symtab);
+    mc_buf_init(&strtab);
+    mc_buf_init(&relocs);
+
+    /* COFF string table ilk 4 bayti toplam boyuttur (sonradan patch edilir) */
+    mc_buf_push_u32(&strtab, 4);
+
+    /* Sections (1-based):
+     * 1: .text
+     * 2: .rdata
+     * 3: .data
+     * 4: .bss
+     */
+    uint32_t coff_sym_idx = 0;
+    uint32_t *sym_map = obj->sym_count ? (uint32_t *)calloc(obj->sym_count, sizeof(uint32_t)) : NULL;
+    for (size_t i = 0; i < obj->sym_count; i++) {
+        const McSymbol *s = &obj->syms[i];
+        uint16_t type = s->is_func ? 0x0020 : 0x0000;
+        uint8_t sclass = s->is_global ? 2 /*EXTERNAL*/ : 3 /*STATIC*/;
+        coff_push_sym(&symtab, &strtab, s->name, (uint32_t)s->offset, (int16_t)s->section, type, sclass);
+        sym_map[i] = coff_sym_idx++;
+    }
+
+    uint32_t *ext_map = extern_count ? (uint32_t *)calloc(extern_count, sizeof(uint32_t)) : NULL;
+    for (size_t i = 0; i < extern_count; i++) {
+        coff_push_sym(&symtab, &strtab, externs[i].name, 0, 0, externs[i].is_func ? 0x0020 : 0x0000, 2);
+        ext_map[i] = coff_sym_idx++;
+    }
+
+    /* String table boyutunu guncelle */
+    mc_buf_patch_i32(&strtab, 0, (int32_t)strtab.len);
+
+    /* .text relocations (IMAGE_RELOCATION: 10 byte each) */
+    for (size_t i = 0; i < obj->reloc_count; i++) {
+        const McReloc *r = &obj->relocs[i];
+        uint32_t sidx = 0;
+        int li = find_obj_symbol(obj, r->symbol);
+        if (li >= 0) {
+            sidx = sym_map[li];
+        } else {
+            for (size_t j = 0; j < extern_count; j++) {
+                if (strcmp(externs[j].name, r->symbol) == 0) {
+                    sidx = ext_map[j];
+                    break;
+                }
+            }
+        }
+        mc_buf_push_u32(&relocs, (uint32_t)r->offset);
+        mc_buf_push_u32(&relocs, sidx);
+        mc_buf_push_u16(&relocs, 0x0004); /* IMAGE_REL_AMD64_REL32 */
+    }
+
+    uint16_t num_secs = 4;
+    uint32_t hdr_size = 20 + num_secs * 40;
+    uint32_t ptr_text = obj->text.len > 0 ? hdr_size : 0;
+    uint32_t cur_off = hdr_size + (uint32_t)obj->text.len;
+    cur_off = (uint32_t)mc_align_up(cur_off, 4);
+
+    uint32_t ptr_relocs = relocs.len > 0 ? cur_off : 0;
+    cur_off += (uint32_t)relocs.len;
+    cur_off = (uint32_t)mc_align_up(cur_off, 8);
+
+    uint32_t ptr_rdata = obj->rodata.len > 0 ? cur_off : 0;
+    cur_off += (uint32_t)obj->rodata.len;
+    cur_off = (uint32_t)mc_align_up(cur_off, 8);
+
+    uint32_t ptr_data = obj->data.len > 0 ? cur_off : 0;
+    cur_off += (uint32_t)obj->data.len;
+    cur_off = (uint32_t)mc_align_up(cur_off, 4);
+
+    uint32_t ptr_symtab = cur_off;
+
+    McBuf file_buf;
+    mc_buf_init(&file_buf);
+
+    /* IMAGE_FILE_HEADER (20 bytes) */
+    mc_buf_push_u16(&file_buf, 0x8664); /* AMD64 */
+    mc_buf_push_u16(&file_buf, num_secs);
+    mc_buf_push_u32(&file_buf, 0); /* TimeDateStamp */
+    mc_buf_push_u32(&file_buf, ptr_symtab);
+    mc_buf_push_u32(&file_buf, coff_sym_idx);
+    mc_buf_push_u16(&file_buf, 0); /* SizeOfOptionalHeader */
+    mc_buf_push_u16(&file_buf, 0); /* Characteristics */
+
+    /* Section Headers */
+    coff_push_shdr(&file_buf, ".text", (uint32_t)obj->text.len, ptr_text, ptr_relocs,
+                   (uint16_t)obj->reloc_count, 0x60500020u);
+    coff_push_shdr(&file_buf, ".rdata", (uint32_t)obj->rodata.len, ptr_rdata, 0, 0, 0x40400040u);
+    coff_push_shdr(&file_buf, ".data", (uint32_t)obj->data.len, ptr_data, 0, 0, 0xC0400040u);
+    coff_push_shdr(&file_buf, ".bss", (uint32_t)obj->bss_size, 0, 0, 0, 0xC0400080u);
+
+    /* Raw Data */
+    if (obj->text.len > 0) mc_buf_push_bytes(&file_buf, obj->text.data, obj->text.len);
+    if (relocs.len > 0) {
+        while (file_buf.len < ptr_relocs) mc_buf_push_u8(&file_buf, 0);
+        mc_buf_push_bytes(&file_buf, relocs.data, relocs.len);
+    }
+    if (obj->rodata.len > 0) {
+        while (file_buf.len < ptr_rdata) mc_buf_push_u8(&file_buf, 0);
+        mc_buf_push_bytes(&file_buf, obj->rodata.data, obj->rodata.len);
+    }
+    if (obj->data.len > 0) {
+        while (file_buf.len < ptr_data) mc_buf_push_u8(&file_buf, 0);
+        mc_buf_push_bytes(&file_buf, obj->data.data, obj->data.len);
+    }
+    while (file_buf.len < ptr_symtab) mc_buf_push_u8(&file_buf, 0);
+    mc_buf_push_bytes(&file_buf, symtab.data, symtab.len);
+    mc_buf_push_bytes(&file_buf, strtab.data, strtab.len);
+
+    FILE *f = fopen(path, "wb");
+    bool ok = false;
+    if (f) {
+        ok = (fwrite(file_buf.data, 1, file_buf.len, f) == file_buf.len);
+        fclose(f);
+    }
+
+    mc_buf_free(&file_buf);
+    mc_buf_free(&symtab);
+    mc_buf_free(&strtab);
+    mc_buf_free(&relocs);
+    free(sym_map);
+    free(ext_map);
+    for (size_t i = 0; i < extern_count; i++) free(externs[i].name);
+    free(externs);
+    return ok;
+}
