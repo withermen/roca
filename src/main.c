@@ -1,7 +1,17 @@
 #include "roca.h"
+#include "lexer.h"
+#include "parser.h"
+#include "sema.h"
+#include "ir.h"
+#include "opt.h"
+#include "codegen.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 char *roca_read_file(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
@@ -31,6 +41,16 @@ char *roca_strdup_n(const char *s, size_t n) {
     memcpy(out, s, n);
     out[n] = '\0';
     return out;
+}
+
+static void derive_stem(const char *path, char *out, size_t out_sz) {
+    size_t len = strlen(path);
+    if (len >= 4 && strcmp(path + len - 4, ".rca") == 0) {
+        len -= 4;
+    }
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, path, len);
+    out[len] = '\0';
 }
 
 static void print_usage(void) {
@@ -126,7 +146,123 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("Roca derleniyor: %s (%zu bayt)\n", opts.input_path, len);
+    int exit_code = 1;
+    Lexer lex;
+    lexer_init(&lex, src, len);
+
+    Parser parser;
+    parser_init(&parser, &lex);
+    Program prog = parser_parse_program(&parser);
+    if (parser.had_error) {
+        ast_free_program(&prog);
+        free(src);
+        return 1;
+    }
+
+    SemaContext sema;
+    sema_init(&sema);
+    if (!sema_analyze(&prog, &sema)) {
+        sema_free(&sema);
+        ast_free_program(&prog);
+        free(src);
+        return 1;
+    }
+
+    IRModule *ir = ir_build(&prog, &sema);
+    if (!ir) {
+        fprintf(stderr, "Hata: IR uretimi basarisiz.\n");
+        sema_free(&sema);
+        ast_free_program(&prog);
+        free(src);
+        return 1;
+    }
+
+    opt_run(ir, opts.opt_level);
+
+    if (opts.emit_ir) {
+        ir_dump(ir, stdout);
+    }
+
+    char stem[512];
+    derive_stem(opts.input_path, stem, sizeof(stem));
+
+    char default_out[544];
+    const char *out_path = opts.output_path;
+    bool is_obj = opts.freestanding || opts.compile_only;
+    if (!out_path) {
+        if (is_obj) {
+            snprintf(default_out, sizeof(default_out), "%s.o", stem);
+        } else {
+#ifdef _WIN32
+            snprintf(default_out, sizeof(default_out), "%s.exe", stem);
+#else
+            snprintf(default_out, sizeof(default_out), "%s", stem);
+#endif
+        }
+        out_path = default_out;
+    }
+
+    char asm_path[544];
+    if (opts.emit_asm) {
+        snprintf(asm_path, sizeof(asm_path), "%s.s", stem);
+    } else {
+        snprintf(asm_path, sizeof(asm_path), "%s.roca_tmp.s", stem);
+    }
+
+    if (!codegen_x64(ir, &opts, asm_path)) {
+        fprintf(stderr, "Hata: Assembly uretimi basarisiz: %s\n", asm_path);
+        ir_free(ir);
+        sema_free(&sema);
+        ast_free_program(&prog);
+        free(src);
+        return 1;
+    }
+
+    char cmd[1280];
+    if (is_obj) {
+        snprintf(cmd, sizeof(cmd),
+                 "gcc -c -ffreestanding -mno-red-zone \"%s\" -o \"%s\"",
+                 asm_path, out_path);
+    } else {
+        snprintf(cmd, sizeof(cmd),
+                 "gcc \"%s\" -o \"%s\"",
+                 asm_path, out_path);
+    }
+
+    int rc = system(cmd);
+    if (!opts.emit_asm) {
+        remove(asm_path);
+    }
+
+    if (rc != 0) {
+        fprintf(stderr, "Hata: gcc basarisiz (kod=%d).\n", rc);
+        ir_free(ir);
+        sema_free(&sema);
+        ast_free_program(&prog);
+        free(src);
+        return 1;
+    }
+
+    if (opts.run_after && !is_obj) {
+        char run_cmd[600];
+#ifdef _WIN32
+        snprintf(run_cmd, sizeof(run_cmd), "\"%s\"", out_path);
+        exit_code = system(run_cmd);
+#else
+        snprintf(run_cmd, sizeof(run_cmd), "./\"%s\"", out_path);
+        int wstat = system(run_cmd);
+        exit_code = WIFEXITED(wstat) ? WEXITSTATUS(wstat) : 1;
+#endif
+        if (!opts.output_path) {
+            remove(out_path);
+        }
+    } else {
+        exit_code = 0;
+    }
+
+    ir_free(ir);
+    sema_free(&sema);
+    ast_free_program(&prog);
     free(src);
-    return 0;
+    return exit_code;
 }
