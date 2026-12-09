@@ -28,6 +28,24 @@ int main(void) {
     return (int)(acc & 0xFF);
 }
 "@
+        NasmCode = @"
+section .text
+global main
+main:
+    xor eax, eax
+    xor ecx, ecx
+    mov r8d, 200000000
+.loop:
+    mov rdx, rcx
+    xor rdx, 0x5A5A5A5A
+    add rax, rdx
+    and eax, 0x7FFFFFFF
+    inc rcx
+    cmp rcx, r8
+    jl .loop
+    and eax, 0xFF
+    ret
+"@
     },
     @{
         Name = "2. Recursive Fib 38"
@@ -52,6 +70,38 @@ static int64_t fib(int64_t n) {
 int main(void) {
     return (int)fib(38);
 }
+"@
+        NasmCode = @"
+section .text
+global main
+
+fib:
+    cmp rcx, 1
+    jle .base
+    push rbx
+    push rdi
+    sub rsp, 40
+    mov rbx, rcx
+    lea rcx, [rbx - 1]
+    call fib
+    mov rdi, rax
+    lea rcx, [rbx - 2]
+    call fib
+    add rax, rdi
+    add rsp, 40
+    pop rdi
+    pop rbx
+    ret
+.base:
+    mov rax, rcx
+    ret
+
+main:
+    sub rsp, 40
+    mov ecx, 38
+    call fib
+    add rsp, 40
+    ret
 "@
     },
     @{
@@ -100,6 +150,55 @@ int main(void) {
     return (int)count;
 }
 "@
+        NasmCode = @"
+section .text
+global main
+
+is_prime:
+    cmp rcx, 2
+    jl .not_prime
+    je .prime
+    test rcx, 1
+    jz .not_prime
+    mov r8, 3
+.loop:
+    mov rax, r8
+    imul rax, r8
+    cmp rax, rcx
+    jg .prime
+    mov rax, rcx
+    cqo
+    idiv r8
+    test rdx, rdx
+    jz .not_prime
+    add r8, 2
+    jmp .loop
+.prime:
+    mov eax, 1
+    ret
+.not_prime:
+    xor eax, eax
+    ret
+
+main:
+    push rbx
+    push rdi
+    sub rsp, 40
+    xor edi, edi
+    mov ebx, 2
+.main_loop:
+    mov rcx, rbx
+    call is_prime
+    add rdi, rax
+    inc rbx
+    cmp rbx, 100000
+    jle .main_loop
+    mov rax, rdi
+    add rsp, 40
+    pop rdi
+    pop rbx
+    ret
+"@
     },
     @{
         Name = "4. Float f64 50M"
@@ -126,22 +225,64 @@ int main(void) {
     return (int)(int64_t)(sum * 1000000.0);
 }
 "@
+        NasmCode = @"
+section .rdata align=8
+    one:     dq 1.0
+    million: dq 1000000.0
+
+section .text
+global main
+main:
+    xorpd xmm0, xmm0
+    movsd xmm3, [rel one]
+    mov ecx, 1
+    mov edx, 50000000
+.loop:
+    cvtsi2sd xmm1, rcx
+    mulsd xmm1, xmm1
+    addsd xmm1, xmm3
+    movsd xmm2, xmm3
+    divsd xmm2, xmm1
+    addsd xmm0, xmm2
+    inc rcx
+    cmp rcx, rdx
+    jle .loop
+    mulsd xmm0, [rel million]
+    cvttsd2si rax, xmm0
+    ret
+"@
     }
 )
 
 $results = @()
 $allMatch = $true
 
+function Measure-BenchExe {
+    param([string]$ExePath)
+    # 1 warmup
+    & $ExePath | Out-Null
+    # 1 measured run
+    $t = Measure-Command { & $ExePath }
+    return @{
+        Ms   = $t.TotalMilliseconds
+        Exit = $LASTEXITCODE
+    }
+}
+
 for ($idx = 0; $idx -lt $benchmarks.Count; $idx++) {
     $b = $benchmarks[$idx]
     $tag = "b$($idx + 1)"
-    $rcaPath = Join-Path $benchDir "$tag.rca"
-    $cPath   = Join-Path $benchDir "$tag.c"
-    $rocaExe = Join-Path $benchDir "${tag}_roca.exe"
-    $cExe    = Join-Path $benchDir "${tag}_gcc.exe"
+    $rcaPath  = Join-Path $benchDir "$tag.rca"
+    $cPath    = Join-Path $benchDir "$tag.c"
+    $nasmPath = Join-Path $benchDir "${tag}_nasm.asm"
+    $nasmObj  = Join-Path $benchDir "${tag}_nasm.obj"
+    $rocaExe  = Join-Path $benchDir "${tag}_roca.exe"
+    $cExe     = Join-Path $benchDir "${tag}_gcc.exe"
+    $nasmExe  = Join-Path $benchDir "${tag}_nasm.exe"
 
-    Set-Content -Path $rcaPath -Value $b.RocaCode -Encoding ASCII
-    Set-Content -Path $cPath   -Value $b.CCode   -Encoding ASCII
+    Set-Content -Path $rcaPath  -Value $b.RocaCode -Encoding ASCII
+    Set-Content -Path $cPath    -Value $b.CCode    -Encoding ASCII
+    Set-Content -Path $nasmPath -Value $b.NasmCode -Encoding ASCII
 
     & $roca build $rcaPath -O2 -o $rocaExe | Out-Null
     if ($LASTEXITCODE -ne 0) {
@@ -154,31 +295,42 @@ for ($idx = 0; $idx -lt $benchmarks.Count; $idx++) {
         exit 1
     }
 
-    # Warmup / run
-    $tRoca = Measure-Command { & $rocaExe }
-    $rcRoca = $LASTEXITCODE
+    $nasmPathWsl = $nasmPath -replace '\\', '/'
+    $nasmObjWsl  = $nasmObj -replace '\\', '/'
+    & wsl nasm -f win64 $nasmPathWsl -o $nasmObjWsl
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[FAIL] $($b.Name): NASM derleme hatasi" -ForegroundColor Red
+        exit 1
+    }
+    & gcc $nasmObj -o $nasmExe
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[FAIL] $($b.Name): NASM link hatasi" -ForegroundColor Red
+        exit 1
+    }
 
-    $tGcc = Measure-Command { & $cExe }
-    $rcGcc = $LASTEXITCODE
+    $mRoca = Measure-BenchExe $rocaExe
+    $mGcc  = Measure-BenchExe $cExe
+    $mNasm = Measure-BenchExe $nasmExe
 
-    $match = ($rcRoca -eq $rcGcc)
+    $match = ($mRoca.Exit -eq $mGcc.Exit) -and ($mRoca.Exit -eq $mNasm.Exit)
     if (-not $match) { $allMatch = $false }
 
-    $ratio = if ($tGcc.TotalMilliseconds -gt 0) { $tRoca.TotalMilliseconds / $tGcc.TotalMilliseconds } else { 0.0 }
+    $vsGcc  = if ($mGcc.Ms -gt 0)  { $mRoca.Ms / $mGcc.Ms }  else { 0.0 }
+    $vsNasm = if ($mNasm.Ms -gt 0) { $mRoca.Ms / $mNasm.Ms } else { 0.0 }
 
     $results += [PSCustomObject]@{
         Benchmark = $b.Name
-        Roca_ms   = "{0:N1}" -f $tRoca.TotalMilliseconds
-        GCC_ms    = "{0:N1}" -f $tGcc.TotalMilliseconds
-        Oran      = "{0:N2}x" -f $ratio
-        Roca_Exit = $rcRoca
-        GCC_Exit  = $rcGcc
-        Eslesme   = if ($match) { "OK" } else { "MISMATCH" }
+        Roca_ms   = "{0:N1}" -f $mRoca.Ms
+        GCC_ms    = "{0:N1}" -f $mGcc.Ms
+        NASM_ms   = "{0:N1}" -f $mNasm.Ms
+        vs_GCC    = "{0:N2}x" -f $vsGcc
+        vs_NASM   = "{0:N2}x" -f $vsNasm
+        Eslesme   = if ($match) { "OK ($($mRoca.Exit))" } else { "MISMATCH ($($mRoca.Exit)/$($mGcc.Exit)/$($mNasm.Exit))" }
     }
 }
 
 Write-Host ""
-Write-Host "=== Roca (-O2) vs GCC (-O2) Benchmark Sonuclari ===" -ForegroundColor Cyan
+Write-Host "=== Roca (-O2) vs GCC (-O2) vs NASM (-f win64) Benchmark Sonuclari ===" -ForegroundColor Cyan
 $results | Format-Table -AutoSize
 
 if (-not $allMatch) {

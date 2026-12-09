@@ -1818,17 +1818,92 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
         if (xcand_count > 1) {
             qsort(xcands, xcand_count, sizeof(RegCand), cmp_reg_cand_desc);
         }
-        size_t xassign_n = xcand_count < xmm_limit ? xcand_count : xmm_limit;
-        for (size_t i = 0; i < xassign_n; i++) {
-            uint8_t xr = xmm_pool[i];
-            if (is_win64 && xr >= 6) {
-                fl->used_xmm_callee[fl->used_xmm_callee_count++] = xr;
+        if (xmm_pool && xmm_limit > 0 && xcand_count > 0) {
+            int *xt_def = n_temps ? (int *)malloc(n_temps * sizeof(int)) : NULL;
+            int *xt_use = n_temps ? (int *)malloc(n_temps * sizeof(int)) : NULL;
+            bool *xt_bb = n_temps ? (bool *)calloc(n_temps, sizeof(bool)) : NULL;
+            if (xt_def && xt_use && xt_bb) {
+                for (size_t ti = 0; ti < n_temps; ti++) { xt_def[ti] = -1; xt_use[ti] = -1; }
+                for (size_t ii = 0; ii < f->instr_count; ii++) {
+                    const IRInstr *in = &f->instrs[ii];
+                    if (in->dead || (fa && fa->skip_instr && fa->skip_instr[ii])) continue;
+                    const IROperand *edst = (fa && fa->eff_dst) ? &fa->eff_dst[ii] : &in->dst;
+                    if (in->op != IR_STORE && edst->kind == OP_TEMP && edst->as.temp_id >= 0 &&
+                        (size_t)edst->as.temp_id < n_temps) {
+                        int tid = edst->as.temp_id;
+                        if (xt_def[tid] == -1) xt_def[tid] = (int)ii;
+                        else xt_def[tid] = -2;
+                    }
+                    const IROperand *esrc1 = (fa && fa->eff_src1) ? &fa->eff_src1[ii] : &in->src1;
+                    const IROperand *uops[3] = { esrc1, &in->src2, (in->op == IR_STORE) ? &in->dst : NULL };
+                    for (int ui = 0; ui < 3; ui++) {
+                        if (uops[ui] && uops[ui]->kind == OP_TEMP && uops[ui]->as.temp_id >= 0 &&
+                            (size_t)uops[ui]->as.temp_id < n_temps) {
+                            int tid = uops[ui]->as.temp_id;
+                            if (xt_use[tid] == -1) xt_use[tid] = (int)ii;
+                            else xt_use[tid] = -2;
+                        }
+                    }
+                }
+                for (size_t ti = 0; ti < n_temps; ti++) {
+                    if (xt_def[ti] >= 0 && xt_use[ti] > xt_def[ti]) {
+                        bool same_bb = true;
+                        for (int k = xt_def[ti] + 1; k <= xt_use[ti]; k++) {
+                            const IRInstr *kin = &f->instrs[k];
+                            if (kin->dead) continue;
+                            if (kin->op == IR_LABEL || kin->op == IR_JMP ||
+                                kin->op == IR_JZ || kin->op == IR_JNZ || kin->op == IR_RET) {
+                                same_bb = false;
+                                break;
+                            }
+                        }
+                        xt_bb[ti] = same_bb;
+                    }
+                }
             }
-            if (xcands[i].is_local) {
-                fl->local_xmm[xcands[i].id] = (int)xr;
-            } else {
-                fl->temp_xmm[xcands[i].id] = (int)xr;
+            bool xmm_used[8] = {false};
+            bool xmm_exclusive[8] = {false};
+            int xmm_iv_start[8][64];
+            int xmm_iv_end[8][64];
+            size_t xmm_iv_cnt[8] = {0};
+            for (size_t i = 0; i < xcand_count; i++) {
+                bool is_bb_temp = !xcands[i].is_local && xt_bb && xt_bb[xcands[i].id];
+                int s_idx = is_bb_temp ? xt_def[xcands[i].id] : 0;
+                int e_idx = is_bb_temp ? xt_use[xcands[i].id] : 0;
+                for (size_t xi = 0; xi < xmm_limit; xi++) {
+                    if (xmm_exclusive[xi]) continue;
+                    if (!is_bb_temp) {
+                        if (xmm_iv_cnt[xi] > 0) continue;
+                        xmm_exclusive[xi] = true;
+                    } else {
+                        if (xmm_iv_cnt[xi] >= 64) continue;
+                        bool conflict = false;
+                        for (size_t iv = 0; iv < xmm_iv_cnt[xi]; iv++) {
+                            if (s_idx < xmm_iv_end[xi][iv] && xmm_iv_start[xi][iv] < e_idx) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        if (conflict) continue;
+                        xmm_iv_start[xi][xmm_iv_cnt[xi]] = s_idx;
+                        xmm_iv_end[xi][xmm_iv_cnt[xi]] = e_idx;
+                        xmm_iv_cnt[xi]++;
+                    }
+                    uint8_t xr = xmm_pool[xi];
+                    if (!xmm_used[xi]) {
+                        xmm_used[xi] = true;
+                        if (is_win64 && xr >= 6) {
+                            fl->used_xmm_callee[fl->used_xmm_callee_count++] = xr;
+                        }
+                    }
+                    if (xcands[i].is_local) fl->local_xmm[xcands[i].id] = (int)xr;
+                    else fl->temp_xmm[xcands[i].id] = (int)xr;
+                    break;
+                }
             }
+            free(xt_def);
+            free(xt_use);
+            free(xt_bb);
         }
     }
     free(cands);
@@ -3496,6 +3571,19 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                             emit_extend_rr(b, X64_RAX, X64_RAX, in->type);
                         }
                     } else {
+                        /* 32-bit unsigned fast-path: (rax | rhs) >> 32 == 0 ise 12-cycle div ecx */
+                        emit_mov_rr64(b, X64_RDX, X64_RAX);
+                        emit_alu_rr64(b, 0x09, X64_RDX, rhs);
+                        emit_shift_imm8_64(b, 5, X64_RDX, 32);
+                        mc_buf_push_u8(b, 0x75); /* jnz rel8 -> slow64 */
+                        size_t jnz_disp = b->len;
+                        mc_buf_push_u8(b, 0);
+                        emit_xor_rr32(b, X64_RDX, X64_RDX);
+                        emit_div_r32(b, rhs, false);
+                        mc_buf_push_u8(b, 0xEB); /* jmp rel8 -> done */
+                        size_t jmp_disp = b->len;
+                        mc_buf_push_u8(b, 0);
+                        b->data[jnz_disp] = (uint8_t)(b->len - (jnz_disp + 1));
                         if (is_unsig) {
                             emit_xor_rr32(b, X64_RDX, X64_RDX);
                             emit_div_r64(b, rhs, false);
@@ -3503,6 +3591,7 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                             emit_cqo(b);
                             emit_div_r64(b, rhs, true);
                         }
+                        b->data[jmp_disp] = (uint8_t)(b->len - (jmp_disp + 1));
                         if (in->op == IR_MOD) {
                             emit_mov_rr64(b, X64_RAX, X64_RDX);
                         }

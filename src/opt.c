@@ -1639,6 +1639,158 @@ static void opt_copy_prop(IRModule *mod) {
     }
 }
 
+static void opt_inline_self_once(IRModule *mod) {
+    if (!mod) return;
+    for (size_t fi = 0; fi < mod->func_count; fi++) {
+        IRFunc *f = &mod->funcs[fi];
+        if (f->is_extern || f->instr_count == 0 || !f->name) continue;
+
+        size_t live_count = 0;
+        size_t self_calls = 0;
+        size_t first_self_idx = f->instr_count;
+        bool has_asm = false;
+
+        for (size_t i = 0; i < f->instr_count; i++) {
+            const IRInstr *in = &f->instrs[i];
+            if (in->dead) continue;
+            live_count++;
+            if (in->op == IR_ASM) {
+                has_asm = true;
+                break;
+            }
+            if (in->op == IR_CALL && in->call_name &&
+                strcmp(in->call_name, f->name) == 0) {
+                if (self_calls == 0) {
+                    first_self_idx = i;
+                }
+                self_calls++;
+            }
+        }
+
+        if (has_asm || live_count > 56 || self_calls == 0 || self_calls > 4) {
+            continue;
+        }
+        if (first_self_idx >= f->instr_count ||
+            f->instrs[first_self_idx].arg_count != f->param_count) {
+            continue;
+        }
+
+        size_t orig_local_count = f->local_count;
+        int orig_next_temp = f->next_temp_id;
+        int orig_next_label = f->next_label_id;
+        size_t orig_instr_count = f->instr_count;
+
+        int local_off = 0;
+        if (!append_callee_locals(f, f, &local_off)) {
+            continue;
+        }
+
+        int temp_off = orig_next_temp;
+        f->next_temp_id = orig_next_temp * 2;
+
+        int label_off = orig_next_label;
+        int inline_end_label = label_off + orig_next_label;
+        f->next_label_id = inline_end_label + 1;
+
+        IRInstr *out = NULL;
+        size_t out_count = 0;
+        size_t out_cap = 0;
+        bool alloc_ok = true;
+
+        for (size_t i = 0; i < orig_instr_count; i++) {
+            IRInstr *in = &f->instrs[i];
+            if (i != first_self_idx) {
+                if (!push_instr(&out, &out_count, &out_cap, *in)) {
+                    alloc_ok = false;
+                    break;
+                }
+                continue;
+            }
+
+            for (size_t p = 0; p < f->param_count; p++) {
+                IRInstr mov;
+                memset(&mov, 0, sizeof(mov));
+                IRType pt = (p < orig_local_count) ? f->local_types[p] : in->args[p].type;
+                mov.op = IR_MOV;
+                mov.type = pt;
+                mov.dst = make_local_op(local_off + (int)p, pt);
+                mov.src1 = clone_operand(&in->args[p], 0, 0, 0);
+                mov.src2 = make_none();
+                if (!push_instr(&out, &out_count, &out_cap, mov)) {
+                    alloc_ok = false;
+                    break;
+                }
+            }
+            if (!alloc_ok) break;
+
+            for (size_t k = 0; k < orig_instr_count; k++) {
+                const IRInstr *cin = &f->instrs[k];
+                if (cin->dead) continue;
+
+                if (cin->op == IR_RET) {
+                    if (in->dst.kind != OP_NONE && cin->src1.kind != OP_NONE) {
+                        IRInstr rmov;
+                        memset(&rmov, 0, sizeof(rmov));
+                        rmov.op = IR_MOV;
+                        rmov.type = in->dst.type;
+                        rmov.dst = clone_operand(&in->dst, 0, 0, 0);
+                        rmov.src1 = clone_operand(&cin->src1, temp_off, label_off, local_off);
+                        rmov.src2 = make_none();
+                        if (!push_instr(&out, &out_count, &out_cap, rmov)) {
+                            alloc_ok = false;
+                            break;
+                        }
+                    }
+
+                    IRInstr jmp;
+                    memset(&jmp, 0, sizeof(jmp));
+                    jmp.op = IR_JMP;
+                    jmp.type = IR_VOID;
+                    jmp.dst = make_label_op(inline_end_label);
+                    jmp.src1 = make_none();
+                    jmp.src2 = make_none();
+                    if (!push_instr(&out, &out_count, &out_cap, jmp)) {
+                        alloc_ok = false;
+                        break;
+                    }
+                } else {
+                    IRInstr cloned = clone_instr_with_offsets(cin, temp_off, label_off, local_off);
+                    if (!push_instr(&out, &out_count, &out_cap, cloned)) {
+                        free_instr_fields(&cloned);
+                        alloc_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!alloc_ok) break;
+
+            IRInstr end_lbl;
+            memset(&end_lbl, 0, sizeof(end_lbl));
+            end_lbl.op = IR_LABEL;
+            end_lbl.type = IR_VOID;
+            end_lbl.dst = make_label_op(inline_end_label);
+            end_lbl.src1 = make_none();
+            end_lbl.src2 = make_none();
+            if (!push_instr(&out, &out_count, &out_cap, end_lbl)) {
+                alloc_ok = false;
+                break;
+            }
+
+            free_instr_fields(in);
+        }
+
+        if (!alloc_ok) {
+            free(out);
+            continue;
+        }
+
+        free(f->instrs);
+        f->instrs = out;
+        f->instr_count = out_count;
+        f->instr_cap = out_cap;
+    }
+}
+
 void opt_run(IRModule *mod, int opt_level) {
     if (!mod || opt_level <= 0) return;
 
@@ -1663,6 +1815,16 @@ void opt_run(IRModule *mod, int opt_level) {
             IRFunc *f = &mod->funcs[i];
             if (f->is_extern || f->instr_count == 0) continue;
             opt_tail_recursion(f);
+            for (int iter = 0; iter < 4; iter++) {
+                if (!opt_const_fold_and_prop(f)) break;
+            }
+            opt_dce(f);
+        }
+        opt_inline_self_once(mod);
+        opt_inline_self_once(mod);
+        for (size_t i = 0; i < mod->func_count; i++) {
+            IRFunc *f = &mod->funcs[i];
+            if (f->is_extern || f->instr_count == 0) continue;
             for (int iter = 0; iter < 4; iter++) {
                 if (!opt_const_fold_and_prop(f)) break;
             }
