@@ -1102,10 +1102,22 @@ static void register_builtins(SemaContext *ctx) {
     register_builtin_fn(ctx, "inl",  t_u32,  1, t_u16);
     register_builtin_fn(ctx, "outl", t_void, 2, t_u16, t_u32);
 
-    register_builtin_fn(ctx, "rdtsc",     t_u64,  0);
-    register_builtin_fn(ctx, "read_cr3",  t_u64,  0);
-    register_builtin_fn(ctx, "write_cr3", t_void, 1, t_u64);
-    register_builtin_fn(ctx, "invlpg",    t_void, 1, t_u64);
+    register_builtin_fn(ctx, "rdtsc",       t_u64,  0);
+    register_builtin_fn(ctx, "read_cr0",    t_u64,  0);
+    register_builtin_fn(ctx, "read_cr2",    t_u64,  0);
+    register_builtin_fn(ctx, "read_cr3",    t_u64,  0);
+    register_builtin_fn(ctx, "read_cr4",    t_u64,  0);
+    register_builtin_fn(ctx, "write_cr0",   t_void, 1, t_u64);
+    register_builtin_fn(ctx, "write_cr3",   t_void, 1, t_u64);
+    register_builtin_fn(ctx, "write_cr4",   t_void, 1, t_u64);
+    register_builtin_fn(ctx, "invlpg",      t_void, 1, t_u64);
+    register_builtin_fn(ctx, "lgdt",        t_void, 1, t_u64);
+    register_builtin_fn(ctx, "lidt",        t_void, 1, t_u64);
+    register_builtin_fn(ctx, "ltr",         t_void, 1, t_u16);
+    register_builtin_fn(ctx, "irq_save",    t_u64,  0);
+    register_builtin_fn(ctx, "irq_restore", t_void, 1, t_u64);
+    register_builtin_fn(ctx, "rdmsr",       t_u64,  1, t_u32);
+    register_builtin_fn(ctx, "wrmsr",       t_void, 2, t_u32, t_u64);
 }
 
 void sema_init(SemaContext *ctx) {

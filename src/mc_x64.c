@@ -570,6 +570,142 @@ static void emit_movzx_eax_al(McBuf *b) {
 }
 
 /* =========================================================================
+ * SSE2 (f32 / f64) Instruction Encoder
+ * ========================================================================= */
+
+static bool is_float_type(IRType t) {
+    return t == IR_F32 || t == IR_F64;
+}
+
+static void emit_movq_xmm_gpr(McBuf *b, uint8_t xmm, X64Reg gpr) {
+    mc_buf_push_u8(b, 0x66);
+    emit_rex_w(b, (X64Reg)xmm, gpr);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x6E);
+    mc_buf_push_u8(b, modrm_byte(3, xmm, (uint8_t)gpr));
+}
+
+static void emit_movq_gpr_xmm(McBuf *b, X64Reg gpr, uint8_t xmm) {
+    mc_buf_push_u8(b, 0x66);
+    emit_rex_w(b, (X64Reg)xmm, gpr);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x7E);
+    mc_buf_push_u8(b, modrm_byte(3, xmm, (uint8_t)gpr));
+}
+
+static void emit_movd_xmm_gpr(McBuf *b, uint8_t xmm, X64Reg gpr) {
+    mc_buf_push_u8(b, 0x66);
+    emit_rex_opt(b, false, (X64Reg)xmm, gpr);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x6E);
+    mc_buf_push_u8(b, modrm_byte(3, xmm, (uint8_t)gpr));
+}
+
+static void emit_movd_gpr_xmm(McBuf *b, X64Reg gpr, uint8_t xmm) {
+    mc_buf_push_u8(b, 0x66);
+    emit_rex_opt(b, false, (X64Reg)xmm, gpr);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x7E);
+    mc_buf_push_u8(b, modrm_byte(3, xmm, (uint8_t)gpr));
+}
+
+static void emit_load_xmm_disp(McBuf *b, uint8_t xmm, X64Reg base, int32_t disp, bool is_f32) {
+    mc_buf_push_u8(b, is_f32 ? 0xF3 : 0xF2);
+    emit_rex_opt(b, false, (X64Reg)xmm, base);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x10);
+    emit_modrm_disp(b, xmm, base, disp);
+}
+
+static void emit_store_xmm_disp(McBuf *b, X64Reg base, int32_t disp, uint8_t xmm, bool is_f32) {
+    mc_buf_push_u8(b, is_f32 ? 0xF3 : 0xF2);
+    emit_rex_opt(b, false, (X64Reg)xmm, base);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x11);
+    emit_modrm_disp(b, xmm, base, disp);
+}
+
+static void emit_load_xmm_rip(McObject *obj, uint8_t xmm, const char *sym, bool is_f32) {
+    McBuf *b = &obj->text;
+    mc_buf_push_u8(b, is_f32 ? 0xF3 : 0xF2);
+    emit_rex_opt(b, false, (X64Reg)xmm, X64_RAX);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x10);
+    mc_buf_push_u8(b, modrm_byte(0, xmm, 5));
+    size_t rel_off = b->len;
+    mc_buf_push_u32(b, 0);
+    mc_add_reloc(obj, rel_off, sym, false);
+}
+
+static void emit_store_xmm_rip(McObject *obj, const char *sym, uint8_t xmm, bool is_f32) {
+    McBuf *b = &obj->text;
+    mc_buf_push_u8(b, is_f32 ? 0xF3 : 0xF2);
+    emit_rex_opt(b, false, (X64Reg)xmm, X64_RAX);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x11);
+    mc_buf_push_u8(b, modrm_byte(0, xmm, 5));
+    size_t rel_off = b->len;
+    mc_buf_push_u32(b, 0);
+    mc_add_reloc(obj, rel_off, sym, false);
+}
+
+static void emit_sse_alu_rr(McBuf *b, uint8_t opcode, uint8_t dst, uint8_t src, bool is_f32) {
+    mc_buf_push_u8(b, is_f32 ? 0xF3 : 0xF2);
+    emit_rex_opt(b, false, (X64Reg)dst, (X64Reg)src);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, opcode);
+    mc_buf_push_u8(b, modrm_byte(3, dst, src));
+}
+
+static void emit_pxor_rr(McBuf *b, uint8_t dst, uint8_t src) {
+    mc_buf_push_u8(b, 0x66);
+    emit_rex_opt(b, false, (X64Reg)dst, (X64Reg)src);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0xEF);
+    mc_buf_push_u8(b, modrm_byte(3, dst, src));
+}
+
+static void emit_ucomis(McBuf *b, uint8_t xmm1, uint8_t xmm2, bool is_f32) {
+    if (!is_f32) mc_buf_push_u8(b, 0x66);
+    emit_rex_opt(b, false, (X64Reg)xmm1, (X64Reg)xmm2);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x2E);
+    mc_buf_push_u8(b, modrm_byte(3, xmm1, xmm2));
+}
+
+static void emit_cvtsi2s(McBuf *b, uint8_t xmm, X64Reg gpr, bool is_f32) {
+    mc_buf_push_u8(b, is_f32 ? 0xF3 : 0xF2);
+    emit_rex_w(b, (X64Reg)xmm, gpr);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x2A);
+    mc_buf_push_u8(b, modrm_byte(3, xmm, (uint8_t)gpr));
+}
+
+static void emit_cvtts2si(McBuf *b, X64Reg gpr, uint8_t xmm, bool is_f32) {
+    mc_buf_push_u8(b, is_f32 ? 0xF3 : 0xF2);
+    emit_rex_w(b, gpr, (X64Reg)xmm);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x2C);
+    mc_buf_push_u8(b, modrm_byte(3, (uint8_t)gpr, xmm));
+}
+
+static void emit_cvtsd2ss(McBuf *b, uint8_t dst, uint8_t src) {
+    mc_buf_push_u8(b, 0xF2);
+    emit_rex_opt(b, false, (X64Reg)dst, (X64Reg)src);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x5A);
+    mc_buf_push_u8(b, modrm_byte(3, dst, src));
+}
+
+static void emit_cvtss2sd(McBuf *b, uint8_t dst, uint8_t src) {
+    mc_buf_push_u8(b, 0xF3);
+    emit_rex_opt(b, false, (X64Reg)dst, (X64Reg)src);
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, 0x5A);
+    mc_buf_push_u8(b, modrm_byte(3, dst, src));
+}
+
+/* =========================================================================
  * Inline ASM Kernel Opcode Encoder
  * ========================================================================= */
 
@@ -750,11 +886,63 @@ static void mc_collect_strings(const IRModule *mod, McStrPool *pool, McObject *o
 }
 
 typedef struct {
+    uint64_t bits;
+    bool     is_f32;
+    size_t   rodata_off;
+    char     sym_name[32];
+} McFloatEntry;
+
+typedef struct {
+    McFloatEntry *items;
+    size_t        count;
+    size_t        cap;
+} McFloatPool;
+
+static int mc_pool_add_float(McFloatPool *pool, McObject *obj, double val, bool is_f32) {
+    uint64_t bits = 0;
+    if (is_f32) {
+        float fv = (float)val;
+        uint32_t u32 = 0;
+        memcpy(&u32, &fv, 4);
+        bits = (uint64_t)u32;
+    } else {
+        memcpy(&bits, &val, 8);
+    }
+    for (size_t i = 0; i < pool->count; i++) {
+        if (pool->items[i].is_f32 == is_f32 && pool->items[i].bits == bits) {
+            return (int)i;
+        }
+    }
+    if (pool->count == pool->cap) {
+        size_t ncap = pool->cap ? pool->cap * 2 : 16;
+        McFloatEntry *narr = (McFloatEntry *)realloc(pool->items, ncap * sizeof(McFloatEntry));
+        if (!narr) return -1;
+        pool->items = narr;
+        pool->cap = ncap;
+    }
+    int idx = (int)pool->count++;
+    McFloatEntry *e = &pool->items[idx];
+    e->bits = bits;
+    e->is_f32 = is_f32;
+    size_t align = is_f32 ? 4 : 8;
+    while (obj->rodata.len % align != 0) mc_buf_push_u8(&obj->rodata, 0);
+    e->rodata_off = obj->rodata.len;
+    snprintf(e->sym_name, sizeof(e->sym_name), ".Lflt_%d", idx);
+    if (is_f32) {
+        mc_buf_push_u32(&obj->rodata, (uint32_t)bits);
+    } else {
+        mc_buf_push_u64(&obj->rodata, bits);
+    }
+    mc_add_symbol(obj, e->sym_name, MC_SEC_RODATA, e->rodata_off, align, false, false);
+    return idx;
+}
+
+typedef struct {
     size_t *local_rbp_off;
     size_t *temp_rbp_off;
     int    *local_reg; /* -1 veya X64Reg */
     int    *temp_reg;  /* -1 veya X64Reg */
-    X64Reg  used_callee[5];
+    X64Reg  used_callee[7];
     size_t  used_callee_count;
     size_t  frame_size;
     size_t  save_area;
@@ -889,15 +1077,18 @@ static void mc_analyze_func(const IRFunc *f, McFuncAnalysis *fa) {
 
         /* Branch Fusion: IR_CMP_* (dst = temp) + IR_JZ/IR_JNZ (src1 = temp) */
         if (in->op >= IR_CMP_EQ && in->op <= IR_CMP_GE && in->dst.kind == OP_TEMP) {
-            int tid = in->dst.as.temp_id;
-            if (tid >= 0 && (size_t)tid < n_temps &&
-                fa->temp_def_count[tid] == 1 && fa->temp_use_count[tid] == 1 &&
-                (nx->op == IR_JZ || nx->op == IR_JNZ) &&
-                nx->src1.kind == OP_TEMP && nx->src1.as.temp_id == tid) {
-                fa->fuse_partner[i] = (int)j;
-                fa->skip_instr[j] = true;
-                fa->temp_eliminated[tid] = true;
-                continue;
+            bool is_flt_cmp = is_float_type(in->src1.type) || is_float_type(in->src2.type);
+            if (!(is_flt_cmp && (in->op == IR_CMP_EQ || in->op == IR_CMP_NE))) {
+                int tid = in->dst.as.temp_id;
+                if (tid >= 0 && (size_t)tid < n_temps &&
+                    fa->temp_def_count[tid] == 1 && fa->temp_use_count[tid] == 1 &&
+                    (nx->op == IR_JZ || nx->op == IR_JNZ) &&
+                    nx->src1.kind == OP_TEMP && nx->src1.as.temp_id == tid) {
+                    fa->fuse_partner[i] = (int)j;
+                    fa->skip_instr[j] = true;
+                    fa->temp_eliminated[tid] = true;
+                    continue;
+                }
             }
         }
 
@@ -975,11 +1166,44 @@ static void mc_free_func_analysis(McFuncAnalysis *fa) {
     memset(fa, 0, sizeof(*fa));
 }
 
-static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McFuncAnalysis *fa) {
-    static const X64Reg callee_pool[5] = {
-        X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15
+static bool mc_is_intrinsic_call(const IRInstr *in) {
+    if (!in || in->op != IR_CALL || !in->call_name) return false;
+    const char *nm = in->call_name;
+    if (strcmp(nm, "atomic_load_u32") == 0 && in->arg_count >= 1) return true;
+    if (strcmp(nm, "atomic_store_u32") == 0 && in->arg_count >= 2) return true;
+    if (strcmp(nm, "atomic_add_u32") == 0 && in->arg_count >= 2) return true;
+    if (strcmp(nm, "atomic_cas_u32") == 0 && in->arg_count >= 3) return true;
+    if ((strcmp(nm, "inb") == 0 || strcmp(nm, "inw") == 0 || strcmp(nm, "inl") == 0) && in->arg_count >= 1) return true;
+    if ((strcmp(nm, "outb") == 0 || strcmp(nm, "outw") == 0 || strcmp(nm, "outl") == 0) && in->arg_count >= 2) return true;
+    if (strcmp(nm, "rdtsc") == 0) return true;
+    if (strcmp(nm, "read_cr0") == 0 || strcmp(nm, "read_cr2") == 0 ||
+        strcmp(nm, "read_cr3") == 0 || strcmp(nm, "read_cr4") == 0) return true;
+    if ((strcmp(nm, "write_cr0") == 0 || strcmp(nm, "write_cr3") == 0 ||
+         strcmp(nm, "write_cr4") == 0) && in->arg_count >= 1) return true;
+    if (strcmp(nm, "invlpg") == 0 && in->arg_count >= 1) return true;
+    if ((strcmp(nm, "lgdt") == 0 || strcmp(nm, "lidt") == 0 || strcmp(nm, "ltr") == 0) && in->arg_count >= 1) return true;
+    if (strcmp(nm, "irq_save") == 0) return true;
+    if (strcmp(nm, "irq_restore") == 0 && in->arg_count >= 1) return true;
+    if (strcmp(nm, "rdmsr") == 0 && in->arg_count >= 1) return true;
+    if (strcmp(nm, "wrmsr") == 0 && in->arg_count >= 2) return true;
+    return false;
+}
+
+static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McFuncAnalysis *fa, bool is_win64) {
+    static const X64Reg callee_pool[7] = {
+        X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15, X64_RSI, X64_RDI
     };
     fl->used_callee_count = 0;
+
+    bool is_leaf = true;
+    for (size_t ii = 0; ii < f->instr_count; ii++) {
+        const IRInstr *in = &f->instrs[ii];
+        if (!in->dead && in->op == IR_CALL && !mc_is_intrinsic_call(in)) {
+            is_leaf = false;
+            break;
+        }
+    }
+    size_t pool_limit = (is_win64 && is_leaf) ? 7 : 5;
 
     size_t n_locals = f->local_count;
     size_t n_temps = f->next_temp_id > 0 ? (size_t)f->next_temp_id : 0;
@@ -1085,7 +1309,7 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
         if (cand_count > 1) {
             qsort(cands, cand_count, sizeof(RegCand), cmp_reg_cand_desc);
         }
-        size_t assign_n = cand_count < 5 ? cand_count : 5;
+        size_t assign_n = cand_count < pool_limit ? cand_count : pool_limit;
         for (size_t i = 0; i < assign_n; i++) {
             X64Reg r = callee_pool[i];
             fl->used_callee[fl->used_callee_count++] = r;
@@ -1194,10 +1418,105 @@ static void mc_emit_load_op(McObject *obj, const IROperand *op, X64Reg reg,
     }
 }
 
+static void mc_emit_load_xmm(McObject *obj, const IROperand *op, uint8_t xmm,
+                             const IRFunc *f, const McFrameLayout *fl,
+                             McFloatPool *fpool, IRType as_type) {
+    McBuf *b = &obj->text;
+    bool is_f32 = (as_type == IR_F32);
+    switch (op->kind) {
+        case OP_IMM_FLOAT: {
+            int fid = mc_pool_add_float(fpool, obj, op->as.imm_float, is_f32);
+            if (fid >= 0) {
+                emit_load_xmm_rip(obj, xmm, fpool->items[fid].sym_name, is_f32);
+            } else {
+                emit_pxor_rr(b, xmm, xmm);
+            }
+            break;
+        }
+        case OP_TEMP: {
+            int r = mc_get_op_reg(op, f, fl);
+            if (r >= 0) {
+                if (is_f32) emit_movd_xmm_gpr(b, xmm, (X64Reg)r);
+                else emit_movq_xmm_gpr(b, xmm, (X64Reg)r);
+            } else {
+                int32_t off = -(int32_t)fl->temp_rbp_off[op->as.temp_id];
+                emit_load_xmm_disp(b, xmm, X64_RBP, off, is_f32);
+            }
+            break;
+        }
+        case OP_LOCAL: {
+            int r = mc_get_op_reg(op, f, fl);
+            if (r >= 0) {
+                if (is_f32) emit_movd_xmm_gpr(b, xmm, (X64Reg)r);
+                else emit_movq_xmm_gpr(b, xmm, (X64Reg)r);
+            } else {
+                int id = op->as.local_id;
+                int32_t off = -(int32_t)fl->local_rbp_off[id];
+                IRType lt = (id >= 0 && (size_t)id < f->local_count) ? f->local_types[id] : as_type;
+                emit_load_xmm_disp(b, xmm, X64_RBP, off, lt == IR_F32);
+            }
+            break;
+        }
+        case OP_GLOBAL:
+            emit_load_xmm_rip(obj, xmm, op->as.global_name, is_f32);
+            break;
+        default:
+            emit_pxor_rr(b, xmm, xmm);
+            break;
+    }
+}
+
+static void mc_emit_store_xmm(McObject *obj, const IROperand *dst, uint8_t xmm,
+                              const IRFunc *f, const McFrameLayout *fl, IRType as_type) {
+    McBuf *b = &obj->text;
+    bool is_f32 = (as_type == IR_F32);
+    if (dst->kind == OP_TEMP) {
+        int r = mc_get_op_reg(dst, f, fl);
+        if (r >= 0) {
+            if (is_f32) emit_movd_gpr_xmm(b, (X64Reg)r, xmm);
+            else emit_movq_gpr_xmm(b, (X64Reg)r, xmm);
+        } else {
+            int32_t off = -(int32_t)fl->temp_rbp_off[dst->as.temp_id];
+            emit_store_xmm_disp(b, X64_RBP, off, xmm, is_f32);
+        }
+    } else if (dst->kind == OP_LOCAL) {
+        int r = mc_get_op_reg(dst, f, fl);
+        if (r >= 0) {
+            if (is_f32) emit_movd_gpr_xmm(b, (X64Reg)r, xmm);
+            else emit_movq_gpr_xmm(b, (X64Reg)r, xmm);
+        } else {
+            int id = dst->as.local_id;
+            int32_t off = -(int32_t)fl->local_rbp_off[id];
+            IRType lt = (id >= 0 && (size_t)id < f->local_count) ? f->local_types[id] : as_type;
+            emit_store_xmm_disp(b, X64_RBP, off, xmm, lt == IR_F32);
+        }
+    } else if (dst->kind == OP_GLOBAL) {
+        emit_store_xmm_rip(obj, dst->as.global_name, xmm, is_f32);
+    }
+}
+
 static uint8_t mc_emit_cmp_instr(McObject *obj, const IRInstr *in,
                                  const IRFunc *f, const McFrameLayout *fl,
-                                 const McStrPool *pool) {
+                                 const McStrPool *pool, McFloatPool *fpool) {
     McBuf *b = &obj->text;
+    if (is_float_type(in->src1.type) || is_float_type(in->src2.type)) {
+        IRType ft = (in->src1.type == IR_F64 || in->src2.type == IR_F64) ? IR_F64 : IR_F32;
+        bool is_f32 = (ft == IR_F32);
+        if (in->op == IR_CMP_LT || in->op == IR_CMP_LE) {
+            mc_emit_load_xmm(obj, &in->src1, 1, f, fl, fpool, ft);
+            mc_emit_load_xmm(obj, &in->src2, 0, f, fl, fpool, ft);
+            emit_ucomis(b, 0, 1, is_f32);
+            return (in->op == IR_CMP_LT) ? 0x07 : 0x03; /* seta / setae */
+        } else {
+            mc_emit_load_xmm(obj, &in->src1, 0, f, fl, fpool, ft);
+            mc_emit_load_xmm(obj, &in->src2, 1, f, fl, fpool, ft);
+            emit_ucomis(b, 0, 1, is_f32);
+            if (in->op == IR_CMP_GT) return 0x07; /* seta */
+            if (in->op == IR_CMP_GE) return 0x03; /* setae */
+            if (in->op == IR_CMP_EQ) return 0x04; /* sete */
+            return 0x05; /* setne */
+        }
+    }
     bool unsig = is_unsigned_type(in->src1.type) || is_unsigned_type(in->src2.type);
     if (in->src2.kind == OP_IMM_INT &&
         in->src2.as.imm_int >= INT32_MIN &&
@@ -1390,6 +1709,100 @@ static bool mc_emit_intrinsic_call(McObject *obj, const IRInstr *in,
         mc_buf_push_u8(b, 0x38);
         return true;
     }
+    if (strcmp(nm, "lgdt") == 0 && in->arg_count >= 1) {
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        /* lgdt [rax] */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x01);
+        mc_buf_push_u8(b, 0x10);
+        return true;
+    }
+    if (strcmp(nm, "lidt") == 0 && in->arg_count >= 1) {
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        /* lidt [rax] */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x01);
+        mc_buf_push_u8(b, 0x18);
+        return true;
+    }
+    if (strcmp(nm, "ltr") == 0 && in->arg_count >= 1) {
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        /* ltr ax */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x00);
+        mc_buf_push_u8(b, 0xD8);
+        return true;
+    }
+    if (strcmp(nm, "irq_save") == 0) {
+        /* pushfq; pop rax; cli */
+        mc_buf_push_u8(b, 0x9C);
+        mc_buf_push_u8(b, 0x58);
+        mc_buf_push_u8(b, 0xFA);
+        if (in->dst.kind != OP_NONE) {
+            mc_emit_store_op(obj, &in->dst, X64_RAX, f, fl);
+        }
+        return true;
+    }
+    if (strcmp(nm, "irq_restore") == 0 && in->arg_count >= 1) {
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        /* test rax, 0x200 */
+        mc_buf_push_u8(b, 0x48);
+        mc_buf_push_u8(b, 0xA9);
+        mc_buf_push_u32(b, 0x00000200u);
+        /* jz +1 */
+        mc_buf_push_u8(b, 0x74);
+        mc_buf_push_u8(b, 0x01);
+        /* sti */
+        mc_buf_push_u8(b, 0xFB);
+        return true;
+    }
+    if (strcmp(nm, "rdmsr") == 0 && in->arg_count >= 1) {
+        mc_emit_load_op(obj, &in->args[0], X64_RCX, f, fl, pool);
+        /* rdmsr */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x32);
+        /* shl rdx, 32 */
+        mc_buf_push_u8(b, 0x48);
+        mc_buf_push_u8(b, 0xC1);
+        mc_buf_push_u8(b, 0xE2);
+        mc_buf_push_u8(b, 0x20);
+        emit_alu_rr64(b, 0x09, X64_RAX, X64_RDX); /* or rax, rdx */
+        if (in->dst.kind != OP_NONE) {
+            mc_emit_store_op(obj, &in->dst, X64_RAX, f, fl);
+        }
+        return true;
+    }
+    if (strcmp(nm, "wrmsr") == 0 && in->arg_count >= 2) {
+        mc_emit_load_op(obj, &in->args[0], X64_RCX, f, fl, pool);
+        mc_emit_load_op(obj, &in->args[1], X64_RAX, f, fl, pool);
+        emit_mov_rr64(b, X64_RDX, X64_RAX);
+        emit_shift_imm8_64(b, 5, X64_RDX, 32); /* shr rdx, 32 */
+        emit_mov_rr32(b, X64_RAX, X64_RAX);
+        /* wrmsr */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x30);
+        return true;
+    }
+    if (strcmp(nm, "read_cr0") == 0 || strcmp(nm, "read_cr2") == 0 || strcmp(nm, "read_cr4") == 0) {
+        uint8_t modrm = (nm[7] == '0') ? 0xC0 : (nm[7] == '2' ? 0xD0 : 0xE0);
+        /* mov rax, crN */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x20);
+        mc_buf_push_u8(b, modrm);
+        if (in->dst.kind != OP_NONE) {
+            mc_emit_store_op(obj, &in->dst, X64_RAX, f, fl);
+        }
+        return true;
+    }
+    if ((strcmp(nm, "write_cr0") == 0 || strcmp(nm, "write_cr4") == 0) && in->arg_count >= 1) {
+        uint8_t modrm = (nm[8] == '0') ? 0xC0 : 0xE0;
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        /* mov crN, rax */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x22);
+        mc_buf_push_u8(b, modrm);
+        return true;
+    }
     return false;
 }
 
@@ -1427,6 +1840,9 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
     McStrPool pool;
     memset(&pool, 0, sizeof(pool));
     mc_collect_strings(mod, &pool, obj);
+
+    McFloatPool fpool;
+    memset(&fpool, 0, sizeof(fpool));
 
     /* Globalleri yerlestir */
     for (size_t i = 0; i < mod->global_count; i++) {
@@ -1470,8 +1886,6 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
     static const X64Reg win64_regs[4] = {X64_RCX, X64_RDX, X64_R8, X64_R9};
     static const X64Reg sysv_regs[6]  = {X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9};
-    const X64Reg *arg_regs = is_win64 ? win64_regs : sysv_regs;
-    size_t reg_limit = is_win64 ? 4 : 6;
 
     for (size_t fi = 0; fi < mod->func_count; fi++) {
         const IRFunc *f = &mod->funcs[fi];
@@ -1492,7 +1906,7 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
         McFuncAnalysis fa;
         mc_analyze_func(f, &fa);
-        mc_alloc_regs_for_func(f, &fl, &fa);
+        mc_alloc_regs_for_func(f, &fl, &fa, is_win64);
         fl.save_area = fl.used_callee_count * 8;
 
         size_t locals_size = 0;
@@ -1544,24 +1958,91 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
         }
 
         /* Parametreleri register veya stack yuvalarina kaydet */
-        for (size_t pi = 0; pi < f->param_count && pi < f->local_count; pi++) {
-            size_t sz = f->local_sizes[pi] > 0 ? f->local_sizes[pi] : 8;
-            int preg = fl.local_reg[pi];
-            if (pi < reg_limit) {
-                if (preg >= 0) {
-                    emit_extend_rr(b, (X64Reg)preg, arg_regs[pi], f->local_types[pi]);
+        if (is_win64) {
+            for (size_t pi = 0; pi < f->param_count && pi < f->local_count; pi++) {
+                IRType pt = f->local_types[pi];
+                size_t sz = f->local_sizes[pi] > 0 ? f->local_sizes[pi] : 8;
+                int preg = fl.local_reg[pi];
+                if (pi < 4) {
+                    if (is_float_type(pt)) {
+                        bool is_f32 = (pt == IR_F32);
+                        if (preg >= 0) {
+                            if (is_f32) emit_movd_gpr_xmm(b, (X64Reg)preg, (uint8_t)pi);
+                            else emit_movq_gpr_xmm(b, (X64Reg)preg, (uint8_t)pi);
+                        } else {
+                            int32_t off = -(int32_t)fl.local_rbp_off[pi];
+                            emit_store_xmm_disp(b, X64_RBP, off, (uint8_t)pi, is_f32);
+                        }
+                    } else {
+                        if (preg >= 0) {
+                            emit_extend_rr(b, (X64Reg)preg, win64_regs[pi], pt);
+                        } else {
+                            int32_t off = -(int32_t)fl.local_rbp_off[pi];
+                            emit_store_mem_disp(b, X64_RBP, off, win64_regs[pi], sz);
+                        }
+                    }
                 } else {
-                    int32_t off = -(int32_t)fl.local_rbp_off[pi];
-                    emit_store_mem_disp(b, X64_RBP, off, arg_regs[pi], sz);
+                    int32_t caller_off = (int32_t)(48 + (pi - 4) * 8);
+                    emit_load_mem_disp(b, X64_RAX, X64_RBP, caller_off, IR_I64);
+                    if (preg >= 0) {
+                        if (is_float_type(pt)) emit_mov_rr64(b, (X64Reg)preg, X64_RAX);
+                        else emit_extend_rr(b, (X64Reg)preg, X64_RAX, pt);
+                    } else {
+                        int32_t off = -(int32_t)fl.local_rbp_off[pi];
+                        emit_store_mem_disp(b, X64_RBP, off, X64_RAX, sz);
+                    }
                 }
-            } else {
-                int32_t caller_off = (int32_t)((is_win64 ? 48 : 16) + (pi - reg_limit) * 8);
-                emit_load_mem_disp(b, X64_RAX, X64_RBP, caller_off, IR_I64);
-                if (preg >= 0) {
-                    emit_extend_rr(b, (X64Reg)preg, X64_RAX, f->local_types[pi]);
+            }
+        } else {
+            size_t int_idx = 0;
+            size_t sse_idx = 0;
+            size_t stack_idx = 0;
+            for (size_t pi = 0; pi < f->param_count && pi < f->local_count; pi++) {
+                IRType pt = f->local_types[pi];
+                size_t sz = f->local_sizes[pi] > 0 ? f->local_sizes[pi] : 8;
+                int preg = fl.local_reg[pi];
+                if (is_float_type(pt)) {
+                    bool is_f32 = (pt == IR_F32);
+                    if (sse_idx < 8) {
+                        if (preg >= 0) {
+                            if (is_f32) emit_movd_gpr_xmm(b, (X64Reg)preg, (uint8_t)sse_idx);
+                            else emit_movq_gpr_xmm(b, (X64Reg)preg, (uint8_t)sse_idx);
+                        } else {
+                            int32_t off = -(int32_t)fl.local_rbp_off[pi];
+                            emit_store_xmm_disp(b, X64_RBP, off, (uint8_t)sse_idx, is_f32);
+                        }
+                        sse_idx++;
+                    } else {
+                        int32_t caller_off = (int32_t)(16 + stack_idx * 8);
+                        stack_idx++;
+                        emit_load_mem_disp(b, X64_RAX, X64_RBP, caller_off, IR_I64);
+                        if (preg >= 0) {
+                            emit_mov_rr64(b, (X64Reg)preg, X64_RAX);
+                        } else {
+                            int32_t off = -(int32_t)fl.local_rbp_off[pi];
+                            emit_store_mem_disp(b, X64_RBP, off, X64_RAX, sz);
+                        }
+                    }
                 } else {
-                    int32_t off = -(int32_t)fl.local_rbp_off[pi];
-                    emit_store_mem_disp(b, X64_RBP, off, X64_RAX, sz);
+                    if (int_idx < 6) {
+                        if (preg >= 0) {
+                            emit_extend_rr(b, (X64Reg)preg, sysv_regs[int_idx], pt);
+                        } else {
+                            int32_t off = -(int32_t)fl.local_rbp_off[pi];
+                            emit_store_mem_disp(b, X64_RBP, off, sysv_regs[int_idx], sz);
+                        }
+                        int_idx++;
+                    } else {
+                        int32_t caller_off = (int32_t)(16 + stack_idx * 8);
+                        stack_idx++;
+                        emit_load_mem_disp(b, X64_RAX, X64_RBP, caller_off, IR_I64);
+                        if (preg >= 0) {
+                            emit_extend_rr(b, (X64Reg)preg, X64_RAX, pt);
+                        } else {
+                            int32_t off = -(int32_t)fl.local_rbp_off[pi];
+                            emit_store_mem_disp(b, X64_RBP, off, X64_RAX, sz);
+                        }
+                    }
                 }
             }
         }
@@ -1597,7 +2078,7 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                         fa.fuse_partner && fa.fuse_partner[cidx] >= 0) {
                         const IRInstr *cin = &f->instrs[cidx];
                         const IRInstr *jnz = &f->instrs[fa.fuse_partner[cidx]];
-                        uint8_t cc = mc_emit_cmp_instr(obj, cin, f, &fl, &pool);
+                        uint8_t cc = mc_emit_cmp_instr(obj, cin, f, &fl, &pool, &fpool);
                         uint8_t cont_cc = (jnz->op == IR_JZ) ? cc : (uint8_t)(cc ^ 1);
                         int32_t target_off = cmp_body_off[cidx];
                         int32_t rel8 = target_off - (int32_t)(b->len + 2);
@@ -1653,7 +2134,17 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 }
 
                 case IR_MOV:
-                    if (eff_dst.kind == OP_LOCAL && in->src1.kind == OP_LOCAL &&
+                    if (is_float_type(in->type) || is_float_type(in->src1.type) ||
+                        in->src1.kind == OP_IMM_FLOAT) {
+                        IRType ft = is_float_type(in->type) ? in->type : in->src1.type;
+                        if (eff_dst.kind == OP_LOCAL && eff_dst.as.local_id >= 0 &&
+                            (size_t)eff_dst.as.local_id < f->local_count &&
+                            is_float_type(f->local_types[eff_dst.as.local_id])) {
+                            ft = f->local_types[eff_dst.as.local_id];
+                        }
+                        mc_emit_load_xmm(obj, &in->src1, 0, f, &fl, &fpool, ft);
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, ft);
+                    } else if (eff_dst.kind == OP_LOCAL && in->src1.kind == OP_LOCAL &&
                         eff_dst.as.local_id >= 0 && (size_t)eff_dst.as.local_id < f->local_count &&
                         f->local_sizes[eff_dst.as.local_id] > 8) {
                         size_t sz = f->local_sizes[eff_dst.as.local_id];
@@ -1696,6 +2187,15 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 case IR_AND:
                 case IR_OR:
                 case IR_XOR: {
+                    if (is_float_type(in->type) && (in->op == IR_ADD || in->op == IR_SUB)) {
+                        bool is_f32 = (in->type == IR_F32);
+                        uint8_t sse_op = (in->op == IR_ADD) ? 0x58 : 0x5C;
+                        mc_emit_load_xmm(obj, &eff_src1, 0, f, &fl, &fpool, in->type);
+                        mc_emit_load_xmm(obj, &in->src2, 1, f, &fl, &fpool, in->type);
+                        emit_sse_alu_rr(b, sse_op, 0, 1, is_f32);
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, in->type);
+                        break;
+                    }
                     uint8_t alu_op = 0x01;
                     uint8_t imm_sub = 0;
                     if (in->op == IR_SUB) { alu_op = 0x29; imm_sub = 5; }
@@ -1766,6 +2266,14 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 }
 
                 case IR_MUL: {
+                    if (is_float_type(in->type)) {
+                        bool is_f32 = (in->type == IR_F32);
+                        mc_emit_load_xmm(obj, &eff_src1, 0, f, &fl, &fpool, in->type);
+                        mc_emit_load_xmm(obj, &in->src2, 1, f, &fl, &fpool, in->type);
+                        emit_sse_alu_rr(b, 0x59, 0, 1, is_f32);
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, in->type);
+                        break;
+                    }
                     int dreg = mc_get_op_reg(&eff_dst, f, &fl);
                     int s1reg = mc_get_op_reg(&eff_src1, f, &fl);
                     int s2reg = mc_get_op_reg(&in->src2, f, &fl);
@@ -1797,6 +2305,14 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
                 case IR_DIV:
                 case IR_MOD:
+                    if (is_float_type(in->type) && in->op == IR_DIV) {
+                        bool is_f32 = (in->type == IR_F32);
+                        mc_emit_load_xmm(obj, &in->src1, 0, f, &fl, &fpool, in->type);
+                        mc_emit_load_xmm(obj, &in->src2, 1, f, &fl, &fpool, in->type);
+                        emit_sse_alu_rr(b, 0x5E, 0, 1, is_f32);
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, in->type);
+                        break;
+                    }
                     mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
                     mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
                     if (is_unsigned_type(in->type)) {
@@ -1838,6 +2354,20 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 }
 
                 case IR_NEG: {
+                    if (is_float_type(in->type)) {
+                        bool is_f32 = (in->type == IR_F32);
+                        mc_emit_load_xmm(obj, &eff_src1, 0, f, &fl, &fpool, in->type);
+                        if (is_f32) {
+                            emit_mov_r64_imm64(b, X64_RAX, (int64_t)0x80000000ULL);
+                            emit_movd_xmm_gpr(b, 1, X64_RAX);
+                        } else {
+                            emit_mov_r64_imm64(b, X64_RAX, (int64_t)0x8000000000000000ULL);
+                            emit_movq_xmm_gpr(b, 1, X64_RAX);
+                        }
+                        emit_pxor_rr(b, 0, 1);
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, in->type);
+                        break;
+                    }
                     int dreg = mc_get_op_reg(&eff_dst, f, &fl);
                     if (dreg >= 0) {
                         mc_emit_load_op(obj, &eff_src1, (X64Reg)dreg, f, &fl, &pool);
@@ -1879,13 +2409,36 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 case IR_CMP_LE:
                 case IR_CMP_GT:
                 case IR_CMP_GE: {
-                    uint8_t cc = mc_emit_cmp_instr(obj, in, f, &fl, &pool);
+                    bool is_flt_cmp = is_float_type(in->src1.type) || is_float_type(in->src2.type);
+                    uint8_t cc = mc_emit_cmp_instr(obj, in, f, &fl, &pool, &fpool);
                     if (fa.fuse_partner && fa.fuse_partner[ii] >= 0) {
                         const IRInstr *jnz = &f->instrs[fa.fuse_partner[ii]];
                         uint8_t jcc = (jnz->op == IR_JZ) ? (uint8_t)(cc ^ 1) : cc;
                         emit_jcc_rel32(b, jcc, &patches, jnz->dst.as.label_id);
                         while (b->len % 16 != 0) mc_buf_push_u8(b, 0x90);
                         if (cmp_body_off) cmp_body_off[ii] = (int32_t)b->len;
+                    } else if (is_flt_cmp && in->op == IR_CMP_EQ) {
+                        emit_setcc_al(b, 0x04); /* sete al */
+                        /* setnp cl */
+                        mc_buf_push_u8(b, 0x0F);
+                        mc_buf_push_u8(b, 0x9B);
+                        mc_buf_push_u8(b, 0xC1);
+                        /* and al, cl */
+                        mc_buf_push_u8(b, 0x20);
+                        mc_buf_push_u8(b, 0xC8);
+                        emit_movzx_eax_al(b);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                    } else if (is_flt_cmp && in->op == IR_CMP_NE) {
+                        emit_setcc_al(b, 0x05); /* setne al */
+                        /* setp cl */
+                        mc_buf_push_u8(b, 0x0F);
+                        mc_buf_push_u8(b, 0x9A);
+                        mc_buf_push_u8(b, 0xC1);
+                        /* or al, cl */
+                        mc_buf_push_u8(b, 0x08);
+                        mc_buf_push_u8(b, 0xC8);
+                        emit_movzx_eax_al(b);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
                     } else {
                         emit_setcc_al(b, cc);
                         emit_movzx_eax_al(b);
@@ -1899,7 +2452,10 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                     int s1reg = mc_get_op_reg(&in->src1, f, &fl);
                     X64Reg base = (s1reg >= 0) ? (X64Reg)s1reg : X64_RCX;
                     if (s1reg < 0) mc_emit_load_op(obj, &in->src1, X64_RCX, f, &fl, &pool);
-                    if (dreg >= 0) {
+                    if (is_float_type(in->type)) {
+                        emit_load_xmm_disp(b, 0, base, 0, in->type == IR_F32);
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, in->type);
+                    } else if (dreg >= 0) {
                         emit_load_mem_disp(b, (X64Reg)dreg, base, 0, in->type);
                         mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
                     } else {
@@ -1911,12 +2467,17 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
                 case IR_STORE: {
                     int dreg = mc_get_op_reg(&in->dst, f, &fl);
-                    int s1reg = mc_get_op_reg(&in->src1, f, &fl);
                     X64Reg base = (dreg >= 0) ? (X64Reg)dreg : X64_RCX;
-                    X64Reg val = (s1reg >= 0) ? (X64Reg)s1reg : X64_RAX;
                     if (dreg < 0) mc_emit_load_op(obj, &in->dst, X64_RCX, f, &fl, &pool);
-                    if (s1reg < 0) mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    emit_store_mem_disp(b, base, 0, val, ir_type_size(in->type));
+                    if (is_float_type(in->type)) {
+                        mc_emit_load_xmm(obj, &in->src1, 0, f, &fl, &fpool, in->type);
+                        emit_store_xmm_disp(b, base, 0, 0, in->type == IR_F32);
+                    } else {
+                        int s1reg = mc_get_op_reg(&in->src1, f, &fl);
+                        X64Reg val = (s1reg >= 0) ? (X64Reg)s1reg : X64_RAX;
+                        if (s1reg < 0) mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        emit_store_mem_disp(b, base, 0, val, ir_type_size(in->type));
+                    }
                     break;
                 }
 
@@ -1939,70 +2500,163 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                     mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
                     break;
 
-                case IR_CAST:
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    switch (in->type) {
-                        case IR_I8:
-                            mc_buf_push_u8(b, 0x48);
-                            mc_buf_push_u8(b, 0x0F);
-                            mc_buf_push_u8(b, 0xBE);
-                            mc_buf_push_u8(b, 0xC0);
-                            break;
-                        case IR_U8:
-                        case IR_BOOL:
-                            emit_movzx_eax_al(b);
-                            break;
-                        case IR_I16:
-                            mc_buf_push_u8(b, 0x48);
-                            mc_buf_push_u8(b, 0x0F);
-                            mc_buf_push_u8(b, 0xBF);
-                            mc_buf_push_u8(b, 0xC0);
-                            break;
-                        case IR_U16:
-                            mc_buf_push_u8(b, 0x0F);
-                            mc_buf_push_u8(b, 0xB7);
-                            mc_buf_push_u8(b, 0xC0);
-                            break;
-                        case IR_I32:
-                            mc_buf_push_u8(b, 0x48);
-                            mc_buf_push_u8(b, 0x63);
-                            mc_buf_push_u8(b, 0xC0);
-                            break;
-                        case IR_U32:
-                            emit_mov_rr32(b, X64_RAX, X64_RAX);
-                            break;
-                        default:
-                            break;
+                case IR_CAST: {
+                    IRType st = in->src1.type;
+                    IRType dt = in->type;
+                    bool src_flt = is_float_type(st) || in->src1.kind == OP_IMM_FLOAT;
+                    bool dst_flt = is_float_type(dt);
+                    if (src_flt && dst_flt) {
+                        mc_emit_load_xmm(obj, &in->src1, 0, f, &fl, &fpool, st);
+                        if (st == IR_F64 && dt == IR_F32) {
+                            emit_cvtsd2ss(b, 0, 0);
+                        } else if (st == IR_F32 && dt == IR_F64) {
+                            emit_cvtss2sd(b, 0, 0);
+                        }
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, dt);
+                    } else if (!src_flt && dst_flt) {
+                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        if (ir_type_size(st) < 8) {
+                            emit_extend_rr(b, X64_RAX, X64_RAX, st);
+                        }
+                        emit_cvtsi2s(b, 0, X64_RAX, dt == IR_F32);
+                        mc_emit_store_xmm(obj, &eff_dst, 0, f, &fl, dt);
+                    } else if (src_flt && !dst_flt) {
+                        mc_emit_load_xmm(obj, &in->src1, 0, f, &fl, &fpool, st);
+                        emit_cvtts2si(b, X64_RAX, 0, st == IR_F32);
+                        if (ir_type_size(dt) < 8) {
+                            emit_extend_rr(b, X64_RAX, X64_RAX, dt);
+                        }
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                    } else {
+                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        switch (dt) {
+                            case IR_I8:
+                                mc_buf_push_u8(b, 0x48);
+                                mc_buf_push_u8(b, 0x0F);
+                                mc_buf_push_u8(b, 0xBE);
+                                mc_buf_push_u8(b, 0xC0);
+                                break;
+                            case IR_U8:
+                            case IR_BOOL:
+                                emit_movzx_eax_al(b);
+                                break;
+                            case IR_I16:
+                                mc_buf_push_u8(b, 0x48);
+                                mc_buf_push_u8(b, 0x0F);
+                                mc_buf_push_u8(b, 0xBF);
+                                mc_buf_push_u8(b, 0xC0);
+                                break;
+                            case IR_U16:
+                                mc_buf_push_u8(b, 0x0F);
+                                mc_buf_push_u8(b, 0xB7);
+                                mc_buf_push_u8(b, 0xC0);
+                                break;
+                            case IR_I32:
+                                mc_buf_push_u8(b, 0x48);
+                                mc_buf_push_u8(b, 0x63);
+                                mc_buf_push_u8(b, 0xC0);
+                                break;
+                            case IR_U32:
+                                emit_mov_rr32(b, X64_RAX, X64_RAX);
+                                break;
+                            default:
+                                break;
+                        }
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
                     }
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
                     break;
+                }
 
                 case IR_CALL: {
                     if (mc_emit_intrinsic_call(obj, in, f, &fl, &pool)) {
                         break;
                     }
-                    for (size_t k = reg_limit; k < in->arg_count; k++) {
-                        int32_t stack_off = (int32_t)((is_win64 ? 32 : 0) + (k - reg_limit) * 8);
-                        mc_emit_load_op(obj, &in->args[k], X64_RAX, f, &fl, &pool);
-                        emit_store_mem_disp(b, X64_RSP, stack_off, X64_RAX, 8);
-                    }
-                    size_t reg_args = in->arg_count < reg_limit ? in->arg_count : reg_limit;
-                    for (size_t k = 0; k < reg_args; k++) {
-                        mc_emit_load_op(obj, &in->args[k], arg_regs[k], f, &fl, &pool);
+                    if (is_win64) {
+                        for (size_t k = 4; k < in->arg_count; k++) {
+                            int32_t stack_off = (int32_t)(32 + (k - 4) * 8);
+                            if (is_float_type(in->args[k].type) || in->args[k].kind == OP_IMM_FLOAT) {
+                                IRType ft = is_float_type(in->args[k].type) ? in->args[k].type : IR_F64;
+                                mc_emit_load_xmm(obj, &in->args[k], 0, f, &fl, &fpool, ft);
+                                emit_store_xmm_disp(b, X64_RSP, stack_off, 0, ft == IR_F32);
+                            } else {
+                                mc_emit_load_op(obj, &in->args[k], X64_RAX, f, &fl, &pool);
+                                emit_store_mem_disp(b, X64_RSP, stack_off, X64_RAX, 8);
+                            }
+                        }
+                        size_t reg_args = in->arg_count < 4 ? in->arg_count : 4;
+                        for (size_t k = 0; k < reg_args; k++) {
+                            if (is_float_type(in->args[k].type) || in->args[k].kind == OP_IMM_FLOAT) {
+                                IRType ft = is_float_type(in->args[k].type) ? in->args[k].type : IR_F64;
+                                mc_emit_load_xmm(obj, &in->args[k], (uint8_t)k, f, &fl, &fpool, ft);
+                                emit_movq_gpr_xmm(b, win64_regs[k], (uint8_t)k);
+                            } else {
+                                mc_emit_load_op(obj, &in->args[k], win64_regs[k], f, &fl, &pool);
+                            }
+                        }
+                    } else {
+                        size_t int_idx = 0, sse_idx = 0, stack_idx = 0;
+                        for (size_t k = 0; k < in->arg_count; k++) {
+                            bool is_flt = is_float_type(in->args[k].type) || in->args[k].kind == OP_IMM_FLOAT;
+                            if (is_flt) {
+                                if (sse_idx < 8) {
+                                    sse_idx++;
+                                } else {
+                                    IRType ft = is_float_type(in->args[k].type) ? in->args[k].type : IR_F64;
+                                    mc_emit_load_xmm(obj, &in->args[k], 0, f, &fl, &fpool, ft);
+                                    emit_store_xmm_disp(b, X64_RSP, (int32_t)(stack_idx * 8), 0, ft == IR_F32);
+                                    stack_idx++;
+                                }
+                            } else {
+                                if (int_idx < 6) {
+                                    int_idx++;
+                                } else {
+                                    mc_emit_load_op(obj, &in->args[k], X64_RAX, f, &fl, &pool);
+                                    emit_store_mem_disp(b, X64_RSP, (int32_t)(stack_idx * 8), X64_RAX, 8);
+                                    stack_idx++;
+                                }
+                            }
+                        }
+                        int_idx = 0;
+                        sse_idx = 0;
+                        for (size_t k = 0; k < in->arg_count; k++) {
+                            bool is_flt = is_float_type(in->args[k].type) || in->args[k].kind == OP_IMM_FLOAT;
+                            if (is_flt) {
+                                if (sse_idx < 8) {
+                                    IRType ft = is_float_type(in->args[k].type) ? in->args[k].type : IR_F64;
+                                    mc_emit_load_xmm(obj, &in->args[k], (uint8_t)sse_idx, f, &fl, &fpool, ft);
+                                    sse_idx++;
+                                }
+                            } else {
+                                if (int_idx < 6) {
+                                    mc_emit_load_op(obj, &in->args[k], sysv_regs[int_idx], f, &fl, &pool);
+                                    int_idx++;
+                                }
+                            }
+                        }
+                        emit_mov_r64_imm64(b, X64_RAX, (int64_t)(sse_idx <= 8 ? sse_idx : 8));
                     }
                     mc_buf_push_u8(b, 0xE8); /* call rel32 */
                     size_t rel_off = b->len;
                     mc_buf_push_u32(b, 0);
                     mc_add_reloc(obj, rel_off, in->call_name, true);
                     if (in->dst.kind != OP_NONE) {
-                        mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                        if (is_float_type(in->dst.type) || is_float_type(in->type)) {
+                            IRType rt = is_float_type(in->dst.type) ? in->dst.type : in->type;
+                            mc_emit_store_xmm(obj, &in->dst, 0, f, &fl, rt);
+                        } else {
+                            mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                        }
                     }
                     break;
                 }
 
                 case IR_RET:
                     if (in->src1.kind != OP_NONE) {
-                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        if (is_float_type(f->return_type)) {
+                            mc_emit_load_xmm(obj, &in->src1, 0, f, &fl, &fpool, f->return_type);
+                        } else {
+                            mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        }
                     }
                     mc_emit_epilogue(b, &fl);
                     break;
@@ -2046,12 +2700,14 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
         if (!ok) {
             free(pool.items);
+            free(fpool.items);
             mc_object_free(obj);
             return false;
         }
     }
 
     free(pool.items);
+    free(fpool.items);
     return true;
 }
 

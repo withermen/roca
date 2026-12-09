@@ -8,8 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
 #include <sys/wait.h>
 #endif
 
@@ -284,9 +288,121 @@ static bool load_program_with_imports(const char *path, Program *out_prog,
     return true;
 }
 
+static bool make_dir_single(const char *path) {
+#ifdef _WIN32
+    int rc = _mkdir(path);
+#else
+    int rc = mkdir(path, 0755);
+#endif
+    if (rc == 0 || errno == EEXIST) {
+        return true;
+    }
+    return false;
+}
+
+static bool ensure_dir_recursive(const char *path) {
+    char buf[1024];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(buf)) return false;
+    memcpy(buf, path, len + 1);
+
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\\') buf[i] = '/';
+    }
+    while (len > 1 && buf[len - 1] == '/') {
+        buf[--len] = '\0';
+    }
+
+    size_t start = 0;
+    if (len >= 2 && buf[1] == ':') {
+        start = 2;
+    }
+    if (buf[start] == '/') {
+        start++;
+    }
+
+    for (size_t i = start; i <= len; i++) {
+        if (buf[i] == '/' || buf[i] == '\0') {
+            char saved = buf[i];
+            buf[i] = '\0';
+            if (buf[0] != '\0' && !make_dir_single(buf)) {
+                return false;
+            }
+            buf[i] = saved;
+        }
+    }
+    return true;
+}
+
+static const char *project_basename(const char *path) {
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if ((*p == '/' || *p == '\\') && p[1] != '\0') {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
+static int cmd_new(const char *proj_name) {
+    if (!proj_name || proj_name[0] == '\0') {
+        fprintf(stderr, "Hata: Proje adi belirtilmedi.\n");
+        return 1;
+    }
+
+    char src_dir[1024];
+    char main_path[1024];
+    char pkg_path[1024];
+
+    if (snprintf(src_dir, sizeof(src_dir), "%s/src", proj_name) >= (int)sizeof(src_dir) ||
+        snprintf(main_path, sizeof(main_path), "%s/src/main.rca", proj_name) >= (int)sizeof(main_path) ||
+        snprintf(pkg_path, sizeof(pkg_path), "%s/roca.pkg", proj_name) >= (int)sizeof(pkg_path)) {
+        fprintf(stderr, "Hata: Proje yolu cok uzun.\n");
+        return 1;
+    }
+
+    if (!ensure_dir_recursive(src_dir)) {
+        fprintf(stderr, "Hata: Dizin olusturulamadi: %s\n", src_dir);
+        return 1;
+    }
+
+    FILE *fp_pkg = fopen(pkg_path, "wb");
+    if (!fp_pkg) {
+        fprintf(stderr, "Hata: Dosya olusturulamadi: %s\n", pkg_path);
+        return 1;
+    }
+    fprintf(fp_pkg,
+            "name = \"%s\"\n"
+            "version = \"0.1.0\"\n"
+            "entry = \"src/main.rca\"\n",
+            project_basename(proj_name));
+    fclose(fp_pkg);
+
+    FILE *fp_main = fopen(main_path, "wb");
+    if (!fp_main) {
+        fprintf(stderr, "Hata: Dosya olusturulamadi: %s\n", main_path);
+        return 1;
+    }
+    fprintf(fp_main,
+            "// Roca Projesi\n"
+            "fn main() -> i64 {\n"
+            "    return 0\n"
+            "}\n");
+    fclose(fp_main);
+
+    printf("Proje olusturuldu: %s\n", proj_name);
+    printf("  - %s\n", pkg_path);
+    printf("  - %s\n", main_path);
+    printf("Calistirmak icin:\n");
+    printf("  roca run %s/src/main.rca\n", proj_name);
+    return 0;
+}
+
 static void print_usage(void) {
     printf("Roca Derleyici v%s\n", ROCA_VERSION);
     printf("Kullanim:\n");
+    printf("  roca new   <proje_adi>\n");
+    printf("  roca check <dosya.rca>\n");
     printf("  roca build <dosya.rca> [secenekler]\n");
     printf("  roca run   <dosya.rca>\n");
     printf("  roca --version | --help\n\n");
@@ -315,16 +431,28 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(argv[1], "new") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Hata: Proje adi belirtilmedi.\nKullanim: roca new <proje_adi>\n");
+            return 1;
+        }
+        return cmd_new(argv[2]);
+    }
+
     CompilerOptions opts;
     memset(&opts, 0, sizeof(opts));
     opts.target = TARGET_HOST;
     opts.opt_level = 2;
+    bool check_only = false;
 
     int i = 1;
     if (strcmp(argv[1], "build") == 0) {
         i = 2;
     } else if (strcmp(argv[1], "run") == 0) {
         opts.run_after = true;
+        i = 2;
+    } else if (strcmp(argv[1], "check") == 0) {
+        check_only = true;
         i = 2;
     }
 
@@ -390,6 +518,13 @@ int main(int argc, char **argv) {
         sema_free(&sema);
         ast_free_program(&prog);
         return 1;
+    }
+
+    if (check_only) {
+        printf("Kontrol basarili: %s\n", opts.input_path);
+        sema_free(&sema);
+        ast_free_program(&prog);
+        return 0;
     }
 
     IRModule *ir = ir_build(&prog, &sema);
@@ -511,6 +646,9 @@ int main(int argc, char **argv) {
             char run_cmd[600];
 #ifdef _WIN32
             snprintf(run_cmd, sizeof(run_cmd), "\"%s\"", out_path);
+            for (char *p = run_cmd; *p; p++) {
+                if (*p == '/') *p = '\\';
+            }
             exit_code = system(run_cmd);
 #else
             snprintf(run_cmd, sizeof(run_cmd), "./\"%s\"", out_path);
