@@ -1,0 +1,9 @@
+build/
+*.o
+*.obj
+*.exe
+*.out
+*.s
+roca
+roca.exe
+tests/bin/
