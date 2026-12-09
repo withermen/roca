@@ -3047,25 +3047,17 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 }
                 bool unsig = is_unsigned_type(c_in->src1.type) || is_unsigned_type(c_in->src2.type);
                 uint8_t cc = cmp_cc_code(c_in->op, unsig);
-                if (has_prefix) {
-                    mc_buf_push_u8(b, (uint8_t)(0x70 | (cc ^ 1)));
-                    size_t disp_off = b->len;
-                    mc_buf_push_u8(b, 0);
-                    if (ret_kind == 1) {
-                        emit_mov_r64_imm64(b, X64_RAX, ret_imm);
-                    } else if (ret_kind == 2) {
-                        emit_extend_rr(b, X64_RAX, (X64Reg)param_in_reg[ret_param_id], f->local_types[ret_param_id]);
-                    }
-                    emit_ret(b);
-                    b->data[disp_off] = (uint8_t)(b->len - (disp_off + 1));
-                } else {
-                    emit_jcc_rel32(b, (uint8_t)(cc ^ 1), &patches, skip_lbl);
-                    if (ret_kind == 1) {
-                        emit_mov_r64_imm64(b, X64_RAX, ret_imm);
-                    } else if (ret_kind == 2) {
-                        emit_extend_rr(b, X64_RAX, (X64Reg)param_in_reg[ret_param_id], f->local_types[ret_param_id]);
-                    }
-                    emit_ret(b);
+                mc_buf_push_u8(b, (uint8_t)(0x70 | (cc ^ 1)));
+                size_t disp_off = b->len;
+                mc_buf_push_u8(b, 0);
+                if (ret_kind == 1) {
+                    emit_mov_r64_imm64(b, X64_RAX, ret_imm);
+                } else if (ret_kind == 2) {
+                    emit_extend_rr(b, X64_RAX, (X64Reg)param_in_reg[ret_param_id], f->local_types[ret_param_id]);
+                }
+                emit_ret(b);
+                b->data[disp_off] = (uint8_t)(b->len - (disp_off + 1));
+                if (!has_prefix) {
                     instr_start = m_idx;
                 }
                 if (f->param_count == 1 && pid == 0 &&
