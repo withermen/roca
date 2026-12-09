@@ -1037,10 +1037,58 @@ static void analyze_fn_body(SemaContext *ctx, Decl *d) {
  * Public API
  * ========================================================================= */
 
+static void register_builtin_fn(SemaContext *ctx, const char *name,
+                                SemaType *ret_type, size_t param_count, ...) {
+    SemaType *ft = alloc_type(ctx, STYPE_FN, 8, 8);
+    if (!ft) return;
+    ft->as.fn.param_count = param_count;
+    ft->as.fn.is_extern = true;
+    ft->as.fn.return_type = ret_type ? ret_type : make_prim_type(ctx, STYPE_VOID);
+    if (param_count > 0) {
+        ft->as.fn.param_types = (SemaType **)calloc(param_count, sizeof(SemaType *));
+        if (!ft->as.fn.param_types) return;
+        va_list ap;
+        va_start(ap, param_count);
+        for (size_t i = 0; i < param_count; i++) {
+            ft->as.fn.param_types[i] = va_arg(ap, SemaType *);
+        }
+        va_end(ap);
+    }
+    add_symbol(ctx, ctx->global_scope, SYM_FN, name, ft, false, 0, 0);
+}
+
+static void register_builtins(SemaContext *ctx) {
+    SemaType *t_void    = make_prim_type(ctx, STYPE_VOID);
+    SemaType *t_bool    = make_prim_type(ctx, STYPE_BOOL);
+    SemaType *t_u8      = make_prim_type(ctx, STYPE_U8);
+    SemaType *t_u16     = make_prim_type(ctx, STYPE_U16);
+    SemaType *t_u32     = make_prim_type(ctx, STYPE_U32);
+    SemaType *t_u64     = make_prim_type(ctx, STYPE_U64);
+    SemaType *t_ptr_u32 = make_ptr_type(ctx, t_u32, false);
+
+    register_builtin_fn(ctx, "atomic_load_u32",  t_u32,  1, t_ptr_u32);
+    register_builtin_fn(ctx, "atomic_store_u32", t_void, 2, t_ptr_u32, t_u32);
+    register_builtin_fn(ctx, "atomic_add_u32",   t_u32,  2, t_ptr_u32, t_u32);
+    register_builtin_fn(ctx, "atomic_cas_u32",   t_bool, 3, t_ptr_u32, t_u32, t_u32);
+
+    register_builtin_fn(ctx, "inb",  t_u8,   1, t_u16);
+    register_builtin_fn(ctx, "outb", t_void, 2, t_u16, t_u8);
+    register_builtin_fn(ctx, "inw",  t_u16,  1, t_u16);
+    register_builtin_fn(ctx, "outw", t_void, 2, t_u16, t_u16);
+    register_builtin_fn(ctx, "inl",  t_u32,  1, t_u16);
+    register_builtin_fn(ctx, "outl", t_void, 2, t_u16, t_u32);
+
+    register_builtin_fn(ctx, "rdtsc",     t_u64,  0);
+    register_builtin_fn(ctx, "read_cr3",  t_u64,  0);
+    register_builtin_fn(ctx, "write_cr3", t_void, 1, t_u64);
+    register_builtin_fn(ctx, "invlpg",    t_void, 1, t_u64);
+}
+
 void sema_init(SemaContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->global_scope = push_scope(ctx);
     ctx->current_scope = ctx->global_scope;
+    register_builtins(ctx);
 }
 
 void sema_free(SemaContext *ctx) {
