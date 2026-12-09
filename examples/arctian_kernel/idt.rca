@@ -1,0 +1,65 @@
+// Arctian OS x86_64 IDT (Interrupt Descriptor Table) modulu (Roca freestanding port)
+// Referans: main_kernel/idt.c, main_kernel/idt.h
+
+import std.core.mem
+
+const IDT_ENTRIES: i64 = 256
+
+const IDT_INTERRUPT_GATE: u8 = 0x8E
+const IDT_TRAP_GATE: u8      = 0x8F
+const IDT_USER_GATE: u8      = 0xEE
+
+@packed
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+@packed
+struct IdtPtr {
+    limit: u16,
+    base: u64,
+}
+
+@align(16)
+let mut g_idt: [256]IdtEntry
+let mut g_idt_ptr: IdtPtr
+
+@export
+pub fn idt_set_gate(num: i32, base: u64, selector: u16, type_attr: u8) {
+    if num < 0 or num >= 256 {
+        return
+    }
+    let idx = num as i64
+    g_idt[idx].offset_low  = (base & 0xFFFF) as u16
+    g_idt[idx].offset_mid  = ((base >> 16) & 0xFFFF) as u16
+    g_idt[idx].offset_high = ((base >> 32) & 0xFFFFFFFF) as u32
+    g_idt[idx].selector    = selector
+    g_idt[idx].ist         = 0 as u8
+    g_idt[idx].type_attr   = type_attr
+    g_idt[idx].reserved    = 0 as u32
+}
+
+@export
+pub fn idt_set_ist(num: i32, ist: u8) {
+    if num < 0 or num >= 256 {
+        return
+    }
+    g_idt[num as i64].ist = ist
+}
+
+@export
+pub fn idt_init() {
+    let idt_sz = sizeof(IdtEntry) * 256
+    mem_zero((&g_idt[0]) as *u8, idt_sz)
+
+    g_idt_ptr.limit = (idt_sz - 1) as u16
+    g_idt_ptr.base  = (&g_idt[0]) as u64
+
+    lidt((&g_idt_ptr) as u64)
+}

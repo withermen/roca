@@ -1,0 +1,132 @@
+// Arctian OS x86_64 4-Seviyeli Sayfalama (Paging) modulu (Roca freestanding port)
+// Referans: main_kernel/paging.c, main_kernel/paging.h
+
+import std.core.mem
+
+const PTE_PRESENT: u64   = 0x001
+const PTE_WRITE: u64     = 0x002
+const PTE_USER: u64      = 0x004
+const PTE_PWT: u64       = 0x008
+const PTE_PCD: u64       = 0x010
+const PTE_HUGE: u64      = 0x080
+const PTE_WC: u64        = 0x008
+const PTE_UC: u64        = 0x018
+const PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
+const PAGE_SIZE: u64     = 4096
+const PT_POOL_PAGES: i64 = 16
+
+@align(4096)
+let mut g_pml4: [512]u64
+
+@align(4096)
+let mut g_pdpt: [512]u64
+
+@align(4096)
+let mut g_pd: [512]u64
+
+@align(4096)
+let mut g_pt_pool: [8192]u64
+let mut g_pt_next: i64 = 0
+
+fn alloc_table() -> u64 {
+    if g_pt_next >= PT_POOL_PAGES {
+        return 0
+    }
+    let off = g_pt_next * 512
+    g_pt_next += 1
+    let ptr = (&g_pt_pool[off]) as *u8
+    mem_zero(ptr, PAGE_SIZE as usize)
+    return ptr as u64
+}
+
+fn ensure_table(parent: *u64, idx: i64, user_flag: u64) -> u64 {
+    let entry = parent[idx]
+    if (entry & PTE_PRESENT) != 0 {
+        if (entry & PTE_HUGE) != 0 {
+            return 0
+        }
+        if user_flag != 0 and (entry & PTE_USER) == 0 {
+            parent[idx] = entry | PTE_USER
+        }
+        return entry & PTE_ADDR_MASK
+    }
+    let tbl_phys = alloc_table()
+    if tbl_phys == 0 {
+        return 0
+    }
+    parent[idx] = tbl_phys | PTE_PRESENT | PTE_WRITE | user_flag
+    return tbl_phys
+}
+
+@export
+pub fn paging_flush_tlb(va: u64) {
+    invlpg(va)
+}
+
+@export
+pub fn paging_flush_all() {
+    let cr3 = read_cr3()
+    write_cr3(cr3)
+}
+
+@export
+pub fn paging_init() {
+    mem_zero((&g_pml4[0]) as *u8, PAGE_SIZE as usize)
+    mem_zero((&g_pdpt[0]) as *u8, PAGE_SIZE as usize)
+    mem_zero((&g_pd[0]) as *u8, PAGE_SIZE as usize)
+    g_pt_next = 0
+
+    // Ilk 1 GiB kimlik eslemesi (512 x 2 MiB huge page)
+    let mut i: i64 = 0
+    while i < 512 {
+        let phys = (i as u64) << 21
+        g_pd[i] = phys | PTE_PRESENT | PTE_WRITE | PTE_HUGE
+        i += 1
+    }
+
+    g_pdpt[0] = ((&g_pd[0]) as u64) | PTE_PRESENT | PTE_WRITE
+    g_pml4[0] = ((&g_pdpt[0]) as u64) | PTE_PRESENT | PTE_WRITE
+
+    write_cr3((&g_pml4[0]) as u64)
+}
+
+@export
+pub fn paging_map_page(va: u64, pa: u64, flags: u64) -> i32 {
+    if (va & 0xFFF) != 0 or (pa & 0xFFF) != 0 {
+        return -1
+    }
+
+    let cr3 = read_cr3() & PTE_ADDR_MASK
+    if cr3 == 0 {
+        return -1
+    }
+
+    let i4 = ((va >> 39) & 0x1FF) as i64
+    let i3 = ((va >> 30) & 0x1FF) as i64
+    let i2 = ((va >> 21) & 0x1FF) as i64
+    let i1 = ((va >> 12) & 0x1FF) as i64
+    let user_flag = flags & PTE_USER
+
+    let pml4 = cr3 as *u64
+    let pdpt_phys = ensure_table(pml4, i4, user_flag)
+    if pdpt_phys == 0 {
+        return -2
+    }
+
+    let pdpt = pdpt_phys as *u64
+    let pd_phys = ensure_table(pdpt, i3, user_flag)
+    if pd_phys == 0 {
+        return -2
+    }
+
+    let pd = pd_phys as *u64
+    let pt_phys = ensure_table(pd, i2, user_flag)
+    if pt_phys == 0 {
+        return -2
+    }
+
+    let pt = pt_phys as *u64
+    pt[i1] = (pa & PTE_ADDR_MASK) | (flags & 0xFFF) | PTE_PRESENT
+    invlpg(va)
+    return 0
+}
