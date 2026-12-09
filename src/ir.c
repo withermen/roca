@@ -737,6 +737,52 @@ static void lower_stmt(IRBuilder *b, const Stmt *s) {
             break;
         }
 
+        case STMT_MATCH: {
+            int l_end = new_label(b);
+            IROperand raw_val = lower_expr(b, s->as.match_stmt.expr);
+            IROperand val = raw_val;
+            if (raw_val.kind == OP_GLOBAL || raw_val.kind == OP_IMM_STR) {
+                val = op_temp(new_temp(b), raw_val.type);
+                emit_instr(b, IR_MOV, raw_val.type, val, raw_val, op_none());
+            }
+
+            for (size_t i = 0; i < s->as.match_stmt.arm_count; i++) {
+                const MatchArm *arm = &s->as.match_stmt.arms[i];
+                if (arm->pattern) {
+                    int l_next = new_label(b);
+                    IROperand pat = lower_expr(b, arm->pattern);
+                    IROperand cmp = op_temp(new_temp(b), IR_BOOL);
+                    emit_instr(b, IR_CMP_EQ, IR_BOOL, cmp, val, pat);
+                    emit_instr(b, IR_JZ, IR_VOID, op_label(l_next), cmp, op_none());
+                    if (arm->body) {
+                        if (arm->body->kind == STMT_BLOCK) {
+                            lower_block(b, arm->body, true);
+                        } else {
+                            push_local_scope(b);
+                            lower_stmt(b, arm->body);
+                            pop_local_scope(b);
+                        }
+                    }
+                    emit_instr(b, IR_JMP, IR_VOID, op_label(l_end), op_none(), op_none());
+                    emit_label(b, l_next);
+                } else {
+                    if (arm->body) {
+                        if (arm->body->kind == STMT_BLOCK) {
+                            lower_block(b, arm->body, true);
+                        } else {
+                            push_local_scope(b);
+                            lower_stmt(b, arm->body);
+                            pop_local_scope(b);
+                        }
+                    }
+                    emit_instr(b, IR_JMP, IR_VOID, op_label(l_end), op_none(), op_none());
+                }
+            }
+
+            emit_label(b, l_end);
+            break;
+        }
+
         case STMT_WHILE: {
             int l_cond = new_label(b);
             int l_end = new_label(b);

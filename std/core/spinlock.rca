@@ -1,0 +1,31 @@
+// Roca Standart Cekirdek Kutuphanesi - Ticket Spinlock (Freestanding)
+// Arctian OS system/spinlock.h portudur.
+
+pub struct SpinLock {
+    pub next: u32
+    pub owner: u32
+}
+
+pub fn spin_init(l: *SpinLock) {
+    atomic_store_u32(&l.next, 0 as u32)
+    atomic_store_u32(&l.owner, 0 as u32)
+}
+
+pub fn spin_lock(l: *SpinLock) {
+    let ticket: u32 = atomic_add_u32(&l.next, 1 as u32)
+    while atomic_load_u32(&l.owner) != ticket {
+        asm { "pause" }
+    }
+}
+
+pub fn spin_unlock(l: *SpinLock) {
+    atomic_add_u32(&l.owner, 1 as u32)
+}
+
+pub fn spin_trylock(l: *SpinLock) -> bool {
+    let t: u32 = atomic_load_u32(&l.next)
+    if atomic_load_u32(&l.owner) != t {
+        return false
+    }
+    return atomic_cas_u32(&l.next, t, t + (1 as u32))
+}

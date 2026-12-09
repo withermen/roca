@@ -4,7 +4,6 @@
 #include "sema.h"
 #include "ir.h"
 #include "opt.h"
-#include "codegen.h"
 #include "mc_x64.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -296,7 +295,6 @@ static void print_usage(void) {
     printf("  -c                     Sadece object (.o) uret\n");
     printf("  --freestanding         Libc olmadan bare-metal/OS modu\n");
     printf("  --target <hedef>       host | arctian-x64 | linux-x64 | win-x64\n");
-    printf("  --emit-asm             Uretilen assembly kodunu sakla (.s)\n");
     printf("  --emit-bin             Ham makine kodu dosyasi uret (.bin)\n");
     printf("  --emit-ir              Roca IR ciktisini yazdir\n");
     printf("  -O0 | -O1 | -O2        Optimizasyon seviyesi (varsayilan -O2)\n");
@@ -337,8 +335,6 @@ int main(int argc, char **argv) {
             opts.compile_only = true;
         } else if (strcmp(argv[i], "--freestanding") == 0) {
             opts.freestanding = true;
-        } else if (strcmp(argv[i], "--emit-asm") == 0) {
-            opts.emit_asm = true;
         } else if (strcmp(argv[i], "--emit-bin") == 0) {
             opts.emit_bin = true;
         } else if (strcmp(argv[i], "--emit-ir") == 0) {
@@ -412,18 +408,6 @@ int main(int argc, char **argv) {
 
     char stem[512];
     derive_stem(opts.input_path, stem, sizeof(stem));
-
-    if (opts.emit_asm) {
-        char asm_path[544];
-        snprintf(asm_path, sizeof(asm_path), "%s.s", stem);
-        if (!codegen_x64(ir, &opts, asm_path)) {
-            fprintf(stderr, "Hata: Assembly uretimi basarisiz: %s\n", asm_path);
-            ir_free(ir);
-            sema_free(&sema);
-            ast_free_program(&prog);
-            return 1;
-        }
-    }
 
     McObject mc_obj;
     if (!mc_compile_ir(ir, &opts, &mc_obj)) {

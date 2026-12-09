@@ -19,7 +19,6 @@ typedef struct {
     const char *output_path;
     RocaTarget  target;
     bool        freestanding;
-    bool        emit_asm;
     bool        emit_bin;
     bool        emit_ir;
     bool        compile_only; /* -c: sadece .o uret */

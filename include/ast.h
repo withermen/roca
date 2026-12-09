@@ -201,6 +201,7 @@ typedef enum {
     STMT_LET,
     STMT_ASSIGN,
     STMT_IF,
+    STMT_MATCH,
     STMT_WHILE,
     STMT_FOR_RANGE,
     STMT_RETURN,
@@ -226,6 +227,11 @@ typedef struct {
     Expr *cond;
     Stmt *block;
 } ElifBranch;
+
+typedef struct {
+    Expr *pattern; /* NULL ise wildcard ('_' veya 'else') */
+    Stmt *body;
+} MatchArm;
 
 struct Stmt {
     StmtKind kind;
@@ -254,6 +260,11 @@ struct Stmt {
             size_t      elif_count;
             Stmt       *else_block; /* NULL olabilir */
         } if_stmt;
+        struct {
+            Expr     *expr;
+            MatchArm *arms;
+            size_t    arm_count;
+        } match_stmt;
         struct {
             Expr *cond;
             Stmt *body;
@@ -395,6 +406,7 @@ Stmt *ast_stmt_block(Stmt **stmts, size_t count, int line, int col);
 Stmt *ast_stmt_let(bool is_mut, const char *name, TypeNode *type, Expr *init, int line, int col);
 Stmt *ast_stmt_assign(AssignOp op, Expr *target, Expr *value, int line, int col);
 Stmt *ast_stmt_if(Expr *cond, Stmt *then_block, ElifBranch *elifs, size_t elif_count, Stmt *else_block, int line, int col);
+Stmt *ast_stmt_match(Expr *expr, MatchArm *arms, size_t arm_count, int line, int col);
 Stmt *ast_stmt_while(Expr *cond, Stmt *body, int line, int col);
 Stmt *ast_stmt_for_range(const char *var_name, Expr *start, Expr *end, bool inclusive, Stmt *body, int line, int col);
 Stmt *ast_stmt_return(Expr *value, int line, int col);

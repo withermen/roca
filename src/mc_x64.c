@@ -287,6 +287,30 @@ static void emit_alu_r64_imm32(McBuf *b, uint8_t subop, X64Reg dst, int32_t imm)
     }
 }
 
+static void emit_inc_r64(McBuf *b, X64Reg dst) {
+    emit_rex_w(b, X64_RAX, dst);
+    mc_buf_push_u8(b, 0xFF);
+    mc_buf_push_u8(b, modrm_byte(3, 0, (uint8_t)dst));
+}
+
+static void emit_dec_r64(McBuf *b, X64Reg dst) {
+    emit_rex_w(b, X64_RAX, dst);
+    mc_buf_push_u8(b, 0xFF);
+    mc_buf_push_u8(b, modrm_byte(3, 1, (uint8_t)dst));
+}
+
+static void emit_shift_imm8_64(McBuf *b, uint8_t subop, X64Reg dst, uint8_t imm8) {
+    emit_rex_w(b, X64_RAX, dst);
+    if (imm8 == 1) {
+        mc_buf_push_u8(b, 0xD1);
+        mc_buf_push_u8(b, modrm_byte(3, subop, (uint8_t)dst));
+    } else {
+        mc_buf_push_u8(b, 0xC1);
+        mc_buf_push_u8(b, modrm_byte(3, subop, (uint8_t)dst));
+        mc_buf_push_u8(b, imm8);
+    }
+}
+
 static void emit_extend_rr(McBuf *b, X64Reg dst, X64Reg src, IRType t) {
     switch (t) {
         case IR_I8:
@@ -750,7 +774,208 @@ static int cmp_reg_cand_desc(const void *a, const void *b) {
     return ca->id - cb->id;
 }
 
-static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl) {
+typedef struct {
+    int       *temp_def_count;
+    int       *temp_use_count;
+    bool      *temp_eliminated;
+    int       *coalesce_partner;
+    int       *fuse_partner;
+    bool      *skip_instr;
+    IROperand *eff_dst;
+    IROperand *eff_src1;
+    int       *label_first_instr;
+    bool      *is_loop_header;
+} McFuncAnalysis;
+
+static bool mc_op_equal(const IROperand *a, const IROperand *b) {
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+        case OP_TEMP:  return a->as.temp_id == b->as.temp_id;
+        case OP_LOCAL: return a->as.local_id == b->as.local_id;
+        case OP_GLOBAL:
+            return a->as.global_name && b->as.global_name &&
+                   strcmp(a->as.global_name, b->as.global_name) == 0;
+        case OP_IMM_INT: return a->as.imm_int == b->as.imm_int;
+        default: return false;
+    }
+}
+
+static bool mc_is_coalesceable_producer(IROp op) {
+    return op == IR_MOV || op == IR_ADD || op == IR_SUB ||
+           op == IR_AND || op == IR_OR || op == IR_XOR ||
+           op == IR_MUL || op == IR_SHL || op == IR_SHR ||
+           op == IR_NEG || op == IR_BITNOT || op == IR_LOAD;
+}
+
+static bool mc_is_chainable_alu(IROp op) {
+    return op == IR_ADD || op == IR_SUB ||
+           op == IR_AND || op == IR_OR || op == IR_XOR ||
+           op == IR_MUL || op == IR_SHL || op == IR_SHR ||
+           op == IR_NEG || op == IR_BITNOT;
+}
+
+static void mc_analyze_func(const IRFunc *f, McFuncAnalysis *fa) {
+    memset(fa, 0, sizeof(*fa));
+    size_t n_temps = f->next_temp_id > 0 ? (size_t)f->next_temp_id : 0;
+    size_t n_ins = f->instr_count;
+    size_t n_lbls = f->next_label_id > 0 ? (size_t)f->next_label_id : 1;
+
+    if (n_temps > 0) {
+        fa->temp_def_count = (int *)calloc(n_temps, sizeof(int));
+        fa->temp_use_count = (int *)calloc(n_temps, sizeof(int));
+        fa->temp_eliminated = (bool *)calloc(n_temps, sizeof(bool));
+    }
+    fa->label_first_instr = (int *)malloc(n_lbls * sizeof(int));
+    fa->is_loop_header = (bool *)calloc(n_lbls, sizeof(bool));
+    for (size_t li = 0; li < n_lbls; li++) fa->label_first_instr[li] = -1;
+
+    if (n_ins > 0) {
+        fa->coalesce_partner = (int *)malloc(n_ins * sizeof(int));
+        fa->fuse_partner = (int *)malloc(n_ins * sizeof(int));
+        fa->skip_instr = (bool *)calloc(n_ins, sizeof(bool));
+        fa->eff_dst = (IROperand *)malloc(n_ins * sizeof(IROperand));
+        fa->eff_src1 = (IROperand *)malloc(n_ins * sizeof(IROperand));
+        for (size_t i = 0; i < n_ins; i++) {
+            fa->coalesce_partner[i] = -1;
+            fa->fuse_partner[i] = -1;
+            fa->eff_dst[i] = f->instrs[i].dst;
+            fa->eff_src1[i] = f->instrs[i].src1;
+        }
+    }
+
+    for (size_t i = 0; i < n_ins; i++) {
+        const IRInstr *in = &f->instrs[i];
+        if (in->dead) continue;
+        if (in->op == IR_LABEL && in->dst.kind == OP_LABEL &&
+            in->dst.as.label_id >= 0 && (size_t)in->dst.as.label_id < n_lbls) {
+            size_t k = i + 1;
+            while (k < n_ins && (f->instrs[k].dead || f->instrs[k].op == IR_LABEL)) k++;
+            if (k < n_ins) fa->label_first_instr[in->dst.as.label_id] = (int)k;
+        } else if (in->op == IR_JMP && in->dst.kind == OP_LABEL &&
+                   in->dst.as.label_id >= 0 && (size_t)in->dst.as.label_id < n_lbls) {
+            int lid = in->dst.as.label_id;
+            if (fa->label_first_instr[lid] >= 0 && (size_t)fa->label_first_instr[lid] <= i) {
+                fa->is_loop_header[lid] = true;
+            }
+        }
+        if (in->dst.kind == OP_TEMP && in->dst.as.temp_id >= 0 &&
+            (size_t)in->dst.as.temp_id < n_temps) {
+            fa->temp_def_count[in->dst.as.temp_id]++;
+        }
+        const IROperand *uses[2] = { &in->src1, &in->src2 };
+        for (int u = 0; u < 2; u++) {
+            if (uses[u]->kind == OP_TEMP && uses[u]->as.temp_id >= 0 &&
+                (size_t)uses[u]->as.temp_id < n_temps) {
+                fa->temp_use_count[uses[u]->as.temp_id]++;
+            }
+        }
+        for (size_t k = 0; k < in->arg_count; k++) {
+            if (in->args[k].kind == OP_TEMP && in->args[k].as.temp_id >= 0 &&
+                (size_t)in->args[k].as.temp_id < n_temps) {
+                fa->temp_use_count[in->args[k].as.temp_id]++;
+            }
+        }
+    }
+
+    for (size_t rev = n_ins; rev > 0; rev--) {
+        size_t i = rev - 1;
+        const IRInstr *in = &f->instrs[i];
+        if (in->dead || fa->skip_instr[i]) continue;
+
+        size_t j = i + 1;
+        while (j < n_ins && f->instrs[j].dead) j++;
+        if (j >= n_ins) continue;
+        const IRInstr *nx = &f->instrs[j];
+
+        /* Branch Fusion: IR_CMP_* (dst = temp) + IR_JZ/IR_JNZ (src1 = temp) */
+        if (in->op >= IR_CMP_EQ && in->op <= IR_CMP_GE && in->dst.kind == OP_TEMP) {
+            int tid = in->dst.as.temp_id;
+            if (tid >= 0 && (size_t)tid < n_temps &&
+                fa->temp_def_count[tid] == 1 && fa->temp_use_count[tid] == 1 &&
+                (nx->op == IR_JZ || nx->op == IR_JNZ) &&
+                nx->src1.kind == OP_TEMP && nx->src1.as.temp_id == tid) {
+                fa->fuse_partner[i] = (int)j;
+                fa->skip_instr[j] = true;
+                fa->temp_eliminated[tid] = true;
+                continue;
+            }
+        }
+
+        /* Temp-Local Coalescing (forward + chain): temp = op ...; dst = mov/alu temp */
+        if (mc_is_coalesceable_producer(in->op) && in->dst.kind == OP_TEMP) {
+            int tid = in->dst.as.temp_id;
+            if (tid >= 0 && (size_t)tid < n_temps &&
+                fa->temp_def_count[tid] == 1 && fa->temp_use_count[tid] == 1 &&
+                !fa->skip_instr[j]) {
+                if (nx->op == IR_MOV && nx->src1.kind == OP_TEMP && nx->src1.as.temp_id == tid) {
+                    IROperand target = fa->eff_dst[j];
+                    bool dst_ok = false;
+                    if (target.kind == OP_LOCAL && target.as.local_id >= 0 &&
+                        (size_t)target.as.local_id < f->local_count &&
+                        f->local_sizes[target.as.local_id] <= 8) {
+                        IRType lt = f->local_types[target.as.local_id];
+                        if (in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(lt) ||
+                            ir_type_size(lt) == 8) {
+                            dst_ok = true;
+                        }
+                    } else if (target.kind == OP_TEMP && target.as.temp_id != tid) {
+                        if (in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(target.type) ||
+                            ir_type_size(target.type) == 8) {
+                            dst_ok = true;
+                        }
+                    }
+                    if (dst_ok) {
+                        fa->coalesce_partner[i] = (int)j;
+                        fa->skip_instr[j] = true;
+                        fa->temp_eliminated[tid] = true;
+                        fa->eff_dst[i] = target;
+                    }
+                } else if (mc_is_chainable_alu(nx->op) &&
+                           nx->src1.kind == OP_TEMP && nx->src1.as.temp_id == tid) {
+                    IROperand target = fa->eff_dst[j];
+                    bool dst_ok = false;
+                    if (!mc_op_equal(&nx->src2, &target)) {
+                        if (target.kind == OP_LOCAL && target.as.local_id >= 0 &&
+                            (size_t)target.as.local_id < f->local_count &&
+                            f->local_sizes[target.as.local_id] <= 8) {
+                            IRType lt = f->local_types[target.as.local_id];
+                            if ((ir_type_size(in->type) == 8 || in->type == lt || ir_type_size(lt) == 8) &&
+                                (in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(lt) || ir_type_size(lt) == 8)) {
+                                dst_ok = true;
+                            }
+                        } else if (target.kind == OP_TEMP && target.as.temp_id != tid) {
+                            if ((ir_type_size(in->type) == 8 || in->type == target.type || ir_type_size(target.type) == 8) &&
+                                (in->op != IR_LOAD || ir_type_size(in->type) == ir_type_size(target.type) || ir_type_size(target.type) == 8)) {
+                                dst_ok = true;
+                            }
+                        }
+                    }
+                    if (dst_ok) {
+                        fa->temp_eliminated[tid] = true;
+                        fa->eff_dst[i] = target;
+                        fa->eff_src1[j] = target;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void mc_free_func_analysis(McFuncAnalysis *fa) {
+    free(fa->temp_def_count);
+    free(fa->temp_use_count);
+    free(fa->temp_eliminated);
+    free(fa->coalesce_partner);
+    free(fa->fuse_partner);
+    free(fa->skip_instr);
+    free(fa->eff_dst);
+    free(fa->eff_src1);
+    free(fa->label_first_instr);
+    free(fa->is_loop_header);
+    memset(fa, 0, sizeof(*fa));
+}
+
+static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McFuncAnalysis *fa) {
     static const X64Reg callee_pool[5] = {
         X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15
     };
@@ -850,7 +1075,7 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl) {
             }
         }
         for (size_t i = 0; i < n_temps; i++) {
-            if (temp_score[i] > 0) {
+            if (temp_score[i] > 0 && !(fa->temp_eliminated && fa->temp_eliminated[i])) {
                 cands[cand_count].id = (int)i;
                 cands[cand_count].is_local = false;
                 cands[cand_count].score = temp_score[i];
@@ -913,6 +1138,14 @@ static void patch_list_add(McPatchList *pl, size_t off, int label_id) {
     pl->count++;
 }
 
+static void emit_jcc_rel32(McBuf *b, uint8_t cc, McPatchList *patches, int label_id) {
+    mc_buf_push_u8(b, 0x0F);
+    mc_buf_push_u8(b, (uint8_t)(0x80 | (cc & 0x0F)));
+    size_t poff = b->len;
+    mc_buf_push_u32(b, 0);
+    patch_list_add(patches, poff, label_id);
+}
+
 static void mc_emit_load_op(McObject *obj, const IROperand *op, X64Reg reg,
                             const IRFunc *f, const McFrameLayout *fl,
                             const McStrPool *pool) {
@@ -958,6 +1191,43 @@ static void mc_emit_load_op(McObject *obj, const IROperand *op, X64Reg reg,
         default:
             emit_xor_rr32(b, reg, reg);
             break;
+    }
+}
+
+static uint8_t mc_emit_cmp_instr(McObject *obj, const IRInstr *in,
+                                 const IRFunc *f, const McFrameLayout *fl,
+                                 const McStrPool *pool) {
+    McBuf *b = &obj->text;
+    bool unsig = is_unsigned_type(in->src1.type) || is_unsigned_type(in->src2.type);
+    if (in->src2.kind == OP_IMM_INT &&
+        in->src2.as.imm_int >= INT32_MIN &&
+        in->src2.as.imm_int <= INT32_MAX) {
+        int s1reg = mc_get_op_reg(&in->src1, f, fl);
+        if (s1reg >= 0) {
+            emit_alu_r64_imm32(b, 7, (X64Reg)s1reg, (int32_t)in->src2.as.imm_int);
+        } else {
+            mc_emit_load_op(obj, &in->src1, X64_RAX, f, fl, pool);
+            emit_alu_r64_imm32(b, 7, X64_RAX, (int32_t)in->src2.as.imm_int);
+        }
+    } else {
+        int s1reg = mc_get_op_reg(&in->src1, f, fl);
+        int s2reg = mc_get_op_reg(&in->src2, f, fl);
+        X64Reg lhs = (s1reg >= 0) ? (X64Reg)s1reg : X64_RAX;
+        X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
+        if (s1reg < 0) mc_emit_load_op(obj, &in->src1, X64_RAX, f, fl, pool);
+        if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, fl, pool);
+        emit_alu_rr64(b, 0x39, lhs, rhs);
+    }
+    return cmp_cc_code(in->op, unsig);
+}
+
+static void mc_maybe_extend_local_reg(McBuf *b, const IROperand *dst, X64Reg dreg, const IRFunc *f) {
+    if (dst->kind == OP_LOCAL && dst->as.local_id >= 0 &&
+        (size_t)dst->as.local_id < f->local_count) {
+        IRType lt = f->local_types[dst->as.local_id];
+        if (ir_type_size(lt) < 8) {
+            emit_extend_rr(b, dreg, dreg, lt);
+        }
     }
 }
 
@@ -1220,7 +1490,9 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
         fl.local_reg = f->local_count ? (int *)malloc(f->local_count * sizeof(int)) : NULL;
         fl.temp_reg = f->next_temp_id > 0 ? (int *)malloc((size_t)f->next_temp_id * sizeof(int)) : NULL;
 
-        mc_alloc_regs_for_func(f, &fl);
+        McFuncAnalysis fa;
+        mc_analyze_func(f, &fa);
+        mc_alloc_regs_for_func(f, &fl, &fa);
         fl.save_area = fl.used_callee_count * 8;
 
         size_t locals_size = 0;
@@ -1255,6 +1527,8 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
         int max_lbl = f->next_label_id > 0 ? f->next_label_id : 1;
         int32_t *label_offsets = (int32_t *)malloc((size_t)max_lbl * sizeof(int32_t));
         for (int li = 0; li < max_lbl; li++) label_offsets[li] = -1;
+        int32_t *cmp_body_off = f->instr_count ? (int32_t *)malloc(f->instr_count * sizeof(int32_t)) : NULL;
+        for (size_t ci = 0; ci < f->instr_count; ci++) cmp_body_off[ci] = -1;
         McPatchList patches = {NULL, 0, 0};
 
         McBuf *b = &obj->text;
@@ -1296,8 +1570,11 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
         bool ok = true;
         for (size_t ii = 0; ii < f->instr_count && ok; ii++) {
             const IRInstr *in = &f->instrs[ii];
-            if (in->dead) continue;
+            if (in->dead || (fa.skip_instr && fa.skip_instr[ii])) continue;
             last_was_ret = (in->op == IR_RET);
+
+            IROperand eff_dst = fa.eff_dst ? fa.eff_dst[ii] : in->dst;
+            IROperand eff_src1 = fa.eff_src1 ? fa.eff_src1[ii] : in->src1;
 
             switch (in->op) {
                 case IR_NOP:
@@ -1305,46 +1582,82 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
                 case IR_LABEL:
                     if (in->dst.as.label_id >= 0 && in->dst.as.label_id < max_lbl) {
+                        if (fa.is_loop_header && fa.is_loop_header[in->dst.as.label_id]) {
+                            while (b->len % 16 != 0) mc_buf_push_u8(b, 0x90);
+                        }
                         label_offsets[in->dst.as.label_id] = (int32_t)b->len;
                     }
                     break;
 
                 case IR_JMP: {
-                    mc_buf_push_u8(b, 0xE9);
-                    size_t poff = b->len;
-                    mc_buf_push_u32(b, 0);
-                    patch_list_add(&patches, poff, in->dst.as.label_id);
+                    int lid = in->dst.as.label_id;
+                    int cidx = (lid >= 0 && lid < max_lbl && fa.label_first_instr)
+                               ? fa.label_first_instr[lid] : -1;
+                    if (cidx >= 0 && cmp_body_off && cmp_body_off[cidx] >= 0 &&
+                        fa.fuse_partner && fa.fuse_partner[cidx] >= 0) {
+                        const IRInstr *cin = &f->instrs[cidx];
+                        const IRInstr *jnz = &f->instrs[fa.fuse_partner[cidx]];
+                        uint8_t cc = mc_emit_cmp_instr(obj, cin, f, &fl, &pool);
+                        uint8_t cont_cc = (jnz->op == IR_JZ) ? cc : (uint8_t)(cc ^ 1);
+                        int32_t target_off = cmp_body_off[cidx];
+                        int32_t rel8 = target_off - (int32_t)(b->len + 2);
+                        if (rel8 >= -128 && rel8 <= 127) {
+                            mc_buf_push_u8(b, (uint8_t)(0x70 | (cont_cc & 0x0F)));
+                            mc_buf_push_u8(b, (uint8_t)(int8_t)rel8);
+                        } else {
+                            mc_buf_push_u8(b, 0x0F);
+                            mc_buf_push_u8(b, (uint8_t)(0x80 | (cont_cc & 0x0F)));
+                            int32_t rel32 = target_off - (int32_t)(b->len + 4);
+                            mc_buf_push_u32(b, (uint32_t)rel32);
+                        }
+                        size_t nx = ii + 1;
+                        while (nx < f->instr_count && f->instrs[nx].dead) nx++;
+                        if (!(nx < f->instr_count && f->instrs[nx].op == IR_LABEL &&
+                              f->instrs[nx].dst.as.label_id == jnz->dst.as.label_id)) {
+                            mc_buf_push_u8(b, 0xE9);
+                            size_t poff = b->len;
+                            mc_buf_push_u32(b, 0);
+                            patch_list_add(&patches, poff, jnz->dst.as.label_id);
+                        }
+                    } else {
+                        mc_buf_push_u8(b, 0xE9);
+                        size_t poff = b->len;
+                        mc_buf_push_u32(b, 0);
+                        patch_list_add(&patches, poff, lid);
+                    }
                     break;
                 }
 
                 case IR_JZ: {
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX); /* test rax, rax */
-                    mc_buf_push_u8(b, 0x0F);
-                    mc_buf_push_u8(b, 0x84); /* jz rel32 */
-                    size_t poff = b->len;
-                    mc_buf_push_u32(b, 0);
-                    patch_list_add(&patches, poff, in->dst.as.label_id);
+                    int s1reg = mc_get_op_reg(&in->src1, f, &fl);
+                    if (s1reg >= 0) {
+                        emit_alu_rr64(b, 0x85, (X64Reg)s1reg, (X64Reg)s1reg);
+                    } else {
+                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX);
+                    }
+                    emit_jcc_rel32(b, 0x04, &patches, in->dst.as.label_id);
                     break;
                 }
 
                 case IR_JNZ: {
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX); /* test rax, rax */
-                    mc_buf_push_u8(b, 0x0F);
-                    mc_buf_push_u8(b, 0x85); /* jnz rel32 */
-                    size_t poff = b->len;
-                    mc_buf_push_u32(b, 0);
-                    patch_list_add(&patches, poff, in->dst.as.label_id);
+                    int s1reg = mc_get_op_reg(&in->src1, f, &fl);
+                    if (s1reg >= 0) {
+                        emit_alu_rr64(b, 0x85, (X64Reg)s1reg, (X64Reg)s1reg);
+                    } else {
+                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                        emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX);
+                    }
+                    emit_jcc_rel32(b, 0x05, &patches, in->dst.as.label_id);
                     break;
                 }
 
                 case IR_MOV:
-                    if (in->dst.kind == OP_LOCAL && in->src1.kind == OP_LOCAL &&
-                        in->dst.as.local_id >= 0 && (size_t)in->dst.as.local_id < f->local_count &&
-                        f->local_sizes[in->dst.as.local_id] > 8) {
-                        size_t sz = f->local_sizes[in->dst.as.local_id];
-                        size_t dst_off = fl.local_rbp_off[in->dst.as.local_id];
+                    if (eff_dst.kind == OP_LOCAL && in->src1.kind == OP_LOCAL &&
+                        eff_dst.as.local_id >= 0 && (size_t)eff_dst.as.local_id < f->local_count &&
+                        f->local_sizes[eff_dst.as.local_id] > 8) {
+                        size_t sz = f->local_sizes[eff_dst.as.local_id];
+                        size_t dst_off = fl.local_rbp_off[eff_dst.as.local_id];
                         size_t src_off = fl.local_rbp_off[in->src1.as.local_id];
                         size_t copied = 0;
                         while (copied + 8 <= sz) {
@@ -1358,8 +1671,23 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                             copied += 1;
                         }
                     } else {
-                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                        mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                        int dreg = mc_get_op_reg(&eff_dst, f, &fl);
+                        int sreg = mc_get_op_reg(&in->src1, f, &fl);
+                        if (dreg >= 0) {
+                            if (sreg >= 0) {
+                                if (dreg != sreg) {
+                                    emit_mov_rr64(b, (X64Reg)dreg, (X64Reg)sreg);
+                                }
+                            } else {
+                                mc_emit_load_op(obj, &in->src1, (X64Reg)dreg, f, &fl, &pool);
+                            }
+                            mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
+                        } else if (sreg >= 0) {
+                            mc_emit_store_op(obj, &eff_dst, (X64Reg)sreg, f, &fl);
+                        } else {
+                            mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                            mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                        }
                     }
                     break;
 
@@ -1375,41 +1703,97 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                     else if (in->op == IR_OR) { alu_op = 0x09; imm_sub = 1; }
                     else if (in->op == IR_XOR) { alu_op = 0x31; imm_sub = 6; }
 
+                    int dreg = mc_get_op_reg(&eff_dst, f, &fl);
+
                     if (in->src2.kind == OP_IMM_INT &&
                         in->src2.as.imm_int >= INT32_MIN &&
                         in->src2.as.imm_int <= INT32_MAX) {
-                        int dreg = mc_get_op_reg(&in->dst, f, &fl);
+                        int32_t imm = (int32_t)in->src2.as.imm_int;
                         if (dreg >= 0) {
-                            mc_emit_load_op(obj, &in->src1, (X64Reg)dreg, f, &fl, &pool);
-                            emit_alu_r64_imm32(b, imm_sub, (X64Reg)dreg, (int32_t)in->src2.as.imm_int);
-                            if (in->dst.kind == OP_LOCAL &&
-                                in->dst.as.local_id >= 0 &&
-                                (size_t)in->dst.as.local_id < f->local_count) {
-                                IRType lt = f->local_types[in->dst.as.local_id];
-                                if (ir_type_size(lt) < 8) {
-                                    emit_extend_rr(b, (X64Reg)dreg, (X64Reg)dreg, lt);
-                                }
+                            mc_emit_load_op(obj, &eff_src1, (X64Reg)dreg, f, &fl, &pool);
+                            if (in->op == IR_ADD && imm == 1) {
+                                emit_inc_r64(b, (X64Reg)dreg);
+                            } else if (in->op == IR_SUB && imm == 1) {
+                                emit_dec_r64(b, (X64Reg)dreg);
+                            } else {
+                                emit_alu_r64_imm32(b, imm_sub, (X64Reg)dreg, imm);
                             }
+                            mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
                         } else {
-                            mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                            emit_alu_r64_imm32(b, imm_sub, X64_RAX, (int32_t)in->src2.as.imm_int);
-                            mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                            mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                            if (in->op == IR_ADD && imm == 1) {
+                                emit_inc_r64(b, X64_RAX);
+                            } else if (in->op == IR_SUB && imm == 1) {
+                                emit_dec_r64(b, X64_RAX);
+                            } else {
+                                emit_alu_r64_imm32(b, imm_sub, X64_RAX, imm);
+                            }
+                            mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
                         }
                     } else {
-                        mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                        mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
-                        emit_alu_rr64(b, alu_op, X64_RAX, X64_RCX);
-                        mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                        int s1reg = mc_get_op_reg(&eff_src1, f, &fl);
+                        int s2reg = mc_get_op_reg(&in->src2, f, &fl);
+                        bool commutative = (in->op != IR_SUB);
+                        if (dreg >= 0) {
+                            if (s1reg == dreg) {
+                                X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
+                                if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                                emit_alu_rr64(b, alu_op, (X64Reg)dreg, rhs);
+                            } else if (s2reg == dreg && commutative) {
+                                X64Reg lhs = (s1reg >= 0) ? (X64Reg)s1reg : X64_RCX;
+                                if (s1reg < 0) mc_emit_load_op(obj, &eff_src1, X64_RCX, f, &fl, &pool);
+                                emit_alu_rr64(b, alu_op, (X64Reg)dreg, lhs);
+                            } else if (s2reg != dreg) {
+                                mc_emit_load_op(obj, &eff_src1, (X64Reg)dreg, f, &fl, &pool);
+                                X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
+                                if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                                emit_alu_rr64(b, alu_op, (X64Reg)dreg, rhs);
+                            } else {
+                                mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                                emit_alu_rr64(b, alu_op, X64_RAX, (X64Reg)dreg);
+                                emit_mov_rr64(b, (X64Reg)dreg, X64_RAX);
+                            }
+                            mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
+                        } else {
+                            X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
+                            mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                            if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                            emit_alu_rr64(b, alu_op, X64_RAX, rhs);
+                            mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                        }
                     }
                     break;
                 }
 
-                case IR_MUL:
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
-                    emit_imul_rr64(b, X64_RAX, X64_RCX);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                case IR_MUL: {
+                    int dreg = mc_get_op_reg(&eff_dst, f, &fl);
+                    int s1reg = mc_get_op_reg(&eff_src1, f, &fl);
+                    int s2reg = mc_get_op_reg(&in->src2, f, &fl);
+                    if (dreg >= 0) {
+                        if (s1reg == dreg) {
+                            X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
+                            if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                            emit_imul_rr64(b, (X64Reg)dreg, rhs);
+                        } else if (s2reg == dreg) {
+                            X64Reg lhs = (s1reg >= 0) ? (X64Reg)s1reg : X64_RCX;
+                            if (s1reg < 0) mc_emit_load_op(obj, &eff_src1, X64_RCX, f, &fl, &pool);
+                            emit_imul_rr64(b, (X64Reg)dreg, lhs);
+                        } else {
+                            mc_emit_load_op(obj, &eff_src1, (X64Reg)dreg, f, &fl, &pool);
+                            X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
+                            if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                            emit_imul_rr64(b, (X64Reg)dreg, rhs);
+                        }
+                        mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
+                    } else {
+                        X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
+                        mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                        if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                        emit_imul_rr64(b, X64_RAX, rhs);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                    }
                     break;
+                }
 
                 case IR_DIV:
                 case IR_MOD:
@@ -1425,41 +1809,68 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                     if (in->op == IR_MOD) {
                         emit_mov_rr64(b, X64_RAX, X64_RDX);
                     }
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
                     break;
 
                 case IR_SHL:
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
-                    emit_shift_cl64(b, 4, X64_RAX);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                case IR_SHR: {
+                    uint8_t sh_sub = (in->op == IR_SHL) ? 4 : (is_unsigned_type(in->type) ? 5 : 7);
+                    int dreg = mc_get_op_reg(&eff_dst, f, &fl);
+                    if (in->src2.kind == OP_IMM_INT &&
+                        in->src2.as.imm_int >= 0 && in->src2.as.imm_int < 64) {
+                        uint8_t sh = (uint8_t)in->src2.as.imm_int;
+                        if (dreg >= 0) {
+                            mc_emit_load_op(obj, &eff_src1, (X64Reg)dreg, f, &fl, &pool);
+                            if (sh > 0) emit_shift_imm8_64(b, sh_sub, (X64Reg)dreg, sh);
+                            mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
+                        } else {
+                            mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                            if (sh > 0) emit_shift_imm8_64(b, sh_sub, X64_RAX, sh);
+                            mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                        }
+                    } else {
+                        mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                        mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
+                        emit_shift_cl64(b, sh_sub, X64_RAX);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                    }
                     break;
+                }
 
-                case IR_SHR:
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
-                    emit_shift_cl64(b, is_unsigned_type(in->type) ? 5 : 7, X64_RAX);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                case IR_NEG: {
+                    int dreg = mc_get_op_reg(&eff_dst, f, &fl);
+                    if (dreg >= 0) {
+                        mc_emit_load_op(obj, &eff_src1, (X64Reg)dreg, f, &fl, &pool);
+                        emit_unary_r64(b, 3, (X64Reg)dreg);
+                        mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
+                    } else {
+                        mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                        emit_unary_r64(b, 3, X64_RAX);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                    }
                     break;
+                }
 
-                case IR_NEG:
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    emit_unary_r64(b, 3, X64_RAX);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                case IR_BITNOT: {
+                    int dreg = mc_get_op_reg(&eff_dst, f, &fl);
+                    if (dreg >= 0) {
+                        mc_emit_load_op(obj, &eff_src1, (X64Reg)dreg, f, &fl, &pool);
+                        emit_unary_r64(b, 2, (X64Reg)dreg);
+                        mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
+                    } else {
+                        mc_emit_load_op(obj, &eff_src1, X64_RAX, f, &fl, &pool);
+                        emit_unary_r64(b, 2, X64_RAX);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                    }
                     break;
-
-                case IR_BITNOT:
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    emit_unary_r64(b, 2, X64_RAX);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
-                    break;
+                }
 
                 case IR_NOT:
                     mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
                     emit_alu_rr64(b, 0x85, X64_RAX, X64_RAX);
                     emit_setcc_al(b, 0x04);
                     emit_movzx_eax_al(b);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                    mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
                     break;
 
                 case IR_CMP_EQ:
@@ -1468,43 +1879,46 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                 case IR_CMP_LE:
                 case IR_CMP_GT:
                 case IR_CMP_GE: {
-                    bool unsig = is_unsigned_type(in->src1.type) || is_unsigned_type(in->src2.type);
-                    if (in->src2.kind == OP_IMM_INT &&
-                        in->src2.as.imm_int >= INT32_MIN &&
-                        in->src2.as.imm_int <= INT32_MAX) {
-                        int s1reg = mc_get_op_reg(&in->src1, f, &fl);
-                        if (s1reg >= 0) {
-                            emit_alu_r64_imm32(b, 7, (X64Reg)s1reg, (int32_t)in->src2.as.imm_int);
-                        } else {
-                            mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                            emit_alu_r64_imm32(b, 7, X64_RAX, (int32_t)in->src2.as.imm_int);
-                        }
+                    uint8_t cc = mc_emit_cmp_instr(obj, in, f, &fl, &pool);
+                    if (fa.fuse_partner && fa.fuse_partner[ii] >= 0) {
+                        const IRInstr *jnz = &f->instrs[fa.fuse_partner[ii]];
+                        uint8_t jcc = (jnz->op == IR_JZ) ? (uint8_t)(cc ^ 1) : cc;
+                        emit_jcc_rel32(b, jcc, &patches, jnz->dst.as.label_id);
+                        while (b->len % 16 != 0) mc_buf_push_u8(b, 0x90);
+                        if (cmp_body_off) cmp_body_off[ii] = (int32_t)b->len;
                     } else {
-                        int s1reg = mc_get_op_reg(&in->src1, f, &fl);
-                        int s2reg = mc_get_op_reg(&in->src2, f, &fl);
-                        X64Reg lhs = (s1reg >= 0) ? (X64Reg)s1reg : X64_RAX;
-                        X64Reg rhs = (s2reg >= 0) ? (X64Reg)s2reg : X64_RCX;
-                        if (s1reg < 0) mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                        if (s2reg < 0) mc_emit_load_op(obj, &in->src2, X64_RCX, f, &fl, &pool);
-                        emit_alu_rr64(b, 0x39, lhs, rhs);
+                        emit_setcc_al(b, cc);
+                        emit_movzx_eax_al(b);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
                     }
-                    emit_setcc_al(b, cmp_cc_code(in->op, unsig));
-                    emit_movzx_eax_al(b);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
                     break;
                 }
 
-                case IR_LOAD:
-                    mc_emit_load_op(obj, &in->src1, X64_RCX, f, &fl, &pool);
-                    emit_load_mem_disp(b, X64_RAX, X64_RCX, 0, in->type);
-                    mc_emit_store_op(obj, &in->dst, X64_RAX, f, &fl);
+                case IR_LOAD: {
+                    int dreg = mc_get_op_reg(&eff_dst, f, &fl);
+                    int s1reg = mc_get_op_reg(&in->src1, f, &fl);
+                    X64Reg base = (s1reg >= 0) ? (X64Reg)s1reg : X64_RCX;
+                    if (s1reg < 0) mc_emit_load_op(obj, &in->src1, X64_RCX, f, &fl, &pool);
+                    if (dreg >= 0) {
+                        emit_load_mem_disp(b, (X64Reg)dreg, base, 0, in->type);
+                        mc_maybe_extend_local_reg(b, &eff_dst, (X64Reg)dreg, f);
+                    } else {
+                        emit_load_mem_disp(b, X64_RAX, base, 0, in->type);
+                        mc_emit_store_op(obj, &eff_dst, X64_RAX, f, &fl);
+                    }
                     break;
+                }
 
-                case IR_STORE:
-                    mc_emit_load_op(obj, &in->dst, X64_RCX, f, &fl, &pool);
-                    mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
-                    emit_store_mem_disp(b, X64_RCX, 0, X64_RAX, ir_type_size(in->type));
+                case IR_STORE: {
+                    int dreg = mc_get_op_reg(&in->dst, f, &fl);
+                    int s1reg = mc_get_op_reg(&in->src1, f, &fl);
+                    X64Reg base = (dreg >= 0) ? (X64Reg)dreg : X64_RCX;
+                    X64Reg val = (s1reg >= 0) ? (X64Reg)s1reg : X64_RAX;
+                    if (dreg < 0) mc_emit_load_op(obj, &in->dst, X64_RCX, f, &fl, &pool);
+                    if (s1reg < 0) mc_emit_load_op(obj, &in->src1, X64_RAX, f, &fl, &pool);
+                    emit_store_mem_disp(b, base, 0, val, ir_type_size(in->type));
                     break;
+                }
 
                 case IR_ADDR_OF:
                     if (in->src1.kind == OP_LOCAL) {
@@ -1623,10 +2037,12 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
 
         free(patches.items);
         free(label_offsets);
+        free(cmp_body_off);
         free(fl.local_rbp_off);
         free(fl.temp_rbp_off);
         free(fl.local_reg);
         free(fl.temp_reg);
+        mc_free_func_analysis(&fa);
 
         if (!ok) {
             free(pool.items);

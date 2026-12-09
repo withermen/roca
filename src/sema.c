@@ -867,6 +867,30 @@ static void analyze_stmt(SemaContext *ctx, Stmt *s) {
             break;
         }
 
+        case STMT_MATCH: {
+            SemaType *et = analyze_expr(ctx, s->as.match_stmt.expr);
+            for (size_t i = 0; i < s->as.match_stmt.arm_count; i++) {
+                MatchArm *arm = &s->as.match_stmt.arms[i];
+                if (arm->pattern) {
+                    SemaType *pt = analyze_expr(ctx, arm->pattern);
+                    if (et && pt && !types_compatible(et, pt) && !types_compatible(pt, et)) {
+                        sema_error(ctx, arm->pattern->line, arm->pattern->col,
+                                   "match kolu deseni ifade tipiyle uyumsuz");
+                    }
+                }
+                if (arm->body) {
+                    if (arm->body->kind == STMT_BLOCK) {
+                        analyze_block(ctx, arm->body, true);
+                    } else {
+                        push_scope(ctx);
+                        analyze_stmt(ctx, arm->body);
+                        pop_scope(ctx);
+                    }
+                }
+            }
+            break;
+        }
+
         case STMT_WHILE: {
             SemaType *ct = analyze_expr(ctx, s->as.while_stmt.cond);
             if (ct && ct->kind != STYPE_BOOL) {

@@ -251,6 +251,14 @@ Stmt *ast_stmt_if(Expr *cond, Stmt *then_block, ElifBranch *elifs, size_t elif_c
     return s;
 }
 
+Stmt *ast_stmt_match(Expr *expr, MatchArm *arms, size_t arm_count, int line, int col) {
+    Stmt *s = stmt_alloc(STMT_MATCH, line, col);
+    s->as.match_stmt.expr = expr;
+    s->as.match_stmt.arms = arms;
+    s->as.match_stmt.arm_count = arm_count;
+    return s;
+}
+
 Stmt *ast_stmt_while(Expr *cond, Stmt *body, int line, int col) {
     Stmt *s = stmt_alloc(STMT_WHILE, line, col);
     s->as.while_stmt.cond = cond;
@@ -425,6 +433,14 @@ void ast_free_stmt(Stmt *stmt) {
             }
             free(stmt->as.if_stmt.elifs);
             ast_free_stmt(stmt->as.if_stmt.else_block);
+            break;
+        case STMT_MATCH:
+            ast_free_expr(stmt->as.match_stmt.expr);
+            for (size_t i = 0; i < stmt->as.match_stmt.arm_count; i++) {
+                ast_free_expr(stmt->as.match_stmt.arms[i].pattern);
+                ast_free_stmt(stmt->as.match_stmt.arms[i].body);
+            }
+            free(stmt->as.match_stmt.arms);
             break;
         case STMT_WHILE:
             ast_free_expr(stmt->as.while_stmt.cond);
@@ -765,6 +781,20 @@ static void dump_stmt(const Stmt *s, int depth) {
                 indent(depth);
                 printf("Else\n");
                 dump_stmt(s->as.if_stmt.else_block, depth + 1);
+            }
+            break;
+        case STMT_MATCH:
+            printf("Match\n");
+            dump_expr(s->as.match_stmt.expr, depth + 1);
+            for (size_t i = 0; i < s->as.match_stmt.arm_count; i++) {
+                indent(depth + 1);
+                if (s->as.match_stmt.arms[i].pattern) {
+                    printf("Arm\n");
+                    dump_expr(s->as.match_stmt.arms[i].pattern, depth + 2);
+                } else {
+                    printf("Arm(_)\n");
+                }
+                dump_stmt(s->as.match_stmt.arms[i].body, depth + 2);
             }
             break;
         case STMT_WHILE:

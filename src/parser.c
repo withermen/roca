@@ -121,6 +121,7 @@ static void synchronize_stmt(Parser *p) {
             case TOK_LET:
             case TOK_MUT:
             case TOK_IF:
+            case TOK_MATCH:
             case TOK_WHILE:
             case TOK_FOR:
             case TOK_RETURN:
@@ -761,6 +762,53 @@ static Stmt *parse_if_stmt(Parser *p, int line, int col) {
     return ast_stmt_if(cond, then_block, elifs, elif_count, else_block, line, col);
 }
 
+static Stmt *parse_match_stmt(Parser *p, int line, int col) {
+    bool prev_allow = p->allow_struct_lit;
+    p->allow_struct_lit = false;
+    Expr *expr = parse_expr(p);
+    p->allow_struct_lit = prev_allow;
+
+    expect(p, TOK_LBRACE, "match ifadesinden sonra '{' bekleniyordu");
+
+    MatchArm *arms = NULL;
+    size_t arm_count = 0;
+    size_t arm_cap = 0;
+
+    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+        while (p->cur.kind == TOK_NEWLINE || p->cur.kind == TOK_SEMI || p->cur.kind == TOK_COMMA) {
+            advance_tok(p);
+        }
+        if (p->cur.kind == TOK_RBRACE || p->cur.kind == TOK_EOF) {
+            break;
+        }
+
+        Expr *pattern = NULL;
+        if (match(p, TOK_ELSE)) {
+            pattern = NULL;
+        } else if (p->cur.kind == TOK_IDENT && p->cur.length == 1 && p->cur.start[0] == '_') {
+            advance_tok(p);
+            pattern = NULL;
+        } else {
+            pattern = parse_expr(p);
+        }
+
+        expect(p, TOK_FAT_ARROW, "match kolunda '=>' bekleniyordu");
+        skip_newlines(p);
+
+        Stmt *body = parse_stmt(p);
+        if (arm_count == arm_cap) {
+            arm_cap = arm_cap == 0 ? 4 : arm_cap * 2;
+            arms = (MatchArm *)p_xrealloc(arms, arm_cap * sizeof(MatchArm));
+        }
+        arms[arm_count].pattern = pattern;
+        arms[arm_count].body = body;
+        arm_count++;
+    }
+
+    expect(p, TOK_RBRACE, "match blogu sonunda '}' bekleniyordu");
+    return ast_stmt_match(expr, arms, arm_count, line, col);
+}
+
 static Stmt *parse_while_stmt(Parser *p, int line, int col) {
     bool prev_allow = p->allow_struct_lit;
     p->allow_struct_lit = false;
@@ -877,6 +925,9 @@ static Stmt *parse_stmt(Parser *p) {
     }
     if (match(p, TOK_IF)) {
         return parse_if_stmt(p, t.line, t.col);
+    }
+    if (match(p, TOK_MATCH)) {
+        return parse_match_stmt(p, t.line, t.col);
     }
     if (match(p, TOK_WHILE)) {
         return parse_while_stmt(p, t.line, t.col);
