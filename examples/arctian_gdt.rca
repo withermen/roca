@@ -1,0 +1,105 @@
+// Arctian OS x86_64 GDT ve TSS baslatma modulu (Roca freestanding port)
+// Referans: main_kernel/gdt.c
+
+import std.core.mem
+
+const GDT_KERNEL_CODE: u16 = 0x08
+const GDT_KERNEL_DATA: u16 = 0x10
+const GDT_USER_DATA: u16   = 0x18
+const GDT_USER_CODE: u16   = 0x20
+const GDT_TSS: u16         = 0x28
+
+@packed
+struct gdt_entry_t {
+    limit_low: u16,
+    base_low: u16,
+    base_mid: u8,
+    access: u8,
+    granularity: u8,
+    base_high: u8,
+}
+
+@packed
+struct gdt_ptr_t {
+    limit: u16,
+    base: u64,
+}
+
+@packed
+struct tss_t {
+    reserved0: u32,
+    rsp0: u64,
+    rsp1: u64,
+    rsp2: u64,
+    reserved1: u64,
+    ist: [7]u64,
+    reserved2: u64,
+    reserved3: u16,
+    iomap_base: u16,
+}
+
+let mut g_gdt: [7]gdt_entry_t
+let mut g_gdtp: gdt_ptr_t
+let mut g_tss: tss_t
+@align(16)
+let mut g_ring3_stack: [16384]u8
+
+// lgdt, segment register yenileme, lretq ve ltr icin dis assembly yardimcisi
+extern "C" fn gdt_flush_hw(gdtp: *gdt_ptr_t, code_sel: u16, data_sel: u16, tss_sel: u16)
+
+fn set_entry(i: i64, base: u32, limit: u32, access: u8, gran: u8) {
+    let b = base as u64
+    let l = limit as u64
+    g_gdt[i].limit_low   = (l & 0xFFFF) as u16
+    g_gdt[i].base_low    = (b & 0xFFFF) as u16
+    g_gdt[i].base_mid    = ((b >> 16) & 0xFF) as u8
+    g_gdt[i].access      = access
+    g_gdt[i].granularity = (((l >> 16) & 0x0F) | ((gran as u64) & 0xF0)) as u8
+    g_gdt[i].base_high   = ((b >> 24) & 0xFF) as u8
+}
+
+fn set_tss_desc(i: i64, base: u64, limit: u32) {
+    let l = limit as u64
+    g_gdt[i].limit_low   = (l & 0xFFFF) as u16
+    g_gdt[i].base_low    = (base & 0xFFFF) as u16
+    g_gdt[i].base_mid    = ((base >> 16) & 0xFF) as u8
+    g_gdt[i].access      = 0x89 as u8
+    g_gdt[i].granularity = ((l >> 16) & 0x0F) as u8
+    g_gdt[i].base_high   = ((base >> 24) & 0xFF) as u8
+
+    let hi = (base >> 32) & 0xFFFFFFFF
+    g_gdt[i + 1].limit_low   = (hi & 0xFFFF) as u16
+    g_gdt[i + 1].base_low    = ((hi >> 16) & 0xFFFF) as u16
+    g_gdt[i + 1].base_mid    = 0 as u8
+    g_gdt[i + 1].access      = 0 as u8
+    g_gdt[i + 1].granularity = 0 as u8
+    g_gdt[i + 1].base_high   = 0 as u8
+}
+
+@export
+pub fn gdt_set_kernel_stack(rsp0: u64) {
+    g_tss.rsp0 = rsp0
+}
+
+@export
+pub fn gdt_init() {
+    let gdt_sz = sizeof(gdt_entry_t) * 7
+    mem_zero((&g_gdt[0]) as *u8, gdt_sz)
+
+    set_entry(0, 0 as u32, 0 as u32, 0x00 as u8, 0x00 as u8)
+    set_entry(1, 0 as u32, 0 as u32, 0x9A as u8, 0xA0 as u8)
+    set_entry(2, 0 as u32, 0 as u32, 0x92 as u8, 0x00 as u8)
+    set_entry(3, 0 as u32, 0 as u32, 0xF2 as u8, 0x00 as u8)
+    set_entry(4, 0 as u32, 0 as u32, 0xFA as u8, 0xA0 as u8)
+
+    let tss_sz = sizeof(tss_t)
+    mem_zero((&g_tss) as *u8, tss_sz)
+    g_tss.iomap_base = tss_sz as u16
+    g_tss.rsp0 = ((&g_ring3_stack[0]) as u64) + 16384
+    set_tss_desc(5, (&g_tss) as u64, (tss_sz - 1) as u32)
+
+    g_gdtp.limit = (gdt_sz - 1) as u16
+    g_gdtp.base  = (&g_gdt[0]) as u64
+
+    gdt_flush_hw(&g_gdtp, GDT_KERNEL_CODE, GDT_KERNEL_DATA, GDT_TSS)
+}

@@ -1,0 +1,107 @@
+// Roca Standart Cekirdek Kutuphanesi - Metin ve Sayi Donusumu (Freestanding)
+
+pub fn str_len(s: *u8) -> usize {
+    let mut i: usize = 0
+    while s[i] != (0 as u8) {
+        i += 1
+    }
+    return i
+}
+
+pub fn str_cmp(a: *u8, b: *u8) -> i64 {
+    let mut i: usize = 0
+    while a[i] != (0 as u8) and a[i] == b[i] {
+        i += 1
+    }
+    return (a[i] as i64) - (b[i] as i64)
+}
+
+pub fn str_ncmp(a: *u8, b: *u8, n: usize) -> i64 {
+    let mut i: usize = 0
+    while i < n {
+        if a[i] != b[i] {
+            return (a[i] as i64) - (b[i] as i64)
+        }
+        if a[i] == (0 as u8) {
+            return 0
+        }
+        i += 1
+    }
+    return 0
+}
+
+pub fn str_chr(s: *u8, c: u8) -> *u8 {
+    let mut i: usize = 0
+    while s[i] != (0 as u8) {
+        if s[i] == c {
+            return ((s as u64) + (i as u64)) as *u8
+        }
+        i += 1
+    }
+    if c == (0 as u8) {
+        return ((s as u64) + (i as u64)) as *u8
+    }
+    return null
+}
+
+pub fn u64_to_hex(val: u64, buf: *u8) -> usize {
+    if val == 0 {
+        buf[0] = '0' as u8
+        buf[1] = 0 as u8
+        return 1
+    }
+    let mut tmp: [20]u8
+    let mut v = val
+    let mut len: usize = 0
+    while v > 0 {
+        let nib = (v & 15) as u8
+        if nib < (10 as u8) {
+            tmp[len] = (('0' as u8) + nib) as u8
+        } else {
+            tmp[len] = (('a' as u8) + (nib - (10 as u8))) as u8
+        }
+        len += 1
+        v = v >> 4
+    }
+    let mut i: usize = 0
+    while i < len {
+        buf[i] = tmp[len - 1 - i]
+        i += 1
+    }
+    buf[len] = 0 as u8
+    return len
+}
+
+pub fn i64_to_dec(val: i64, buf: *u8) -> usize {
+    if val == 0 {
+        buf[0] = '0' as u8
+        buf[1] = 0 as u8
+        return 1
+    }
+    let mut pos: usize = 0
+    let mut uval: u64 = 0
+    if val < 0 {
+        buf[pos] = '-' as u8
+        pos += 1
+        uval = (0 - val) as u64
+    } else {
+        uval = val as u64
+    }
+
+    let mut tmp: [24]u8
+    let mut dlen: usize = 0
+    while uval > 0 {
+        let digit = (uval % 10) as u8
+        tmp[dlen] = (('0' as u8) + digit) as u8
+        dlen += 1
+        uval = uval / 10
+    }
+    let mut i: usize = 0
+    while i < dlen {
+        buf[pos + i] = tmp[dlen - 1 - i]
+        i += 1
+    }
+    let total = pos + dlen
+    buf[total] = 0 as u8
+    return total
+}

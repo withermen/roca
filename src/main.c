@@ -54,6 +54,237 @@ static void derive_stem(const char *path, char *out, size_t out_sz) {
     out[len] = '\0';
 }
 
+/* =========================================================================
+ * Modul / Import Cozumleyici (Dongu Korumali)
+ * ========================================================================= */
+
+typedef struct {
+    char  **paths;
+    size_t  count;
+    size_t  cap;
+} ImportState;
+
+static void normalize_path(const char *path, char *out, size_t out_sz) {
+    char tmp[1024];
+    size_t plen = strlen(path);
+    if (plen >= sizeof(tmp)) plen = sizeof(tmp) - 1;
+    for (size_t i = 0; i < plen; i++) {
+        tmp[i] = (path[i] == '\\') ? '/' : path[i];
+    }
+    tmp[plen] = '\0';
+
+    const char *segs[128];
+    int seg_count = 0;
+    bool is_abs = (tmp[0] == '/');
+    char *p = tmp;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char *start = p;
+        while (*p && *p != '/') p++;
+        if (*p) *p++ = '\0';
+
+        if (strcmp(start, ".") == 0) {
+            continue;
+        }
+        if (strcmp(start, "..") == 0 && seg_count > 0 && strcmp(segs[seg_count - 1], "..") != 0) {
+            seg_count--;
+            continue;
+        }
+        if (seg_count < 128) {
+            segs[seg_count++] = start;
+        }
+    }
+
+    size_t pos = 0;
+    if (is_abs && pos + 1 < out_sz) {
+        out[pos++] = '/';
+    }
+    for (int i = 0; i < seg_count; i++) {
+        size_t slen = strlen(segs[i]);
+        if (i > 0 && pos + 1 < out_sz) {
+            out[pos++] = '/';
+        }
+        if (pos + slen >= out_sz) {
+            slen = (out_sz > pos + 1) ? (out_sz - pos - 1) : 0;
+        }
+        memcpy(out + pos, segs[i], slen);
+        pos += slen;
+    }
+    if (pos == 0 && out_sz >= 2) {
+        out[pos++] = '.';
+    }
+    out[pos] = '\0';
+}
+
+static bool import_state_has(const ImportState *st, const char *norm_path) {
+    for (size_t i = 0; i < st->count; i++) {
+        if (strcmp(st->paths[i], norm_path) == 0) return true;
+    }
+    return false;
+}
+
+static bool import_state_add(ImportState *st, const char *norm_path) {
+    if (st->count == st->cap) {
+        size_t ncap = st->cap ? st->cap * 2 : 16;
+        char **narr = (char **)realloc(st->paths, ncap * sizeof(char *));
+        if (!narr) return false;
+        st->paths = narr;
+        st->cap = ncap;
+    }
+    size_t len = strlen(norm_path);
+    st->paths[st->count] = roca_strdup_n(norm_path, len);
+    if (!st->paths[st->count]) return false;
+    st->count++;
+    return true;
+}
+
+static void import_state_free(ImportState *st) {
+    for (size_t i = 0; i < st->count; i++) {
+        free(st->paths[i]);
+    }
+    free(st->paths);
+    st->paths = NULL;
+    st->count = 0;
+    st->cap = 0;
+}
+
+static bool file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static bool resolve_module_path(const char *importer_path, const Decl *imp,
+                                char *out, size_t out_sz) {
+    char rel[512];
+    size_t rpos = 0;
+    for (size_t i = 0; i < imp->as.import_decl.part_count; i++) {
+        const char *part = imp->as.import_decl.parts[i];
+        size_t plen = strlen(part);
+        if (i > 0 && rpos + 1 < sizeof(rel)) {
+            rel[rpos++] = '/';
+        }
+        if (rpos + plen >= sizeof(rel) - 5) return false;
+        memcpy(rel + rpos, part, plen);
+        rpos += plen;
+    }
+    memcpy(rel + rpos, ".rca", 5);
+
+    /* 1. Once icinde bulunulan dosyanin dizinine gore ara */
+    const char *last_sep = NULL;
+    for (const char *p = importer_path; *p; p++) {
+        if (*p == '/' || *p == '\\') last_sep = p;
+    }
+    if (last_sep) {
+        size_t dir_len = (size_t)(last_sep - importer_path);
+        if (dir_len + 1 + strlen(rel) + 1 < 1024) {
+            char cand[1024];
+            memcpy(cand, importer_path, dir_len);
+            cand[dir_len] = '/';
+            strcpy(cand + dir_len + 1, rel);
+            if (file_exists(cand)) {
+                normalize_path(cand, out, out_sz);
+                return true;
+            }
+        }
+    }
+
+    /* 2. Calisma dizinine gore ara (orn. std/core/mem.rca) */
+    if (file_exists(rel)) {
+        normalize_path(rel, out, out_sz);
+        return true;
+    }
+
+    return false;
+}
+
+static bool append_decl(Program *prog, size_t *cap, Decl *d) {
+    if (prog->count == *cap) {
+        size_t ncap = (*cap) ? (*cap) * 2 : 32;
+        Decl **narr = (Decl **)realloc(prog->decls, ncap * sizeof(Decl *));
+        if (!narr) return false;
+        prog->decls = narr;
+        *cap = ncap;
+    }
+    prog->decls[prog->count++] = d;
+    return true;
+}
+
+static bool load_program_with_imports(const char *path, Program *out_prog,
+                                      size_t *out_cap, ImportState *state) {
+    char norm[1024];
+    normalize_path(path, norm, sizeof(norm));
+    if (import_state_has(state, norm)) {
+        return true; /* Dongu veya tekrarli import korumasi */
+    }
+    if (!import_state_add(state, norm)) {
+        return false;
+    }
+
+    size_t len = 0;
+    char *src = roca_read_file(path, &len);
+    if (!src) {
+        fprintf(stderr, "Hata: Dosya okunamadi: %s\n", path);
+        return false;
+    }
+
+    Lexer lex;
+    lexer_init(&lex, src, len);
+
+    Parser parser;
+    parser_init(&parser, &lex);
+    Program local_prog = parser_parse_program(&parser);
+    free(src);
+
+    if (parser.had_error) {
+        ast_free_program(&local_prog);
+        return false;
+    }
+
+    /* Once import edilen modulleri yukle (bagimliliklar once gelsin) */
+    for (size_t i = 0; i < local_prog.count; i++) {
+        Decl *d = local_prog.decls[i];
+        if (d->kind != DECL_IMPORT) continue;
+
+        char imp_path[1024];
+        if (!resolve_module_path(path, d, imp_path, sizeof(imp_path))) {
+            fprintf(stderr, "Hata [%d:%d]: Modul bulunamadi: ", d->line, d->col);
+            for (size_t k = 0; k < d->as.import_decl.part_count; k++) {
+                fprintf(stderr, "%s%s", k > 0 ? "." : "", d->as.import_decl.parts[k]);
+            }
+            fprintf(stderr, "\n");
+            ast_free_program(&local_prog);
+            return false;
+        }
+
+        if (!load_program_with_imports(imp_path, out_prog, out_cap, state)) {
+            ast_free_program(&local_prog);
+            return false;
+        }
+    }
+
+    /* Ardindan bu dosyanin kendi bildirimlerini ekle */
+    for (size_t i = 0; i < local_prog.count; i++) {
+        Decl *d = local_prog.decls[i];
+        if (d->kind == DECL_IMPORT) {
+            ast_free_decl(d);
+            local_prog.decls[i] = NULL;
+        } else {
+            if (!append_decl(out_prog, out_cap, d)) {
+                local_prog.decls[i] = NULL;
+                ast_free_decl(d);
+                ast_free_program(&local_prog);
+                return false;
+            }
+            local_prog.decls[i] = NULL;
+        }
+    }
+    free(local_prog.decls);
+    return true;
+}
+
 static void print_usage(void) {
     printf("Roca Derleyici v%s\n", ROCA_VERSION);
     printf("Kullanim:\n");
@@ -143,32 +374,25 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    size_t len = 0;
-    char *src = roca_read_file(opts.input_path, &len);
-    if (!src) {
-        fprintf(stderr, "Hata: Dosya okunamadi: %s\n", opts.input_path);
-        return 1;
-    }
-
     int exit_code = 1;
-    Lexer lex;
-    lexer_init(&lex, src, len);
+    Program prog;
+    memset(&prog, 0, sizeof(prog));
+    size_t prog_cap = 0;
+    ImportState imp_state;
+    memset(&imp_state, 0, sizeof(imp_state));
 
-    Parser parser;
-    parser_init(&parser, &lex);
-    Program prog = parser_parse_program(&parser);
-    if (parser.had_error) {
+    if (!load_program_with_imports(opts.input_path, &prog, &prog_cap, &imp_state)) {
+        import_state_free(&imp_state);
         ast_free_program(&prog);
-        free(src);
         return 1;
     }
+    import_state_free(&imp_state);
 
     SemaContext sema;
     sema_init(&sema);
     if (!sema_analyze(&prog, &sema)) {
         sema_free(&sema);
         ast_free_program(&prog);
-        free(src);
         return 1;
     }
 
@@ -177,7 +401,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Hata: IR uretimi basarisiz.\n");
         sema_free(&sema);
         ast_free_program(&prog);
-        free(src);
         return 1;
     }
 
@@ -198,7 +421,6 @@ int main(int argc, char **argv) {
             ir_free(ir);
             sema_free(&sema);
             ast_free_program(&prog);
-            free(src);
             return 1;
         }
     }
@@ -209,7 +431,6 @@ int main(int argc, char **argv) {
         ir_free(ir);
         sema_free(&sema);
         ast_free_program(&prog);
-        free(src);
         return 1;
     }
 
@@ -225,7 +446,6 @@ int main(int argc, char **argv) {
             ir_free(ir);
             sema_free(&sema);
             ast_free_program(&prog);
-            free(src);
             return 1;
         }
         if (!opts.compile_only && !opts.freestanding && !opts.run_after) {
@@ -233,7 +453,6 @@ int main(int argc, char **argv) {
             ir_free(ir);
             sema_free(&sema);
             ast_free_program(&prog);
-            free(src);
             return 0;
         }
     }
@@ -273,7 +492,6 @@ int main(int argc, char **argv) {
             ir_free(ir);
             sema_free(&sema);
             ast_free_program(&prog);
-            free(src);
             return 1;
         }
         exit_code = 0;
@@ -288,7 +506,6 @@ int main(int argc, char **argv) {
             ir_free(ir);
             sema_free(&sema);
             ast_free_program(&prog);
-            free(src);
             return 1;
         }
 
@@ -303,7 +520,6 @@ int main(int argc, char **argv) {
             ir_free(ir);
             sema_free(&sema);
             ast_free_program(&prog);
-            free(src);
             return 1;
         }
 
@@ -329,6 +545,5 @@ int main(int argc, char **argv) {
     ir_free(ir);
     sema_free(&sema);
     ast_free_program(&prog);
-    free(src);
     return exit_code;
 }

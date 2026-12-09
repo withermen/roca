@@ -1,0 +1,88 @@
+// Roca Standart Cekirdek Kutuphanesi - Bit ve Hizalama Islemleri (Freestanding)
+
+pub fn align_up(val: u64, align: u64) -> u64 {
+    if align == 0 {
+        return val
+    }
+    let mask = align - 1
+    return (val + mask) & (mask ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+pub fn align_down(val: u64, align: u64) -> u64 {
+    if align == 0 {
+        return val
+    }
+    let mask = align - 1
+    return val & (mask ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+pub fn is_pow2(val: u64) -> bool {
+    return val != 0 and (val & (val - 1)) == 0
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
+    if val < lo {
+        return lo
+    }
+    if val > hi {
+        return hi
+    }
+    return val
+}
+
+pub fn bswap16(x: u16) -> u16 {
+    let v = x as u64
+    let r = ((v & 0xFF) << 8) | ((v >> 8) & 0xFF)
+    return r as u16
+}
+
+pub fn bswap32(x: u32) -> u32 {
+    let v = x as u64
+    let b0 = (v & 0xFF) << 24
+    let b1 = (v & 0xFF00) << 8
+    let b2 = (v >> 8) & 0xFF00
+    let b3 = (v >> 24) & 0xFF
+    return (b0 | b1 | b2 | b3) as u32
+}
+
+pub fn bswap64(x: u64) -> u64 {
+    let b0 = (x & 0x00000000000000FF) << 56
+    let b1 = (x & 0x000000000000FF00) << 40
+    let b2 = (x & 0x0000000000FF0000) << 24
+    let b3 = (x & 0x00000000FF000000) << 8
+    let b4 = (x >> 8) & 0x00000000FF000000
+    let b5 = (x >> 24) & 0x0000000000FF0000
+    let b6 = (x >> 40) & 0x000000000000FF00
+    let b7 = (x >> 56) & 0x00000000000000FF
+    return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+pub fn rotl64(x: u64, n: u64) -> u64 {
+    let s = n & 63
+    if s == 0 {
+        return x
+    }
+    return (x << s) | (x >> (64 - s))
+}
+
+pub fn rotr64(x: u64, n: u64) -> u64 {
+    let s = n & 63
+    if s == 0 {
+        return x
+    }
+    return (x >> s) | (x << (64 - s))
+}
