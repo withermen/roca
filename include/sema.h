@@ -50,6 +50,7 @@ struct SemaStruct {
     size_t      size;
     size_t      align;
     bool        is_packed;
+    bool        is_union;
     Decl       *decl;
 };
 
@@ -98,7 +99,8 @@ typedef enum {
     SYM_CONST,
     SYM_FN,
     SYM_STRUCT,
-    SYM_ENUM
+    SYM_ENUM,
+    SYM_TYPE_ALIAS
 } SemaSymKind;
 
 struct SemaSymbol {

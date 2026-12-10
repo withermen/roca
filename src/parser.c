@@ -131,7 +131,9 @@ static void synchronize_stmt(Parser *p) {
             case TOK_ASM:
             case TOK_FN:
             case TOK_STRUCT:
+            case TOK_UNION:
             case TOK_ENUM:
+            case TOK_TYPE:
             case TOK_CONST:
             case TOK_IMPORT:
                 return;
@@ -240,6 +242,33 @@ static TypeNode *parse_type(Parser *p) {
         expect(p, TOK_RBRACKET, "Dizi tipi boyutundan sonra ']' bekleniyordu");
         TypeNode *elem = parse_type(p);
         return ast_type_array(elem, size_expr, line, col);
+    }
+
+    if (match(p, TOK_FN)) {
+        expect(p, TOK_LPAREN, "'fn' tipi sonrasinda '(' bekleniyordu");
+        TypeNode **params = NULL;
+        size_t param_count = 0;
+        size_t cap = 0;
+        if (p->cur.kind != TOK_RPAREN) {
+            do {
+                if (p->cur.kind == TOK_IDENT && peek_tok(p).kind == TOK_COLON) {
+                    advance_tok(p);
+                    advance_tok(p);
+                }
+                TypeNode *pt = parse_type(p);
+                if (param_count == cap) {
+                    cap = cap == 0 ? 4 : cap * 2;
+                    params = (TypeNode **)p_xrealloc(params, cap * sizeof(TypeNode *));
+                }
+                params[param_count++] = pt;
+            } while (match(p, TOK_COMMA));
+        }
+        expect(p, TOK_RPAREN, "'fn' parametre tiplerinden sonra ')' bekleniyordu");
+        TypeNode *ret = NULL;
+        if (match(p, TOK_ARROW)) {
+            ret = parse_type(p);
+        }
+        return ast_type_fn(params, param_count, ret, line, col);
     }
 
     if (p->cur.kind == TOK_IDENT) {
@@ -479,6 +508,39 @@ static Expr *parse_primary(Parser *p) {
             TypeNode *tn = parse_type(p);
             expect(p, TOK_RPAREN, "alignof sonrasinda ')' bekleniyordu");
             return ast_expr_alignof(tn, t.line, t.col);
+        }
+
+        case TOK_IF:
+        case TOK_ELIF: {
+            advance_tok(p);
+            bool prev_allow = p->allow_struct_lit;
+            p->allow_struct_lit = false;
+            Expr *cond = parse_expr(p);
+            p->allow_struct_lit = prev_allow;
+
+            expect(p, TOK_LBRACE, "if ifadesinde kosuldan sonra '{' bekleniyordu");
+            skip_newlines(p);
+            p->allow_struct_lit = true;
+            Expr *then_expr = parse_expr(p);
+            p->allow_struct_lit = prev_allow;
+            skip_newlines(p);
+            expect(p, TOK_RBRACE, "if ifadesi blogu sonunda '}' bekleniyordu");
+
+            skip_newlines(p);
+            Expr *else_expr = NULL;
+            if (p->cur.kind == TOK_ELIF) {
+                else_expr = parse_primary(p);
+            } else {
+                expect(p, TOK_ELSE, "if ifadesinde 'else' dali zorunludur");
+                expect(p, TOK_LBRACE, "else ifadesinde '{' bekleniyordu");
+                skip_newlines(p);
+                p->allow_struct_lit = true;
+                else_expr = parse_expr(p);
+                p->allow_struct_lit = prev_allow;
+                skip_newlines(p);
+                expect(p, TOK_RBRACE, "else ifadesi blogu sonunda '}' bekleniyordu");
+            }
+            return ast_expr_if(cond, then_expr, else_expr, t.line, t.col);
         }
 
         default:
@@ -1052,15 +1114,15 @@ static Decl *parse_fn_decl(Parser *p, bool is_pub, Attrs attrs, bool is_extern, 
     return d;
 }
 
-static Decl *parse_struct_decl(Parser *p, bool is_pub, Attrs attrs, int line, int col) {
+static Decl *parse_struct_decl(Parser *p, bool is_pub, Attrs attrs, bool is_union, int line, int col) {
     if (p->cur.kind != TOK_IDENT) {
-        error_cur(p, "Struct adi bekleniyordu");
+        error_cur(p, is_union ? "Union adi bekleniyordu" : "Struct adi bekleniyordu");
         return NULL;
     }
     char *name = p_tok_str(&p->cur);
     advance_tok(p);
 
-    expect(p, TOK_LBRACE, "Struct adindan sonra '{' bekleniyordu");
+    expect(p, TOK_LBRACE, is_union ? "Union adindan sonra '{' bekleniyordu" : "Struct adindan sonra '{' bekleniyordu");
 
     StructField *fields = NULL;
     size_t field_count = 0;
@@ -1112,9 +1174,9 @@ static Decl *parse_struct_decl(Parser *p, bool is_pub, Attrs attrs, int line, in
         }
         skip_separators(p);
     }
-    expect(p, TOK_RBRACE, "Struct sonunda '}' bekleniyordu");
+    expect(p, TOK_RBRACE, is_union ? "Union sonunda '}' bekleniyordu" : "Struct sonunda '}' bekleniyordu");
 
-    Decl *d = ast_decl_alloc(DECL_STRUCT, line, col);
+    Decl *d = ast_decl_alloc(is_union ? DECL_UNION : DECL_STRUCT, line, col);
     d->is_pub = is_pub;
     d->attrs = attrs;
     d->as.struct_decl.name = name;
@@ -1174,6 +1236,28 @@ static Decl *parse_enum_decl(Parser *p, bool is_pub, Attrs attrs, int line, int 
     d->as.enum_decl.name = name;
     d->as.enum_decl.variants = variants;
     d->as.enum_decl.variant_count = count;
+    return d;
+}
+
+static Decl *parse_type_alias_decl(Parser *p, bool is_pub, Attrs attrs, int line, int col) {
+    free(attrs.section_name);
+    attrs.section_name = NULL;
+    if (p->cur.kind != TOK_IDENT) {
+        error_cur(p, "Tip takma adi bekleniyordu");
+        return NULL;
+    }
+    char *name = p_tok_str(&p->cur);
+    advance_tok(p);
+
+    expect(p, TOK_EQ, "Tip takma adindan sonra '=' bekleniyordu");
+    TypeNode *target = parse_type(p);
+    match(p, TOK_SEMI);
+
+    Decl *d = ast_decl_alloc(DECL_TYPE_ALIAS, line, col);
+    d->is_pub = is_pub;
+    d->attrs = attrs;
+    d->as.type_alias.name = name;
+    d->as.type_alias.target = target;
     return d;
 }
 
@@ -1287,10 +1371,16 @@ static Decl *parse_decl(Parser *p) {
         return parse_fn_decl(p, is_pub, attrs, false, NULL, line, col);
     }
     if (match(p, TOK_STRUCT)) {
-        return parse_struct_decl(p, is_pub, attrs, line, col);
+        return parse_struct_decl(p, is_pub, attrs, false, line, col);
+    }
+    if (match(p, TOK_UNION)) {
+        return parse_struct_decl(p, is_pub, attrs, true, line, col);
     }
     if (match(p, TOK_ENUM)) {
         return parse_enum_decl(p, is_pub, attrs, line, col);
+    }
+    if (match(p, TOK_TYPE)) {
+        return parse_type_alias_decl(p, is_pub, attrs, line, col);
     }
     if (match(p, TOK_CONST)) {
         return parse_const_decl(p, is_pub, attrs, line, col);

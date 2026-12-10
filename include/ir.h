@@ -84,6 +84,7 @@ typedef enum {
     IR_JZ,
     IR_JNZ,
     IR_CALL,
+    IR_CALL_INDIRECT,
     IR_RET,
     IR_ASM
 } IROp;

@@ -300,6 +300,13 @@ static bool types_equal(const SemaType *a, const SemaType *b) {
             return a->as.struct_info == b->as.struct_info;
         case STYPE_ENUM:
             return a->as.enum_info == b->as.enum_info;
+        case STYPE_FN:
+            if (a->as.fn.param_count != b->as.fn.param_count) return false;
+            if (!types_equal(a->as.fn.return_type, b->as.fn.return_type)) return false;
+            for (size_t i = 0; i < a->as.fn.param_count; i++) {
+                if (!types_equal(a->as.fn.param_types[i], b->as.fn.param_types[i])) return false;
+            }
+            return true;
         default:
             return true;
     }
@@ -322,10 +329,18 @@ static bool types_compatible(const SemaType *expected, const SemaType *actual) {
         if (expected->kind == STYPE_ENUM && actual->kind == STYPE_UNTYPED_INT) return true;
     }
 
-    /* null (*void) her pointer tipine uyumlu */
+    /* null (*void) her pointer ve fonksiyon isaretcisi tipine uyumlu */
     if (expected->kind == STYPE_PTR && actual->kind == STYPE_PTR) {
         if (expected->as.ptr.elem && expected->as.ptr.elem->kind == STYPE_VOID) return true;
         if (actual->as.ptr.elem && actual->as.ptr.elem->kind == STYPE_VOID) return true;
+    }
+    if (expected->kind == STYPE_FN && actual->kind == STYPE_PTR &&
+        actual->as.ptr.elem && actual->as.ptr.elem->kind == STYPE_VOID) {
+        return true;
+    }
+    if (actual->kind == STYPE_FN && expected->kind == STYPE_PTR &&
+        expected->as.ptr.elem && expected->as.ptr.elem->kind == STYPE_VOID) {
+        return true;
     }
 
     /* String literal (*u8) <-> []u8 uyumu */
@@ -453,11 +468,38 @@ SemaType *sema_resolve_type(SemaContext *ctx, const TypeNode *tn) {
             SemaType *elem = sema_resolve_type(ctx, tn->as.slice.elem);
             return make_slice_type(ctx, elem);
         }
+        case TYPE_FN: {
+            SemaType *ft = alloc_type(ctx, STYPE_FN, 8, 8);
+            ft->as.fn.param_count = tn->as.fn.param_count;
+            if (tn->as.fn.param_count > 0) {
+                ft->as.fn.param_types = (SemaType **)calloc(tn->as.fn.param_count, sizeof(SemaType *));
+                for (size_t i = 0; i < tn->as.fn.param_count; i++) {
+                    ft->as.fn.param_types[i] = sema_resolve_type(ctx, tn->as.fn.param_types[i]);
+                }
+            }
+            ft->as.fn.return_type = tn->as.fn.ret_type
+                                    ? sema_resolve_type(ctx, tn->as.fn.ret_type)
+                                    : make_prim_type(ctx, STYPE_VOID);
+            ft->as.fn.is_extern = false;
+            return ft;
+        }
         case TYPE_NAMED: {
             SemaStruct *st = sema_find_struct(ctx, tn->as.named.name);
             if (st) return make_struct_type(ctx, st);
             SemaEnum *en = sema_find_enum(ctx, tn->as.named.name);
             if (en) return make_enum_type(ctx, en);
+            SemaSymbol *alias = sema_lookup_global(ctx, tn->as.named.name);
+            if (alias && alias->kind == SYM_TYPE_ALIAS) {
+                if (alias->type) return alias->type;
+                if (alias->has_const_val) {
+                    sema_error(ctx, tn->line, tn->col, "Dongusel tip takma adi: '%s'", tn->as.named.name);
+                    return NULL;
+                }
+                alias->has_const_val = true;
+                alias->type = sema_resolve_type(ctx, alias->decl->as.type_alias.target);
+                alias->has_const_val = false;
+                return alias->type;
+            }
             sema_error(ctx, tn->line, tn->col, "Bilinmeyen tip: '%s'", tn->as.named.name);
             return NULL;
         }
@@ -645,8 +687,20 @@ static SemaType *analyze_expr(SemaContext *ctx, Expr *e) {
                         fn_type = msym->type;
                         record_expr_type(ctx, fe, fn_type);
                     } else {
-                        sema_error(ctx, fe->line, fe->col, "'%s' yapisinda '%s' metodu bulunamadi",
-                                   st->name, fe->as.field.field);
+                        SemaType *field_t = NULL;
+                        for (size_t i = 0; i < st->field_count; i++) {
+                            if (strcmp(st->fields[i].name, fe->as.field.field) == 0) {
+                                field_t = st->fields[i].type;
+                                break;
+                            }
+                        }
+                        if (field_t) {
+                            fn_type = field_t;
+                            record_expr_type(ctx, fe, fn_type);
+                        } else {
+                            sema_error(ctx, fe->line, fe->col, "'%s' yapisinda '%s' metodu bulunamadi",
+                                       st->name, fe->as.field.field);
+                        }
                     }
                 } else if (obj_t) {
                     sema_error(ctx, fe->line, fe->col, "Metod cagrisi icin struct tipi bekleniyordu");
@@ -783,6 +837,26 @@ static SemaType *analyze_expr(SemaContext *ctx, Expr *e) {
             }
             if (!elem_t) elem_t = make_prim_type(ctx, STYPE_I64);
             res = make_array_type(ctx, elem_t, e->as.array_lit.elem_count);
+            break;
+        }
+        case EXPR_IF: {
+            SemaType *ct = analyze_expr(ctx, e->as.if_expr.cond);
+            if (ct && ct->kind != STYPE_BOOL) {
+                sema_error(ctx, e->as.if_expr.cond->line, e->as.if_expr.cond->col,
+                           "if ifadesi kosulu 'bool' tipinde olmalidir");
+            }
+            SemaType *tt = analyze_expr(ctx, e->as.if_expr.then_expr);
+            SemaType *et = analyze_expr(ctx, e->as.if_expr.else_expr);
+            if (tt && et && !types_compatible(tt, et) && !types_compatible(et, tt)) {
+                sema_error(ctx, e->line, e->col, "if/else ifadesi dallari uyumsuz tipler donduruyor");
+            }
+            if (tt && tt->kind != STYPE_UNTYPED_INT && tt->kind != STYPE_UNTYPED_FLOAT) {
+                res = tt;
+            } else if (et && et->kind != STYPE_UNTYPED_INT && et->kind != STYPE_UNTYPED_FLOAT) {
+                res = et;
+            } else {
+                res = tt ? tt : et;
+            }
             break;
         }
     }
@@ -996,12 +1070,14 @@ static void register_fn_sig(SemaContext *ctx, Decl *d, const char *full_name) {
 static void compute_struct_layout(SemaContext *ctx, SemaStruct *st) {
     Decl *d = st->decl;
     st->is_packed = (d->attrs.flags & ATTR_PACKED) != 0;
+    st->is_union = (d->kind == DECL_UNION);
     st->field_count = d->as.struct_decl.field_count;
     if (st->field_count > 0) {
         st->fields = (SemaField *)calloc(st->field_count, sizeof(SemaField));
     }
 
     size_t offset = 0;
+    size_t max_size = 0;
     size_t max_align = 1;
 
     for (size_t i = 0; i < st->field_count; i++) {
@@ -1012,16 +1088,30 @@ static void compute_struct_layout(SemaContext *ctx, SemaStruct *st) {
 
         if (st->is_packed) {
             falign = 1;
-        } else {
-            offset = align_up(offset, falign);
-            if (falign > max_align) max_align = falign;
+        } else if (falign > max_align) {
+            max_align = falign;
         }
 
-        st->fields[i].name = sema_strdup(sf->name);
-        st->fields[i].type = ft;
-        st->fields[i].offset = offset;
-        st->fields[i].is_pub = sf->is_pub;
-        offset += fsize;
+        if (st->is_union) {
+            st->fields[i].name = sema_strdup(sf->name);
+            st->fields[i].type = ft;
+            st->fields[i].offset = 0;
+            st->fields[i].is_pub = sf->is_pub;
+            if (fsize > max_size) max_size = fsize;
+        } else {
+            if (!st->is_packed) {
+                offset = align_up(offset, falign);
+            }
+            st->fields[i].name = sema_strdup(sf->name);
+            st->fields[i].type = ft;
+            st->fields[i].offset = offset;
+            st->fields[i].is_pub = sf->is_pub;
+            offset += fsize;
+        }
+    }
+
+    if (st->is_union) {
+        offset = max_size;
     }
 
     if (d->attrs.align > 0) {
@@ -1089,11 +1179,19 @@ static void register_builtins(SemaContext *ctx) {
     SemaType *t_u32     = make_prim_type(ctx, STYPE_U32);
     SemaType *t_u64     = make_prim_type(ctx, STYPE_U64);
     SemaType *t_ptr_u32 = make_ptr_type(ctx, t_u32, false);
+    SemaType *t_ptr_u64 = make_ptr_type(ctx, t_u64, false);
 
     register_builtin_fn(ctx, "atomic_load_u32",  t_u32,  1, t_ptr_u32);
     register_builtin_fn(ctx, "atomic_store_u32", t_void, 2, t_ptr_u32, t_u32);
     register_builtin_fn(ctx, "atomic_add_u32",   t_u32,  2, t_ptr_u32, t_u32);
+    register_builtin_fn(ctx, "atomic_sub_u32",   t_u32,  2, t_ptr_u32, t_u32);
     register_builtin_fn(ctx, "atomic_cas_u32",   t_bool, 3, t_ptr_u32, t_u32, t_u32);
+
+    register_builtin_fn(ctx, "atomic_load_u64",  t_u64,  1, t_ptr_u64);
+    register_builtin_fn(ctx, "atomic_store_u64", t_void, 2, t_ptr_u64, t_u64);
+    register_builtin_fn(ctx, "atomic_add_u64",   t_u64,  2, t_ptr_u64, t_u64);
+    register_builtin_fn(ctx, "atomic_sub_u64",   t_u64,  2, t_ptr_u64, t_u64);
+    register_builtin_fn(ctx, "atomic_cas_u64",   t_bool, 3, t_ptr_u64, t_u64, t_u64);
 
     register_builtin_fn(ctx, "inb",  t_u8,   1, t_u16);
     register_builtin_fn(ctx, "outb", t_void, 2, t_u16, t_u8);
@@ -1185,7 +1283,7 @@ bool sema_analyze(Program *prog, SemaContext *ctx) {
     /* Pass 1a: Struct ve Enum isimlerini kaydet */
     for (size_t i = 0; i < prog->count; i++) {
         Decl *d = prog->decls[i];
-        if (d->kind == DECL_STRUCT) {
+        if (d->kind == DECL_STRUCT || d->kind == DECL_UNION) {
             SemaStruct *st = (SemaStruct *)calloc(1, sizeof(SemaStruct));
             st->name = sema_strdup(d->as.struct_decl.name);
             st->decl = d;
@@ -1212,6 +1310,10 @@ bool sema_analyze(Program *prog, SemaContext *ctx) {
             SemaType *en_type = make_enum_type(ctx, en);
             SemaSymbol *sym = add_symbol(ctx, ctx->global_scope, SYM_ENUM,
                                          en->name, en_type, false, d->line, d->col);
+            if (sym) sym->decl = d;
+        } else if (d->kind == DECL_TYPE_ALIAS) {
+            SemaSymbol *sym = add_symbol(ctx, ctx->global_scope, SYM_TYPE_ALIAS,
+                                         d->as.type_alias.name, NULL, false, d->line, d->col);
             if (sym) sym->decl = d;
         }
     }
@@ -1244,7 +1346,8 @@ bool sema_analyze(Program *prog, SemaContext *ctx) {
                 }
                 break;
             }
-            case DECL_STRUCT: {
+            case DECL_STRUCT:
+            case DECL_UNION: {
                 SemaStruct *st = sema_find_struct(ctx, d->as.struct_decl.name);
                 compute_struct_layout(ctx, st);
                 for (size_t m = 0; m < d->as.struct_decl.method_count; m++) {
@@ -1252,6 +1355,15 @@ bool sema_analyze(Program *prog, SemaContext *ctx) {
                     char mangled[256];
                     snprintf(mangled, sizeof(mangled), "%s.%s", st->name, md->as.fn.name);
                     register_fn_sig(ctx, md, mangled);
+                }
+                break;
+            }
+            case DECL_TYPE_ALIAS: {
+                SemaSymbol *sym = sema_lookup_global(ctx, d->as.type_alias.name);
+                if (sym && sym->kind == SYM_TYPE_ALIAS && !sym->type) {
+                    sym->has_const_val = true;
+                    sym->type = sema_resolve_type(ctx, d->as.type_alias.target);
+                    sym->has_const_val = false;
                 }
                 break;
             }
@@ -1309,7 +1421,7 @@ bool sema_analyze(Program *prog, SemaContext *ctx) {
         Decl *d = prog->decls[i];
         if (d->kind == DECL_FN) {
             analyze_fn_body(ctx, d);
-        } else if (d->kind == DECL_STRUCT) {
+        } else if (d->kind == DECL_STRUCT || d->kind == DECL_UNION) {
             for (size_t m = 0; m < d->as.struct_decl.method_count; m++) {
                 analyze_fn_body(ctx, d->as.struct_decl.methods[m]);
             }

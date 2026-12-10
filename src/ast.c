@@ -72,6 +72,17 @@ TypeNode *ast_type_slice(TypeNode *elem, int line, int col) {
     return t;
 }
 
+TypeNode *ast_type_fn(TypeNode **param_types, size_t param_count, TypeNode *ret_type, int line, int col) {
+    TypeNode *t = (TypeNode *)ast_xcalloc(1, sizeof(TypeNode));
+    t->kind = TYPE_FN;
+    t->line = line;
+    t->col = col;
+    t->as.fn.param_types = param_types;
+    t->as.fn.param_count = param_count;
+    t->as.fn.ret_type = ret_type;
+    return t;
+}
+
 TypeNode *ast_type_named(const char *name, int line, int col) {
     TypeNode *t = (TypeNode *)ast_xcalloc(1, sizeof(TypeNode));
     t->kind = TYPE_NAMED;
@@ -202,6 +213,14 @@ Expr *ast_expr_array_lit(Expr **elems, size_t elem_count, int line, int col) {
     Expr *e = expr_alloc(EXPR_ARRAY_LIT, line, col);
     e->as.array_lit.elems = elems;
     e->as.array_lit.elem_count = elem_count;
+    return e;
+}
+
+Expr *ast_expr_if(Expr *cond, Expr *then_expr, Expr *else_expr, int line, int col) {
+    Expr *e = expr_alloc(EXPR_IF, line, col);
+    e->as.if_expr.cond = cond;
+    e->as.if_expr.then_expr = then_expr;
+    e->as.if_expr.else_expr = else_expr;
     return e;
 }
 
@@ -338,6 +357,13 @@ void ast_free_type(TypeNode *type) {
         case TYPE_SLICE:
             ast_free_type(type->as.slice.elem);
             break;
+        case TYPE_FN:
+            for (size_t i = 0; i < type->as.fn.param_count; i++) {
+                ast_free_type(type->as.fn.param_types[i]);
+            }
+            free(type->as.fn.param_types);
+            ast_free_type(type->as.fn.ret_type);
+            break;
         case TYPE_NAMED:
             free(type->as.named.name);
             break;
@@ -399,6 +425,11 @@ void ast_free_expr(Expr *expr) {
                 ast_free_expr(expr->as.array_lit.elems[i]);
             }
             free(expr->as.array_lit.elems);
+            break;
+        case EXPR_IF:
+            ast_free_expr(expr->as.if_expr.cond);
+            ast_free_expr(expr->as.if_expr.then_expr);
+            ast_free_expr(expr->as.if_expr.else_expr);
             break;
         default:
             break;
@@ -494,6 +525,7 @@ void ast_free_decl(Decl *decl) {
             free(decl->as.fn.extern_abi);
             break;
         case DECL_STRUCT:
+        case DECL_UNION:
             free(decl->as.struct_decl.name);
             for (size_t i = 0; i < decl->as.struct_decl.field_count; i++) {
                 free(decl->as.struct_decl.fields[i].name);
@@ -512,6 +544,10 @@ void ast_free_decl(Decl *decl) {
                 ast_free_expr(decl->as.enum_decl.variants[i].value);
             }
             free(decl->as.enum_decl.variants);
+            break;
+        case DECL_TYPE_ALIAS:
+            free(decl->as.type_alias.name);
+            ast_free_type(decl->as.type_alias.target);
             break;
         case DECL_CONST:
             free(decl->as.const_decl.name);
@@ -639,6 +675,18 @@ static void dump_type(const TypeNode *t) {
             printf("[]");
             dump_type(t->as.slice.elem);
             break;
+        case TYPE_FN:
+            printf("fn(");
+            for (size_t i = 0; i < t->as.fn.param_count; i++) {
+                if (i > 0) printf(", ");
+                dump_type(t->as.fn.param_types[i]);
+            }
+            printf(")");
+            if (t->as.fn.ret_type) {
+                printf(" -> ");
+                dump_type(t->as.fn.ret_type);
+            }
+            break;
         case TYPE_NAMED:
             printf("%s", t->as.named.name);
             break;
@@ -739,6 +787,12 @@ static void dump_expr(const Expr *e, int depth) {
             for (size_t i = 0; i < e->as.array_lit.elem_count; i++) {
                 dump_expr(e->as.array_lit.elems[i], depth + 1);
             }
+            break;
+        case EXPR_IF:
+            printf("IfExpr\n");
+            dump_expr(e->as.if_expr.cond, depth + 1);
+            dump_expr(e->as.if_expr.then_expr, depth + 1);
+            dump_expr(e->as.if_expr.else_expr, depth + 1);
             break;
     }
 }
@@ -860,7 +914,9 @@ static void dump_decl(const Decl *d, int depth) {
             if (d->as.fn.body) dump_stmt(d->as.fn.body, depth + 1);
             break;
         case DECL_STRUCT:
-            printf("Struct(%s, %zu fields, %zu methods)\n",
+        case DECL_UNION:
+            printf("%s(%s, %zu fields, %zu methods)\n",
+                   d->kind == DECL_UNION ? "Union" : "Struct",
                    d->as.struct_decl.name,
                    d->as.struct_decl.field_count,
                    d->as.struct_decl.method_count);
@@ -883,6 +939,11 @@ static void dump_decl(const Decl *d, int depth) {
                     dump_expr(d->as.enum_decl.variants[i].value, depth + 2);
                 }
             }
+            break;
+        case DECL_TYPE_ALIAS:
+            printf("TypeAlias(%s = ", d->as.type_alias.name);
+            dump_type(d->as.type_alias.target);
+            printf(")\n");
             break;
         case DECL_CONST:
             printf("Const(%s", d->as.const_decl.name);

@@ -375,7 +375,8 @@ static bool opt_const_fold_and_prop(IRFunc *f) {
 
         /* Kontrol akisi / yan etki sinirlarinda sabit bilgisini sifirla */
         if (in->op == IR_JMP || in->op == IR_JZ || in->op == IR_JNZ ||
-            in->op == IR_CALL || in->op == IR_RET || in->op == IR_ASM) {
+            in->op == IR_CALL || in->op == IR_CALL_INDIRECT ||
+            in->op == IR_RET || in->op == IR_ASM) {
             memset(has_const, 0, (size_t)num_temps * sizeof(bool));
         }
     }
@@ -442,9 +443,9 @@ static void opt_dce(IRFunc *f) {
             IRInstr *in = &f->instrs[i];
             if (in->dead || in->is_volatile) continue;
 
-            if (in->op == IR_CALL || in->op == IR_ASM || in->op == IR_STORE ||
-                in->op == IR_LABEL || in->op == IR_JMP || in->op == IR_JZ ||
-                in->op == IR_JNZ || in->op == IR_RET) {
+            if (in->op == IR_CALL || in->op == IR_CALL_INDIRECT || in->op == IR_ASM ||
+                in->op == IR_STORE || in->op == IR_LABEL || in->op == IR_JMP ||
+                in->op == IR_JZ || in->op == IR_JNZ || in->op == IR_RET) {
                 continue;
             }
 
@@ -540,7 +541,7 @@ static bool is_inlinable_func(const IRFunc *callee) {
             if (in->call_name && strcmp(in->call_name, callee->name) == 0) {
                 calls_self = true;
             }
-        } else if (in->op == IR_ASM) {
+        } else if (in->op == IR_CALL_INDIRECT || in->op == IR_ASM) {
             has_call_or_asm = true;
         }
     }
@@ -808,7 +809,8 @@ static void opt_copy_prop_func(IRFunc *f) {
         }
 
         if (in->op == IR_JMP || in->op == IR_JZ || in->op == IR_JNZ ||
-            in->op == IR_CALL || in->op == IR_RET || in->op == IR_ASM) {
+            in->op == IR_CALL || in->op == IR_CALL_INDIRECT ||
+            in->op == IR_RET || in->op == IR_ASM) {
             for (int t = 0; t < num_temps; t++) copy_of[t] = -1;
         }
     }
@@ -986,6 +988,10 @@ static void opt_tail_recursion(IRFunc *f) {
             if (mn->op == IR_LABEL || mn->op == IR_JMP || mn->op == IR_JZ ||
                 mn->op == IR_JNZ || mn->op == IR_RET || mn->op == IR_ASM ||
                 mn->op == IR_STORE) {
+                valid_mid = false;
+                break;
+            }
+            if (mn->op == IR_CALL_INDIRECT) {
                 valid_mid = false;
                 break;
             }
@@ -1193,7 +1199,7 @@ static void opt_unroll_loops(IRFunc *f) {
             if (f->instrs[k].dead) continue;
             live_cnt++;
             IROp op = f->instrs[k].op;
-            if (op == IR_CALL || op == IR_ASM || op == IR_RET) {
+            if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_ASM || op == IR_RET) {
                 has_forbidden = true;
                 break;
             }
@@ -1520,7 +1526,7 @@ static void opt_licm(IRFunc *f) {
                     break;
                 }
             } else {
-                if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->op == IR_CALL || in->op == IR_CALL_INDIRECT || in->op == IR_ASM) {
                     has_call_or_asm = true;
                     break;
                 }

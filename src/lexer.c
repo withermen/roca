@@ -71,6 +71,7 @@ static const KeywordEntry KEYWORDS[] = {
     { "mut",      3, TOK_MUT },
     { "const",    5, TOK_CONST },
     { "struct",   6, TOK_STRUCT },
+    { "union",    5, TOK_UNION },
     { "enum",     4, TOK_ENUM },
     { "type",     4, TOK_TYPE },
     { "if",       2, TOK_IF },
@@ -634,6 +635,7 @@ const char *token_kind_name(TokenKind kind) {
         case TOK_MUT:       return "MUT";
         case TOK_CONST:     return "CONST";
         case TOK_STRUCT:    return "STRUCT";
+        case TOK_UNION:     return "UNION";
         case TOK_ENUM:      return "ENUM";
         case TOK_TYPE:      return "TYPE";
         case TOK_IF:        return "IF";

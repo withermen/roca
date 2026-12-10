@@ -1,0 +1,95 @@
+// Arctian OS lib/blockdev.h + blockdev.c cekirdek katmaninin Roca portu
+import std.core.mem
+
+const BLOCKDEV_MAX: i32 = 16
+
+enum BdevKind {
+    BDEV_KIND_ATA  = 0,
+    BDEV_KIND_AHCI = 1,
+    BDEV_KIND_NVME = 2,
+    BDEV_KIND_USB  = 3
+}
+
+type BdevReadFn  = fn(*void, u64, u32, *void) -> i32
+type BdevWriteFn = fn(*void, u64, u32, *void) -> i32
+type BdevFlushFn = fn(*void) -> i32
+type ScanHookFn  = fn() -> void
+
+struct BlockdevInfo {
+    name: [24]u8
+    kind: i32
+    sectors: u64
+    removable: i32
+}
+
+struct BdevOps {
+    read: BdevReadFn
+    write: BdevWriteFn
+    flush: BdevFlushFn
+    ctx: *void
+    sectors: u64
+    kind: i32
+    removable: i32
+    name: [24]u8
+}
+
+mut g_bdevs: [16]BdevOps
+mut g_bdev_count: i32 = 0
+mut g_scan_hook: ScanHookFn = null
+
+@export
+fn blockdev_set_scan_hook(func: ScanHookFn) {
+    g_scan_hook = func
+}
+
+@export
+fn blockdev_count() -> i32 {
+    return g_bdev_count
+}
+
+@export
+fn blockdev_register(ops: *BdevOps) -> i32 {
+    if ops == null or g_bdev_count >= BLOCKDEV_MAX {
+        return -1
+    }
+    let idx = g_bdev_count
+    mem_copy(&g_bdevs[idx] as *u8, ops as *u8, sizeof(BdevOps))
+    g_bdev_count += 1
+    return 0
+}
+
+@export
+fn blockdev_read(idx: i32, lba: u64, count: u32, buf: *void) -> i32 {
+    if idx < 0 or idx >= g_bdev_count {
+        return -1
+    }
+    let rfn = g_bdevs[idx].read
+    if rfn == null {
+        return -1
+    }
+    return rfn(g_bdevs[idx].ctx, lba, count, buf)
+}
+
+@export
+fn blockdev_write(idx: i32, lba: u64, count: u32, buf: *void) -> i32 {
+    if idx < 0 or idx >= g_bdev_count {
+        return -1
+    }
+    let wfn = g_bdevs[idx].write
+    if wfn == null {
+        return -1
+    }
+    return wfn(g_bdevs[idx].ctx, lba, count, buf)
+}
+
+@export
+fn blockdev_flush(idx: i32) -> i32 {
+    if idx < 0 or idx >= g_bdev_count {
+        return -1
+    }
+    let ffn = g_bdevs[idx].flush
+    if ffn == null {
+        return 0
+    }
+    return ffn(g_bdevs[idx].ctx)
+}

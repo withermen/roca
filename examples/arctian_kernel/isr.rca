@@ -1,0 +1,106 @@
+// Arctian OS main_kernel/isr.h + isr.c kesme yonlendiricisinin Roca portu
+import std.core.cpu
+
+@packed
+struct Registers {
+    r15: u64
+    r14: u64
+    r13: u64
+    r12: u64
+    r11: u64
+    r10: u64
+    r9: u64
+    r8: u64
+    rbp: u64
+    rdi: u64
+    rsi: u64
+    rdx: u64
+    rcx: u64
+    rbx: u64
+    rax: u64
+    int_no: u64
+    err_code: u64
+    rip: u64
+    cs: u64
+    rflags: u64
+    rsp: u64
+    ss: u64
+}
+
+type IrqHandlerFn       = fn() -> void
+type RecoverTickFn      = fn() -> void
+type SchedTickFn        = fn() -> void
+type FaultHandlerFn     = fn(i32, u64, u64, u64) -> void
+type PfHandlerFn        = fn(u64, u64, u64) -> i32
+
+mut g_irq_handlers: [16]IrqHandlerFn
+mut g_recover_tick: RecoverTickFn = null
+mut g_sched_tick: SchedTickFn = null
+mut g_fault_handler: FaultHandlerFn = null
+mut g_pf_handler: PfHandlerFn = null
+
+@export
+fn isr_install_handler(irq: i32, handler: IrqHandlerFn) {
+    if irq >= 0 and irq < 16 {
+        g_irq_handlers[irq] = handler
+    }
+}
+
+@export
+fn arctian_set_recover_tick(func: RecoverTickFn) {
+    g_recover_tick = func
+}
+
+@export
+fn arctian_set_sched_tick(func: SchedTickFn) {
+    g_sched_tick = func
+}
+
+@export
+fn arctian_set_fault_handler(func: FaultHandlerFn) {
+    g_fault_handler = func
+}
+
+@export
+fn arctian_set_pf_handler(func: PfHandlerFn) {
+    g_pf_handler = func
+}
+
+@export
+fn isr_handler(regs: *Registers) {
+    if regs == null {
+        return
+    }
+    let int_no = regs.int_no
+    if int_no == 14 {
+        if g_pf_handler != null {
+            let cr2 = read_cr2()
+            let handled = g_pf_handler(cr2, regs.err_code, regs.rip)
+            if handled != 0 {
+                return
+            }
+        }
+    }
+    if int_no >= 32 and int_no < 48 {
+        let irq = (int_no - 32) as i32
+        let h = g_irq_handlers[irq]
+        if h != null {
+            h()
+        }
+        if irq == 0 {
+            if g_recover_tick != null { g_recover_tick() }
+            if g_sched_tick != null { g_sched_tick() }
+        }
+        return
+    }
+    if int_no < 32 {
+        if g_fault_handler != null {
+            let cr2 = read_cr2()
+            g_fault_handler(int_no as i32, regs.err_code, cr2, regs.rip)
+        }
+        irq_disable()
+        while true {
+            asm { "hlt" }
+        }
+    }
+}

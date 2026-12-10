@@ -425,6 +425,11 @@ static IROperand lower_expr(IRBuilder *b, const Expr *e) {
             if (sym && sym->kind == SYM_CONST && sym->has_const_val) {
                 return op_imm_int(sym->const_int_val, sema_to_ir_type(sym->type));
             }
+            if (sym && sym->kind == SYM_FN) {
+                IROperand dst = op_temp(new_temp(b), IR_PTR);
+                emit_instr(b, IR_ADDR_OF, IR_PTR, dst, op_global(e->as.ident.name, IR_PTR), op_none());
+                return dst;
+            }
             return op_global(e->as.ident.name, irt);
         }
 
@@ -528,10 +533,16 @@ static IROperand lower_expr(IRBuilder *b, const Expr *e) {
         }
 
         case EXPR_CALL: {
-            const char *cname = "<anon>";
+            const char *cname = NULL;
             char mangled[256];
             if (e->as.call.callee->kind == EXPR_IDENT) {
-                cname = e->as.call.callee->as.ident.name;
+                const char *id = e->as.call.callee->as.ident.name;
+                if (!find_local(b, id)) {
+                    SemaSymbol *sym = sema_lookup_global(b->sema, id);
+                    if (!sym || sym->kind == SYM_FN) {
+                        cname = id;
+                    }
+                }
             } else if (e->as.call.callee->kind == EXPR_FIELD) {
                 Expr *fe = e->as.call.callee;
                 SemaType *obj_t = sema_get_expr_type(b->sema, fe->as.field.target);
@@ -543,7 +554,10 @@ static IROperand lower_expr(IRBuilder *b, const Expr *e) {
                 }
                 if (sst) {
                     snprintf(mangled, sizeof(mangled), "%s.%s", sst->name, fe->as.field.field);
-                    cname = mangled;
+                    SemaSymbol *msym = sema_lookup_global(b->sema, mangled);
+                    if (msym && msym->kind == SYM_FN) {
+                        cname = mangled;
+                    }
                 }
             }
 
@@ -554,13 +568,24 @@ static IROperand lower_expr(IRBuilder *b, const Expr *e) {
             }
 
             IROperand dst = (irt == IR_VOID) ? op_none() : op_temp(new_temp(b), irt);
-            IRInstr *in = emit_instr(b, IR_CALL, irt, dst, op_none(), op_none());
-            if (in) {
-                in->call_name = ir_strdup(cname);
-                in->args = args;
-                in->arg_count = argc;
+            if (cname) {
+                IRInstr *in = emit_instr(b, IR_CALL, irt, dst, op_none(), op_none());
+                if (in) {
+                    in->call_name = ir_strdup(cname);
+                    in->args = args;
+                    in->arg_count = argc;
+                } else {
+                    free(args);
+                }
             } else {
-                free(args);
+                IROperand fn_ptr = lower_expr(b, e->as.call.callee);
+                IRInstr *in = emit_instr(b, IR_CALL_INDIRECT, irt, dst, fn_ptr, op_none());
+                if (in) {
+                    in->args = args;
+                    in->arg_count = argc;
+                } else {
+                    free(args);
+                }
             }
             return dst;
         }
@@ -610,6 +635,25 @@ static IROperand lower_expr(IRBuilder *b, const Expr *e) {
                 emit_instr(b, IR_STORE, elem_irt, eptr, val, op_none());
             }
             return op_local(loc_id, IR_PTR);
+        }
+        case EXPR_IF: {
+            int l_else = new_label(b);
+            int l_end = new_label(b);
+            IROperand res = (irt == IR_VOID) ? op_none() : op_temp(new_temp(b), irt);
+            IROperand cond = lower_expr(b, e->as.if_expr.cond);
+            emit_instr(b, IR_JZ, IR_VOID, op_label(l_else), cond, op_none());
+            IROperand tv = lower_expr(b, e->as.if_expr.then_expr);
+            if (irt != IR_VOID) {
+                emit_instr(b, IR_MOV, irt, res, tv, op_none());
+            }
+            emit_instr(b, IR_JMP, IR_VOID, op_label(l_end), op_none(), op_none());
+            emit_label(b, l_else);
+            IROperand ev = lower_expr(b, e->as.if_expr.else_expr);
+            if (irt != IR_VOID) {
+                emit_instr(b, IR_MOV, irt, res, ev, op_none());
+            }
+            emit_label(b, l_end);
+            return res;
         }
     }
     return op_none();
@@ -1019,6 +1063,7 @@ IRModule *ir_build(Program *prog, SemaContext *sema) {
                 build_func(mod, sema, d, d->as.fn.name);
                 break;
             case DECL_STRUCT:
+            case DECL_UNION:
                 for (size_t m = 0; m < d->as.struct_decl.method_count; m++) {
                     const Decl *md = d->as.struct_decl.methods[m];
                     char mangled[256];
@@ -1091,6 +1136,7 @@ static const char *ir_op_str(IROp op) {
         case IR_JZ:      return "jz";
         case IR_JNZ:     return "jnz";
         case IR_CALL:    return "call";
+        case IR_CALL_INDIRECT: return "call_indirect";
         case IR_RET:     return "ret";
         case IR_ASM:     return "asm";
     }
@@ -1164,6 +1210,21 @@ void ir_dump(const IRModule *mod, FILE *out) {
                 }
                 fprintf(out, "call.%s @%s(", ir_type_str(in->type),
                         in->call_name ? in->call_name : "");
+                for (size_t k = 0; k < in->arg_count; k++) {
+                    if (k > 0) fprintf(out, ", ");
+                    dump_operand(&in->args[k], out);
+                }
+                fprintf(out, ")\n");
+                continue;
+            }
+            if (in->op == IR_CALL_INDIRECT) {
+                if (in->dst.kind != OP_NONE) {
+                    dump_operand(&in->dst, out);
+                    fprintf(out, " = ");
+                }
+                fprintf(out, "call_indirect.%s ", ir_type_str(in->type));
+                dump_operand(&in->src1, out);
+                fprintf(out, "(");
                 for (size_t k = 0; k < in->arg_count; k++) {
                     if (k > 0) fprintf(out, ", ");
                     dump_operand(&in->args[k], out);

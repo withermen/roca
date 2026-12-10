@@ -52,6 +52,7 @@ typedef enum {
     TYPE_PTR,    /* *T veya *volatile T */
     TYPE_ARRAY,  /* [N]T */
     TYPE_SLICE,  /* []T */
+    TYPE_FN,     /* fn(T1, T2) -> R */
     TYPE_NAMED   /* Kullanici tanimli tip (struct, enum, alias) */
 } TypeKind;
 
@@ -71,6 +72,11 @@ struct TypeNode {
         struct {
             TypeNode *elem;
         } slice;
+        struct {
+            TypeNode **param_types;
+            size_t     param_count;
+            TypeNode  *ret_type; /* NULL ise void */
+        } fn;
         struct {
             char *name;
         } named;
@@ -98,7 +104,8 @@ typedef enum {
     EXPR_SIZEOF,
     EXPR_ALIGNOF,
     EXPR_STRUCT_LIT,
-    EXPR_ARRAY_LIT
+    EXPR_ARRAY_LIT,
+    EXPR_IF
 } ExprKind;
 
 typedef enum {
@@ -189,6 +196,11 @@ struct Expr {
             Expr  **elems;
             size_t  elem_count;
         } array_lit;
+        struct {
+            Expr *cond;
+            Expr *then_expr;
+            Expr *else_expr;
+        } if_expr;
     } as;
 };
 
@@ -301,7 +313,9 @@ struct Stmt {
 typedef enum {
     DECL_FN,
     DECL_STRUCT,
+    DECL_UNION,
     DECL_ENUM,
+    DECL_TYPE_ALIAS,
     DECL_CONST,
     DECL_GLOBAL,
     DECL_IMPORT
@@ -353,6 +367,10 @@ struct Decl {
         } enum_decl;
         struct {
             char     *name;
+            TypeNode *target;
+        } type_alias;
+        struct {
+            char     *name;
             TypeNode *type; /* NULL olabilir */
             Expr     *value;
         } const_decl;
@@ -382,6 +400,7 @@ TypeNode *ast_type_prim(TypeKind kind, int line, int col);
 TypeNode *ast_type_ptr(TypeNode *elem, bool is_volatile, int line, int col);
 TypeNode *ast_type_array(TypeNode *elem, Expr *size, int line, int col);
 TypeNode *ast_type_slice(TypeNode *elem, int line, int col);
+TypeNode *ast_type_fn(TypeNode **param_types, size_t param_count, TypeNode *ret_type, int line, int col);
 TypeNode *ast_type_named(const char *name, int line, int col);
 
 Expr *ast_expr_int(uint64_t val, int line, int col);
@@ -401,6 +420,7 @@ Expr *ast_expr_sizeof(TypeNode *type, int line, int col);
 Expr *ast_expr_alignof(TypeNode *type, int line, int col);
 Expr *ast_expr_struct_lit(const char *type_name, FieldInit *fields, size_t field_count, int line, int col);
 Expr *ast_expr_array_lit(Expr **elems, size_t elem_count, int line, int col);
+Expr *ast_expr_if(Expr *cond, Expr *then_expr, Expr *else_expr, int line, int col);
 
 Stmt *ast_stmt_block(Stmt **stmts, size_t count, int line, int col);
 Stmt *ast_stmt_let(bool is_mut, const char *name, TypeNode *type, Expr *init, int line, int col);
