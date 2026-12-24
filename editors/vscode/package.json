@@ -1,0 +1,35 @@
+{
+  "name": "roca-lang",
+  "displayName": "Roca Programming Language",
+  "description": "Syntax highlighting and language configuration for Roca (.rca)",
+  "version": "0.1.0",
+  "publisher": "roca-lang",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "roca",
+        "aliases": [
+          "Roca",
+          "roca"
+        ],
+        "extensions": [
+          ".rca"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "roca",
+        "scopeName": "source.roca",
+        "path": "./syntaxes/roca.tmLanguage.json"
+      }
+    ]
+  }
+}
