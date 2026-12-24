@@ -253,9 +253,9 @@ fn sh_print_help() {
 }
 
 mut g_arena: [4194304]u8
-mut g_code_scratch: [131072]u8
-mut g_out_buf: [262144]u8
-mut g_src_buf: [262144]u8
+mut g_code_scratch: [1048576]u8
+mut g_out_buf: [2097152]u8
+mut g_src_buf: [524288]u8
 
 fn sh_self_test() -> i64 {
     let sample = "struct Point { x: i64, y: i64 }\nfn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\nfn main() -> i64 {\n    let v = 20 + 22\n    return v\n}\n"
@@ -382,7 +382,7 @@ fn main(argc: i32, argv: **u8) -> i64 {
 
     g_loaded_count = 0
     mut src_buf_obj: ShBuf
-    sh_buf_init(&src_buf_obj, &g_src_buf[0], 262144)
+    sh_buf_init(&src_buf_obj, &g_src_buf[0], 524288)
     if not sh_load_with_imports(input_path, &src_buf_obj, 0) {
         puts("Hata: Dosya veya import okunamadi")
         return 1
@@ -390,12 +390,21 @@ fn main(argc: i32, argv: **u8) -> i64 {
     sh_buf_push_u8(&src_buf_obj, 0)
     let src_len = src_buf_obj.len - 1
 
+    mut arena_cap: u64 = 67108864
+    let arena_ptr = malloc(arena_cap)
+    if arena_ptr == null {
+        puts("Hata: Arena bellegi ayrilamadi")
+        return 1
+    }
+
     mut res: ShCompileResult
-    if not sh_compile(&g_src_buf[0], src_len, &g_arena[0], 4194304, target, opt_level, no_safety, &g_out_buf[0], 262144, &g_code_scratch[0], 131072, &res) {
+    if not sh_compile(&g_src_buf[0], src_len, arena_ptr, arena_cap, target, opt_level, no_safety, &g_out_buf[0], 2097152, &g_code_scratch[0], 1048576, &res) {
+        free(arena_ptr)
         if res.err_msg != null { puts(res.err_msg) }
         else { puts("Hata: Derleme basarisiz") }
         return 1
     }
+    free(arena_ptr)
 
     if is_check {
         puts("Kontrol basarili")

@@ -820,9 +820,9 @@ fn sh_ir_lower_stmt(b: *ShIRBuilder, s: *ShStmt) {
 
 pub fn sh_ir_build(prog: *ShProgram, sema_ctx: *ShSemaContext, arena: *ShArena) -> *ShIRModule {
     let mod_p = sh_arena_alloc(arena, sizeof(ShIRModule)) as *ShIRModule
-    mod_p.func_cap = 256
+    mod_p.func_cap = 512
     mod_p.funcs = sh_arena_alloc(arena, mod_p.func_cap * sizeof(ShIRFunc)) as *ShIRFunc
-    mod_p.global_cap = 256
+    mod_p.global_cap = 512
     mod_p.globals = sh_arena_alloc(arena, mod_p.global_cap * sizeof(ShIRGlobal)) as *ShIRGlobal
 
     mut b: ShIRBuilder
