@@ -1,0 +1,198 @@
+// RocaUI - CSS-Benzeri Stil Yapisi ve Sifir-Bagimlilikli CSS Cozumleyici (Freestanding)
+
+pub struct Style {
+    pub bg_color: u32
+    pub color: u32
+    pub border_color: u32
+    pub border_width: i32
+    pub border_radius: i32
+    pub padding: i32
+    pub margin: i32
+    pub gap: i32
+    pub width: i32
+    pub height: i32
+    pub display_flex: bool
+    pub flex_row: bool
+}
+
+pub fn style_reset(s: *Style) {
+    if s == null { return }
+    s.bg_color = 0xFF1E222A as u32
+    s.color = 0xFFE6EDF3 as u32
+    s.border_color = 0xFF3B82F6 as u32
+    s.border_width = 0
+    s.border_radius = 0
+    s.padding = 0
+    s.margin = 0
+    s.gap = 0
+    s.width = 0
+    s.height = 0
+    s.display_flex = false
+    s.flex_row = true
+}
+
+fn css_is_space(ch: u8) -> bool {
+    return ch == 32 or ch == 9 or ch == 10 or ch == 13
+}
+
+fn css_to_lower(ch: u8) -> u8 {
+    if ch >= 65 and ch <= 90 {
+        return ch + 32
+    }
+    return ch
+}
+
+fn css_hex_digit(ch: u8) -> i32 {
+    if ch >= 48 and ch <= 57 { return (ch - 48) as i32 }
+    let lc = css_to_lower(ch)
+    if lc >= 97 and lc <= 102 { return (lc - 97 + 10) as i32 }
+    return -1
+}
+
+fn css_byte_at(s: *u8, idx: i32) -> u8 {
+    let p = (s as u64 + idx as u64) as *u8
+    return *p
+}
+
+fn css_eq_range(s: *u8, start: i32, end: i32, target: *u8) -> bool {
+    let len = end - start
+    mut i: i32 = 0
+    while i < len {
+        let tc = css_byte_at(target, i)
+        if tc == 0 { return false }
+        if css_to_lower(css_byte_at(s, start + i)) != css_to_lower(tc) {
+            return false
+        }
+        i += 1
+    }
+    return css_byte_at(target, len) == 0
+}
+
+fn css_parse_hex_color(s: *u8, start: i32, end: i32) -> u32 {
+    mut p = start
+    if p < end and css_byte_at(s, p) == 35 { // '#'
+        p += 1
+    }
+    let digits = end - p
+    if digits == 6 or digits == 8 {
+        mut val: u32 = 0
+        mut i: i32 = 0
+        while i < digits {
+            let d = css_hex_digit(css_byte_at(s, p + i))
+            if d < 0 { return 0 }
+            val = (val << 4) | (d as u32)
+            i += 1
+        }
+        if digits == 6 {
+            return (0xFF000000 as u32) | val
+        }
+        return val
+    }
+    return 0
+}
+
+fn css_parse_i32(s: *u8, start: i32, end: i32) -> i32 {
+    mut p = start
+    mut neg = false
+    if p < end and css_byte_at(s, p) == 45 { // '-'
+        neg = true
+        p += 1
+    }
+    mut val: i32 = 0
+    while p < end {
+        let ch = css_byte_at(s, p)
+        if ch < 48 or ch > 57 {
+            break // 'px' gibi birimleri sessizce atla
+        }
+        val = val * 10 + (ch - 48) as i32
+        p += 1
+    }
+    if neg { return -val }
+    return val
+}
+
+// Ornek: "background: #1E222A; border-radius: 12px; padding: 8px; display: flex; flex-direction: column;"
+// Donen deger: uygulanan CSS ozelligi sayisi
+pub fn style_parse_css(st: *Style, css: *u8) -> i32 {
+    if st == null or css == null { return 0 }
+    mut i: i32 = 0
+    mut applied: i32 = 0
+
+    while css_byte_at(css, i) != 0 {
+        // Bas bosluklari ve ';' atla
+        while css_byte_at(css, i) != 0 and (css_is_space(css_byte_at(css, i)) or css_byte_at(css, i) == 59) {
+            i += 1
+        }
+        if css_byte_at(css, i) == 0 { break }
+
+        // Anahtar (property name) oku
+        let k_start = i
+        while css_byte_at(css, i) != 0 and css_byte_at(css, i) != 58 and css_byte_at(css, i) != 59 {
+            i += 1
+        }
+        mut k_end = i
+        while k_end > k_start and css_is_space(css_byte_at(css, k_end - 1)) {
+            k_end -= 1
+        }
+        if css_byte_at(css, i) != 58 { // ':'
+            continue
+        }
+        i += 1 // ':' gec
+
+        // Deger (value) oku
+        while css_byte_at(css, i) != 0 and css_is_space(css_byte_at(css, i)) {
+            i += 1
+        }
+        let v_start = i
+        while css_byte_at(css, i) != 0 and css_byte_at(css, i) != 59 {
+            i += 1
+        }
+        mut v_end = i
+        while v_end > v_start and css_is_space(css_byte_at(css, v_end - 1)) {
+            v_end -= 1
+        }
+        if css_byte_at(css, i) == 59 {
+            i += 1
+        }
+
+        if css_eq_range(css, k_start, k_end, "background") or css_eq_range(css, k_start, k_end, "background-color") {
+            st.bg_color = css_parse_hex_color(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "color") {
+            st.color = css_parse_hex_color(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "border-color") or css_eq_range(css, k_start, k_end, "border") {
+            st.border_color = css_parse_hex_color(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "border-width") {
+            st.border_width = css_parse_i32(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "border-radius") {
+            st.border_radius = css_parse_i32(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "padding") {
+            st.padding = css_parse_i32(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "margin") {
+            st.margin = css_parse_i32(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "gap") {
+            st.gap = css_parse_i32(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "width") {
+            st.width = css_parse_i32(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "height") {
+            st.height = css_parse_i32(css, v_start, v_end)
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "display") {
+            st.display_flex = css_eq_range(css, v_start, v_end, "flex")
+            applied += 1
+        } elif css_eq_range(css, k_start, k_end, "flex-direction") {
+            st.flex_row = css_eq_range(css, v_start, v_end, "row")
+            applied += 1
+        }
+    }
+
+    return applied
+}

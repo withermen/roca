@@ -1,0 +1,69 @@
+// RocaUI - OS-Bagimsiz CSS-Benzeri UI Kutuphanesi (Bare-Metal & Multi-OS)
+import canvas
+import style
+
+pub struct UiNode {
+    pub id: i32
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub style: Style
+}
+
+pub fn ui_node_init(n: *UiNode, id: i32, css: *u8) -> i32 {
+    if n == null { return 0 }
+    n.id = id
+    n.x = 0
+    n.y = 0
+    style_reset(&n.style)
+    let count = style_parse_css(&n.style, css)
+    n.w = n.style.width
+    n.h = n.style.height
+    return count
+}
+
+pub fn ui_hit_test(n: *UiNode, mx: i32, my: i32) -> bool {
+    if n == null or n.w <= 0 or n.h <= 0 { return false }
+    return mx >= n.x and mx < (n.x + n.w) and my >= n.y and my < (n.y + n.h)
+}
+
+pub fn ui_draw_node(c: *Canvas, n: *UiNode) {
+    if c == null or n == null or n.w <= 0 or n.h <= 0 { return }
+    let r = n.style.border_radius
+    let bw = n.style.border_width
+
+    if bw > 0 {
+        canvas_fill_rounded_rect(c, n.x, n.y, n.w, n.h, r, n.style.border_color)
+        let inner_r = if r > bw { r - bw } else { 0 }
+        canvas_fill_rounded_rect(c, n.x + bw, n.y + bw, n.w - bw * 2, n.h - bw * 2, inner_r, n.style.bg_color)
+    } else {
+        canvas_fill_rounded_rect(c, n.x, n.y, n.w, n.h, r, n.style.bg_color)
+    }
+}
+
+// Basit CSS Flexbox yerlesim hesaplayici (row / column, padding, gap)
+pub fn ui_layout_flex(parent: *UiNode, children: *UiNode, count: i32) {
+    if parent == null or children == null or count <= 0 { return }
+    let pad = parent.style.padding
+    let gap = parent.style.gap
+    let is_row = parent.style.flex_row
+    let node_sz = sizeof(UiNode)
+
+    mut cx = parent.x + pad
+    mut cy = parent.y + pad
+    mut i: i32 = 0
+    while i < count {
+        let ch = (children as u64 + (i as u64) * node_sz) as *UiNode
+        ch.x = cx + ch.style.margin
+        ch.y = cy + ch.style.margin
+        ch.w = ch.style.width
+        ch.h = ch.style.height
+        if is_row {
+            cx = cx + ch.w + ch.style.margin * 2 + gap
+        } else {
+            cy = cy + ch.h + ch.style.margin * 2 + gap
+        }
+        i += 1
+    }
+}

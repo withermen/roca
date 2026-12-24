@@ -1,0 +1,148 @@
+// RocaUI - OS-Bagimsiz 2D Yazilim Cizici (Bare-Metal ARGB8888 Framebuffer)
+
+pub struct Canvas {
+    pub pixels: *u32
+    pub width: i32
+    pub height: i32
+    pub stride: i32
+}
+
+pub fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    return 0xFF000000 as u32 | ((r & 0xFF as u32) << 16) | ((g & 0xFF as u32) << 8) | (b & 0xFF as u32)
+}
+
+pub fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    return ((a & 0xFF as u32) << 24) | ((r & 0xFF as u32) << 16) | ((g & 0xFF as u32) << 8) | (b & 0xFF as u32)
+}
+
+pub fn canvas_init(c: *Canvas, pixels: *u32, width: i32, height: i32, stride: i32) {
+    if c == null { return }
+    c.pixels = pixels
+    c.width = width
+    c.height = height
+    c.stride = if stride > 0 { stride } else { width }
+}
+
+pub fn canvas_put_pixel(c: *Canvas, x: i32, y: i32, color: u32) {
+    if c == null or c.pixels == null { return }
+    if x < 0 or y < 0 or x >= c.width or y >= c.height { return }
+    let idx = (y * c.stride + x) as u64
+    let dst = (c.pixels as u64 + idx * 4) as *u32
+    *dst = color
+}
+
+pub fn canvas_get_pixel(c: *Canvas, x: i32, y: i32) -> u32 {
+    if c == null or c.pixels == null { return 0 }
+    if x < 0 or y < 0 or x >= c.width or y >= c.height { return 0 }
+    let idx = (y * c.stride + x) as u64
+    let src = (c.pixels as u64 + idx * 4) as *u32
+    return *src
+}
+
+pub fn canvas_clear(c: *Canvas, color: u32) {
+    if c == null or c.pixels == null { return }
+    mut y: i32 = 0
+    while y < c.height {
+        let row_base = (c.pixels as u64) + ((y * c.stride) as u64) * 4
+        mut x: i32 = 0
+        while x < c.width {
+            let dst = (row_base + (x as u64) * 4) as *u32
+            *dst = color
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn canvas_fill_rect(c: *Canvas, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    if c == null or c.pixels == null or w <= 0 or h <= 0 { return }
+    mut x0 = x
+    mut y0 = y
+    mut x1 = x + w
+    mut y1 = y + h
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > c.width { x1 = c.width }
+    if y1 > c.height { y1 = c.height }
+
+    mut py = y0
+    while py < y1 {
+        let row_base = (c.pixels as u64) + ((py * c.stride) as u64) * 4
+        mut px = x0
+        while px < x1 {
+            let dst = (row_base + (px as u64) * 4) as *u32
+            *dst = color
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn inside_rounded(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
+    if r <= 0 { return true }
+    let r2 = r * r
+    // Sol-ust kose
+    if px < x + r and py < y + r {
+        let dx = (x + r - 1) - px
+        let dy = (y + r - 1) - py
+        return dx * dx + dy * dy <= r2
+    }
+    // Sag-ust kose
+    if px >= x + w - r and py < y + r {
+        let dx = px - (x + w - r)
+        let dy = (y + r - 1) - py
+        return dx * dx + dy * dy <= r2
+    }
+    // Sol-alt kose
+    if px < x + r and py >= y + h - r {
+        let dx = (x + r - 1) - px
+        let dy = py - (y + h - r)
+        return dx * dx + dy * dy <= r2
+    }
+    // Sag-alt kose
+    if px >= x + w - r and py >= y + h - r {
+        let dx = px - (x + w - r)
+        let dy = py - (y + h - r)
+        return dx * dx + dy * dy <= r2
+    }
+    return true
+}
+
+pub fn canvas_fill_rounded_rect(c: *Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+    if c == null or c.pixels == null or w <= 0 or h <= 0 { return }
+    mut r = radius
+    let max_r = if w < h { w / 2 } else { h / 2 }
+    if r > max_r { r = max_r }
+    if r < 0 { r = 0 }
+
+    mut x0 = x
+    mut y0 = y
+    mut x1 = x + w
+    mut y1 = y + h
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > c.width { x1 = c.width }
+    if y1 > c.height { y1 = c.height }
+
+    mut py = y0
+    while py < y1 {
+        let row_base = (c.pixels as u64) + ((py * c.stride) as u64) * 4
+        mut px = x0
+        while px < x1 {
+            if inside_rounded(px, py, x, y, w, h, r) {
+                let dst = (row_base + (px as u64) * 4) as *u32
+                *dst = color
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+pub fn canvas_stroke_rect(c: *Canvas, x: i32, y: i32, w: i32, h: i32, thickness: i32, color: u32) {
+    if c == null or thickness <= 0 or w <= 0 or h <= 0 { return }
+    canvas_fill_rect(c, x, y, w, thickness, color)
+    canvas_fill_rect(c, x, y + h - thickness, w, thickness, color)
+    canvas_fill_rect(c, x, y, thickness, h, color)
+    canvas_fill_rect(c, x + w - thickness, y, thickness, h, color)
+}

@@ -1,0 +1,5 @@
+name = "rocaui"
+version = "0.1.0"
+kind = "lib"
+freestanding = true
+entry = "src/lib.rca"
