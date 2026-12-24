@@ -3,6 +3,7 @@
 #include "parser.h"
 #include "sema.h"
 #include "safety.h"
+#include "pkg.h"
 #include "ir.h"
 #include "opt.h"
 #include "mc_x64.h"
@@ -202,6 +203,15 @@ static bool resolve_module_path(const char *importer_path, const Decl *imp,
         return true;
     }
 
+    /* 3. Kurulu bare-metal / kullanici kutuphanelerinde ara (roca_libs/ ve global libs/) */
+    char pkg_cand[1024];
+    if (pkg_resolve_import((const char *const *)imp->as.import_decl.parts,
+                           imp->as.import_decl.part_count,
+                           pkg_cand, sizeof(pkg_cand))) {
+        normalize_path(pkg_cand, out, out_sz);
+        return true;
+    }
+
     return false;
 }
 
@@ -346,18 +356,19 @@ static const char *project_basename(const char *path) {
     return base;
 }
 
-static int cmd_new(const char *proj_name) {
+static int cmd_new(const char *proj_name, bool is_lib) {
     if (!proj_name || proj_name[0] == '\0') {
         fprintf(stderr, "Hata: Proje adi belirtilmedi.\n");
         return 1;
     }
 
     char src_dir[1024];
-    char main_path[1024];
+    char entry_path[1024];
     char pkg_path[1024];
+    const char *entry_rel = is_lib ? "src/lib.rca" : "src/main.rca";
 
     if (snprintf(src_dir, sizeof(src_dir), "%s/src", proj_name) >= (int)sizeof(src_dir) ||
-        snprintf(main_path, sizeof(main_path), "%s/src/main.rca", proj_name) >= (int)sizeof(main_path) ||
+        snprintf(entry_path, sizeof(entry_path), "%s/%s", proj_name, entry_rel) >= (int)sizeof(entry_path) ||
         snprintf(pkg_path, sizeof(pkg_path), "%s/roca.pkg", proj_name) >= (int)sizeof(pkg_path)) {
         fprintf(stderr, "Hata: Proje yolu cok uzun.\n");
         return 1;
@@ -376,37 +387,60 @@ static int cmd_new(const char *proj_name) {
     fprintf(fp_pkg,
             "name = \"%s\"\n"
             "version = \"0.1.0\"\n"
-            "entry = \"src/main.rca\"\n",
-            project_basename(proj_name));
+            "kind = \"%s\"\n"
+            "freestanding = %s\n"
+            "entry = \"%s\"\n",
+            project_basename(proj_name),
+            is_lib ? "lib" : "app",
+            is_lib ? "true" : "false",
+            entry_rel);
     fclose(fp_pkg);
 
-    FILE *fp_main = fopen(main_path, "wb");
-    if (!fp_main) {
-        fprintf(stderr, "Hata: Dosya olusturulamadi: %s\n", main_path);
+    FILE *fp_entry = fopen(entry_path, "wb");
+    if (!fp_entry) {
+        fprintf(stderr, "Hata: Dosya olusturulamadi: %s\n", entry_path);
         return 1;
     }
-    fprintf(fp_main,
-            "// Roca Projesi\n"
-            "fn main() -> i64 {\n"
-            "    return 0\n"
-            "}\n");
-    fclose(fp_main);
+    if (is_lib) {
+        fprintf(fp_entry,
+                "// Roca Bare-Metal Kutuphanesi (%s)\n"
+                "@export\n"
+                "pub fn lib_version() -> u32 {\n"
+                "    return 1\n"
+                "}\n",
+                project_basename(proj_name));
+    } else {
+        fprintf(fp_entry,
+                "// Roca Projesi\n"
+                "fn main() -> i64 {\n"
+                "    return 0\n"
+                "}\n");
+    }
+    fclose(fp_entry);
 
-    printf("Proje olusturuldu: %s\n", proj_name);
+    printf("%s olusturuldu: %s\n", is_lib ? "Kutuphane" : "Proje", proj_name);
     printf("  - %s\n", pkg_path);
-    printf("  - %s\n", main_path);
-    printf("Calistirmak icin:\n");
-    printf("  roca run %s/src/main.rca\n", proj_name);
+    printf("  - %s\n", entry_path);
+    if (is_lib) {
+        printf("Kurmak icin:\n");
+        printf("  roca install %s\n", proj_name);
+    } else {
+        printf("Calistirmak icin:\n");
+        printf("  roca run %s/src/main.rca\n", proj_name);
+    }
     return 0;
 }
 
 static void print_usage(void) {
     printf("Roca Derleyici v%s\n", ROCA_VERSION);
     printf("Kullanim:\n");
-    printf("  roca new   <proje_adi>\n");
-    printf("  roca check <dosya.rca>\n");
-    printf("  roca build <dosya.rca> [secenekler]\n");
-    printf("  roca run   <dosya.rca>\n");
+    printf("  roca new     <proje_adi> [--lib]   Yeni uygulama veya bare-metal kutuphane\n");
+    printf("  roca install <klasor> [--local]    Kutuphaneyi global veya ./roca_libs icine kur\n");
+    printf("  roca libs                          Kurulu kutuphaneleri listele\n");
+    printf("  roca remove  <ad> [--local]        Kurulu kutuphaneyi kaldir\n");
+    printf("  roca check   <dosya.rca>           Kod uretmeden tip/guvenlik kontrolu\n");
+    printf("  roca build   <dosya.rca> [secenek] Makine kodu (.exe / .o / .obj / .bin) uret\n");
+    printf("  roca run     <dosya.rca>           Derler ve calistirir\n");
     printf("  roca --version | --help\n\n");
     printf("Secenekler:\n");
     printf("  -o <cikti>             Cikti dosya adi\n");
@@ -436,10 +470,36 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "new") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "Hata: Proje adi belirtilmedi.\nKullanim: roca new <proje_adi>\n");
+            fprintf(stderr, "Hata: Proje adi belirtilmedi.\nKullanim: roca new <proje_adi> [--lib]\n");
             return 1;
         }
-        return cmd_new(argv[2]);
+        bool is_lib = (argc >= 4 && strcmp(argv[3], "--lib") == 0);
+        return cmd_new(argv[2], is_lib);
+    }
+    if (strcmp(argv[1], "install") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Hata: Kutuphane klasoru belirtilmedi.\nKullanim: roca install <klasor> [--local]\n");
+            return 1;
+        }
+        bool local_only = false;
+        for (int a = 3; a < argc; a++) {
+            if (strcmp(argv[a], "--local") == 0) local_only = true;
+        }
+        return pkg_cmd_install(argv[2], local_only);
+    }
+    if (strcmp(argv[1], "libs") == 0 || strcmp(argv[1], "list") == 0) {
+        return pkg_cmd_list();
+    }
+    if (strcmp(argv[1], "remove") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Hata: Kutuphane adi belirtilmedi.\nKullanim: roca remove <ad> [--local]\n");
+            return 1;
+        }
+        bool local_only = false;
+        for (int a = 3; a < argc; a++) {
+            if (strcmp(argv[a], "--local") == 0) local_only = true;
+        }
+        return pkg_cmd_remove(argv[2], local_only);
     }
 
     CompilerOptions opts;
