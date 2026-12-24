@@ -1729,27 +1729,36 @@ static void mc_alloc_regs_for_func(const IRFunc *f, McFrameLayout *fl, const McF
             for (size_t i = 0; i < nonlive_n; i++) {
                 bool is_bb_temp = !nonlive_cands[i].is_local && t_local_bb &&
                                   t_local_bb[nonlive_cands[i].id];
-                int s_idx = is_bb_temp ? t_def_idx[nonlive_cands[i].id] : 0;
-                int e_idx = is_bb_temp ? t_use_idx[nonlive_cands[i].id] : 0;
+                /* Guvenlik: call iceren fonksiyonlarda yalnizca tek temel blok ici
+                 * tek-tanimli ve cagri asmayan temp'ler volatile register alabilir. */
+                if (!is_bb_temp) continue;
+                int s_idx = t_def_idx[nonlive_cands[i].id];
+                int e_idx = t_use_idx[nonlive_cands[i].id];
+                bool crosses_call = false;
+                for (int k = s_idx + 1; k < e_idx; k++) {
+                    const IRInstr *kin = &f->instrs[k];
+                    if (kin->dead) continue;
+                    if ((kin->op == IR_CALL && !mc_is_intrinsic_call(kin)) ||
+                        kin->op == IR_CALL_INDIRECT) {
+                        crosses_call = true;
+                        break;
+                    }
+                }
+                if (crosses_call) continue;
                 for (size_t vi = 0; vi < vol_limit; vi++) {
                     if (vol_exclusive[vi]) continue;
-                    if (!is_bb_temp) {
-                        if (vol_iv_cnt[vi] > 0) continue;
-                        vol_exclusive[vi] = true;
-                    } else {
-                        if (vol_iv_cnt[vi] >= 64) continue;
-                        bool conflict = false;
-                        for (size_t iv = 0; iv < vol_iv_cnt[vi]; iv++) {
-                            if (s_idx < vol_iv_end[vi][iv] && vol_iv_start[vi][iv] < e_idx) {
-                                conflict = true;
-                                break;
-                            }
+                    if (vol_iv_cnt[vi] >= 64) continue;
+                    bool conflict = false;
+                    for (size_t iv = 0; iv < vol_iv_cnt[vi]; iv++) {
+                        if (s_idx < vol_iv_end[vi][iv] && vol_iv_start[vi][iv] < e_idx) {
+                            conflict = true;
+                            break;
                         }
-                        if (conflict) continue;
-                        vol_iv_start[vi][vol_iv_cnt[vi]] = s_idx;
-                        vol_iv_end[vi][vol_iv_cnt[vi]] = e_idx;
-                        vol_iv_cnt[vi]++;
                     }
+                    if (conflict) continue;
+                    vol_iv_start[vi][vol_iv_cnt[vi]] = s_idx;
+                    vol_iv_end[vi][vol_iv_cnt[vi]] = e_idx;
+                    vol_iv_cnt[vi]++;
                     X64Reg r = vol_pool[vi];
                     if (nonlive_cands[i].is_local) fl->local_reg[nonlive_cands[i].id] = (int)r;
                     else fl->temp_reg[nonlive_cands[i].id] = (int)r;
