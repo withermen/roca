@@ -55,16 +55,25 @@ typedef struct {
 } McSymbol;
 
 typedef struct {
-    McBuf     text;
-    McBuf     rodata;
-    McBuf     data;
-    size_t    bss_size;
-    McSymbol *syms;
-    size_t    sym_count;
-    size_t    sym_cap;
-    McReloc  *relocs;
-    size_t    reloc_count;
-    size_t    reloc_cap;
+    uint32_t offset;
+    uint32_t line;
+} McLineEntry;
+
+typedef struct {
+    McBuf        text;
+    McBuf        rodata;
+    McBuf        data;
+    size_t       bss_size;
+    McSymbol    *syms;
+    size_t       sym_count;
+    size_t       sym_cap;
+    McReloc     *relocs;
+    size_t       reloc_count;
+    size_t       reloc_cap;
+    McLineEntry *lines;
+    size_t       line_count;
+    size_t       line_cap;
+    char        *source_name;
 } McObject;
 
 void mc_buf_init(McBuf *b);

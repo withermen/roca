@@ -97,16 +97,8 @@ static void mc_buf_patch_i32(McBuf *b, size_t offset, int32_t v) {
 }
 
 void mc_object_init(McObject *obj) {
-    mc_buf_init(&obj->text);
-    mc_buf_init(&obj->rodata);
-    mc_buf_init(&obj->data);
-    obj->bss_size = 0;
-    obj->syms = NULL;
-    obj->sym_count = 0;
-    obj->sym_cap = 0;
-    obj->relocs = NULL;
-    obj->reloc_count = 0;
-    obj->reloc_cap = 0;
+    if (!obj) return;
+    memset(obj, 0, sizeof(*obj));
 }
 
 void mc_object_free(McObject *obj) {
@@ -122,7 +114,55 @@ void mc_object_free(McObject *obj) {
         free(obj->relocs[i].symbol);
     }
     free(obj->relocs);
+    free(obj->lines);
+    free(obj->source_name);
     memset(obj, 0, sizeof(*obj));
+}
+
+static void mc_add_line(McObject *obj, uint32_t offset, uint32_t line) {
+    if (!obj || line == 0) return;
+    if (obj->line_count > 0) {
+        McLineEntry *prev = &obj->lines[obj->line_count - 1];
+        if (prev->line == line) return;
+        if (prev->offset == offset) {
+            prev->line = line;
+            return;
+        }
+    }
+    if (obj->line_count == obj->line_cap) {
+        size_t ncap = obj->line_cap ? obj->line_cap * 2 : 64;
+        McLineEntry *nl = (McLineEntry *)realloc(obj->lines, ncap * sizeof(McLineEntry));
+        if (!nl) return;
+        obj->lines = nl;
+        obj->line_cap = ncap;
+    }
+    obj->lines[obj->line_count].offset = offset;
+    obj->lines[obj->line_count].line = line;
+    obj->line_count++;
+}
+
+static void dwarf_push_uleb128(McBuf *b, uint64_t val) {
+    do {
+        uint8_t byte = (uint8_t)(val & 0x7F);
+        val >>= 7;
+        if (val != 0) byte |= 0x80;
+        mc_buf_push_u8(b, byte);
+    } while (val != 0);
+}
+
+static void dwarf_push_sleb128(McBuf *b, int64_t val) {
+    bool more = true;
+    while (more) {
+        uint8_t byte = (uint8_t)(val & 0x7F);
+        val >>= 7;
+        bool sign_bit = (byte & 0x40) != 0;
+        if ((val == 0 && !sign_bit) || (val == -1 && sign_bit)) {
+            more = false;
+        } else {
+            byte |= 0x80;
+        }
+        mc_buf_push_u8(b, byte);
+    }
 }
 
 static bool mc_add_symbol(McObject *obj, const char *name, McSectionKind sec,
@@ -3577,6 +3617,9 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
         for (size_t ii = instr_start; ii < f->instr_count && ok; ii++) {
             const IRInstr *in = &f->instrs[ii];
             if (in->dead || (fa.skip_instr && fa.skip_instr[ii])) continue;
+            if (in->line > 0 && in->op != IR_NOP && in->op != IR_LABEL) {
+                mc_add_line(obj, (uint32_t)b->len, (uint32_t)in->line);
+            }
             last_was_ret = (in->op == IR_RET);
 
             IROperand eff_dst = fa.eff_dst ? fa.eff_dst[ii] : in->dst;
@@ -4444,11 +4487,13 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
     size_t extern_count = 0;
     if (collect_externs(obj, &externs, &extern_count) < 0) return false;
 
-    McBuf shstrtab, strtab, symtab, rela_text;
+    McBuf shstrtab, strtab, symtab, rela_text, debug_line, rela_debug_line;
     mc_buf_init(&shstrtab);
     mc_buf_init(&strtab);
     mc_buf_init(&symtab);
     mc_buf_init(&rela_text);
+    mc_buf_init(&debug_line);
+    mc_buf_init(&rela_debug_line);
 
     mc_buf_push_u8(&shstrtab, 0);
     mc_buf_push_u8(&strtab, 0);
@@ -4461,6 +4506,9 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
     uint32_t sh_symtab = strtab_add(&shstrtab, ".symtab");
     uint32_t sh_strtab = strtab_add(&shstrtab, ".strtab");
     uint32_t sh_shstrtab = strtab_add(&shstrtab, ".shstrtab");
+    bool has_debug = (obj->line_count > 0 && obj->text.len > 0);
+    uint32_t sh_debug_line = has_debug ? strtab_add(&shstrtab, ".debug_line") : 0;
+    uint32_t sh_rela_debug_line = has_debug ? strtab_add(&shstrtab, ".rela.debug_line") : 0;
 
     /* Section indices:
      * 0: NULL
@@ -4472,11 +4520,14 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
      * 6: .symtab
      * 7: .strtab
      * 8: .shstrtab
+     * (opsiyonel) 9: .debug_line, 10: .rela.debug_line
      */
 
-    /* Sembol tablosu: once NULL (0), sonra LOCAL semboller, sonra GLOBAL semboller */
+    /* Sembol tablosu: once NULL (0), .text section sembolu (1), sonra LOCAL semboller, sonra GLOBAL semboller */
     elf_push_sym(&symtab, 0, 0, 0, 0, 0, 0);
-    uint32_t elf_sym_idx = 1;
+    uint32_t text_sec_sym = 1;
+    elf_push_sym(&symtab, 0, 3 /*STB_LOCAL|STT_SECTION*/, 0, 1 /*.text*/, 0, 0);
+    uint32_t elf_sym_idx = 2;
 
     uint32_t *local_sym_map = obj->sym_count ? (uint32_t *)calloc(obj->sym_count, sizeof(uint32_t)) : NULL;
     for (size_t i = 0; i < obj->sym_count; i++) {
@@ -4530,6 +4581,76 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
         mc_buf_push_u64(&rela_text, (uint64_t)(int64_t)-4);
     }
 
+    /* DWARF v2 .debug_line bolumu */
+    uint64_t set_addr_reloc_off = 0;
+    if (has_debug) {
+        const char *fname = (obj->source_name && obj->source_name[0]) ? obj->source_name : "input.rca";
+        McBuf hdr;
+        mc_buf_init(&hdr);
+        mc_buf_push_u8(&hdr, 1);  /* minimum_instruction_length */
+        mc_buf_push_u8(&hdr, 1);  /* default_is_stmt */
+        mc_buf_push_u8(&hdr, (uint8_t)(int8_t)-5); /* line_base */
+        mc_buf_push_u8(&hdr, 14); /* line_range */
+        mc_buf_push_u8(&hdr, 13); /* opcode_base */
+        static const uint8_t std_lens[12] = { 0,1,1,1,1,0,0,0,1,0,0,1 };
+        mc_buf_push_bytes(&hdr, std_lens, 12);
+        mc_buf_push_u8(&hdr, 0);  /* include_directories (bos) */
+        mc_buf_push_bytes(&hdr, fname, strlen(fname) + 1);
+        mc_buf_push_u8(&hdr, 0);  /* dir idx */
+        mc_buf_push_u8(&hdr, 0);  /* mtime */
+        mc_buf_push_u8(&hdr, 0);  /* size */
+        mc_buf_push_u8(&hdr, 0);  /* end of file_names */
+
+        McBuf prog;
+        mc_buf_init(&prog);
+        /* DW_LNE_set_address (64-bit) */
+        mc_buf_push_u8(&prog, 0);
+        mc_buf_push_u8(&prog, 9);
+        mc_buf_push_u8(&prog, 2);
+        set_addr_reloc_off = 10 + hdr.len + prog.len;
+        mc_buf_push_u64(&prog, 0);
+
+        uint32_t cur_pc = 0;
+        int64_t cur_line = 1;
+        for (size_t li = 0; li < obj->line_count; li++) {
+            uint32_t npc = obj->lines[li].offset;
+            int64_t nline = (int64_t)obj->lines[li].line;
+            if (npc > cur_pc) {
+                mc_buf_push_u8(&prog, 2); /* DW_LNS_advance_pc */
+                dwarf_push_uleb128(&prog, (uint64_t)(npc - cur_pc));
+                cur_pc = npc;
+            }
+            if (nline != cur_line) {
+                mc_buf_push_u8(&prog, 3); /* DW_LNS_advance_line */
+                dwarf_push_sleb128(&prog, nline - cur_line);
+                cur_line = nline;
+            }
+            mc_buf_push_u8(&prog, 1); /* DW_LNS_copy */
+        }
+        if (obj->text.len > cur_pc) {
+            mc_buf_push_u8(&prog, 2); /* DW_LNS_advance_pc */
+            dwarf_push_uleb128(&prog, (uint64_t)(obj->text.len - cur_pc));
+        }
+        /* DW_LNE_end_sequence */
+        mc_buf_push_u8(&prog, 0);
+        mc_buf_push_u8(&prog, 1);
+        mc_buf_push_u8(&prog, 1);
+
+        uint32_t unit_len = (uint32_t)(2 + 4 + hdr.len + prog.len);
+        mc_buf_push_u32(&debug_line, unit_len);
+        mc_buf_push_u16(&debug_line, 2); /* DWARF v2 */
+        mc_buf_push_u32(&debug_line, (uint32_t)hdr.len);
+        mc_buf_push_bytes(&debug_line, hdr.data, hdr.len);
+        mc_buf_push_bytes(&debug_line, prog.data, prog.len);
+        mc_buf_free(&hdr);
+        mc_buf_free(&prog);
+
+        /* .rela.debug_line: R_X86_64_64 (1) -> .text section symbol */
+        mc_buf_push_u64(&rela_debug_line, set_addr_reloc_off);
+        mc_buf_push_u64(&rela_debug_line, ((uint64_t)text_sec_sym << 32) | 1u);
+        mc_buf_push_u64(&rela_debug_line, 0);
+    }
+
     /* Dosya yerlesimini hesapla (ELF header = 64 byte) */
     uint64_t off_text = 64;
     uint64_t off_rodata = mc_align_up(off_text + obj->text.len, 8);
@@ -4539,7 +4660,9 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
     uint64_t off_symtab = mc_align_up(off_rela + rela_text.len, 8);
     uint64_t off_strtab = off_symtab + symtab.len;
     uint64_t off_shstrtab = off_strtab + strtab.len;
-    uint64_t off_shdrs = mc_align_up(off_shstrtab + shstrtab.len, 8);
+    uint64_t off_debug_line = off_shstrtab + shstrtab.len;
+    uint64_t off_rela_debug_line = mc_align_up(off_debug_line + debug_line.len, 8);
+    uint64_t off_shdrs = mc_align_up(off_rela_debug_line + rela_debug_line.len, 8);
 
     McBuf file_buf;
     mc_buf_init(&file_buf);
@@ -4565,7 +4688,7 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
     mc_buf_push_u16(&file_buf, 0);  /* e_phentsize */
     mc_buf_push_u16(&file_buf, 0);  /* e_phnum */
     mc_buf_push_u16(&file_buf, 64); /* e_shentsize */
-    mc_buf_push_u16(&file_buf, 9);  /* e_shnum */
+    mc_buf_push_u16(&file_buf, has_debug ? 11 : 9);  /* e_shnum */
     mc_buf_push_u16(&file_buf, 8);  /* e_shstrndx */
 
     /* Section Data */
@@ -4580,9 +4703,14 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
     mc_buf_push_bytes(&file_buf, symtab.data, symtab.len);
     mc_buf_push_bytes(&file_buf, strtab.data, strtab.len);
     mc_buf_push_bytes(&file_buf, shstrtab.data, shstrtab.len);
+    if (has_debug) {
+        mc_buf_push_bytes(&file_buf, debug_line.data, debug_line.len);
+        while (file_buf.len < off_rela_debug_line) mc_buf_push_u8(&file_buf, 0);
+        mc_buf_push_bytes(&file_buf, rela_debug_line.data, rela_debug_line.len);
+    }
     while (file_buf.len < off_shdrs) mc_buf_push_u8(&file_buf, 0);
 
-    /* Section Headers (9 adet) */
+    /* Section Headers */
     /* 0: SHT_NULL */
     elf_push_shdr(&file_buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     /* 1: .text */
@@ -4601,6 +4729,15 @@ bool mc_write_elf64_obj(const McObject *obj, const char *path) {
     elf_push_shdr(&file_buf, sh_strtab, 3 /*SHT_STRTAB*/, 0, 0, off_strtab, strtab.len, 0, 0, 1, 0);
     /* 8: .shstrtab */
     elf_push_shdr(&file_buf, sh_shstrtab, 3 /*SHT_STRTAB*/, 0, 0, off_shstrtab, shstrtab.len, 0, 0, 1, 0);
+    if (has_debug) {
+        /* 9: .debug_line */
+        elf_push_shdr(&file_buf, sh_debug_line, 1 /*SHT_PROGBITS*/, 0, 0, off_debug_line, debug_line.len, 0, 0, 1, 0);
+        /* 10: .rela.debug_line */
+        elf_push_shdr(&file_buf, sh_rela_debug_line, 4 /*SHT_RELA*/, 0x40 /*INFO_LINK*/, 0, off_rela_debug_line, rela_debug_line.len, 6 /*.symtab*/, 9 /*.debug_line*/, 8, 24);
+    }
+
+    mc_buf_free(&debug_line);
+    mc_buf_free(&rela_debug_line);
 
     FILE *f = fopen(path, "wb");
     bool ok = false;

@@ -99,6 +99,7 @@ typedef struct {
     IROperand *args;
     size_t     arg_count;
     char      *asm_text;
+    int        line;
     bool       is_volatile;
     bool       dead;
 } IRInstr;

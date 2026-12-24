@@ -745,6 +745,7 @@ int main(int argc, char **argv) {
             ast_free_program(&prog);
             return 1;
         }
+        mc_obj.source_name = roca_strdup_n(opts.input_path, strlen(opts.input_path));
     }
 
     if (opts.emit_bin) {

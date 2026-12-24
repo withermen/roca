@@ -171,6 +171,7 @@ typedef struct {
     int          break_label;
     int          continue_label;
     size_t       loop_defer_base;
+    int          current_line;
 } IRBuilder;
 
 static int new_temp(IRBuilder *b) {
@@ -198,6 +199,7 @@ static IRInstr *emit_instr(IRBuilder *b, IROp op, IRType type,
     in->dst = dst;
     in->src1 = src1;
     in->src2 = src2;
+    in->line = b->current_line;
     return in;
 }
 
@@ -699,6 +701,7 @@ static void lower_block(IRBuilder *b, const Stmt *blk, bool new_scope) {
 
 static void lower_stmt(IRBuilder *b, const Stmt *s) {
     if (!s) return;
+    if (s->line > 0) b->current_line = s->line;
     switch (s->kind) {
         case STMT_BLOCK:
             lower_block(b, s, true);
