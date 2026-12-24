@@ -1,0 +1,165 @@
+// Roca Self-Host Derleyici - Lexer (Saf Roca, Zero-Libc, Freestanding)
+import token
+
+pub struct ShLexer {
+    pub src: *u8
+    pub pos: u64
+    pub line: i32
+}
+
+pub fn sh_lexer_init(lx: *ShLexer, src: *u8) {
+    if lx == null { return }
+    lx.src = src
+    lx.pos = 0
+    lx.line = 1
+}
+
+fn sh_at(lx: *ShLexer, off: u64) -> u8 {
+    let p = (lx.src as u64 + lx.pos + off) as *u8
+    return *p
+}
+
+fn sh_is_alpha(ch: u8) -> bool {
+    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+}
+
+fn sh_is_digit(ch: u8) -> bool {
+    return ch >= 48 and ch <= 57
+}
+
+fn sh_is_alnum(ch: u8) -> bool {
+    return sh_is_alpha(ch) or sh_is_digit(ch)
+}
+
+fn sh_match_kw(src: *u8, start: u64, len: u64, kw: *u8) -> bool {
+    mut i: u64 = 0
+    while i < len {
+        let kp = (kw as u64 + i) as *u8
+        let kc = *kp
+        if kc == 0 { return false }
+        let sp = (src as u64 + start + i) as *u8
+        if *sp != kc { return false }
+        i += 1
+    }
+    let endp = (kw as u64 + len) as *u8
+    return *endp == 0
+}
+
+fn sh_ident_kind(src: *u8, start: u64, len: u64) -> i32 {
+    if sh_match_kw(src, start, len, "fn") { return TK_FN }
+    if sh_match_kw(src, start, len, "let") { return TK_LET }
+    if sh_match_kw(src, start, len, "mut") { return TK_MUT }
+    if sh_match_kw(src, start, len, "return") { return TK_RETURN }
+    if sh_match_kw(src, start, len, "if") { return TK_IF }
+    if sh_match_kw(src, start, len, "elif") { return TK_ELIF }
+    if sh_match_kw(src, start, len, "else") { return TK_ELSE }
+    if sh_match_kw(src, start, len, "while") { return TK_WHILE }
+    if sh_match_kw(src, start, len, "for") { return TK_FOR }
+    if sh_match_kw(src, start, len, "in") { return TK_IN }
+    if sh_match_kw(src, start, len, "struct") { return TK_STRUCT }
+    if sh_match_kw(src, start, len, "union") { return TK_UNION }
+    if sh_match_kw(src, start, len, "enum") { return TK_ENUM }
+    if sh_match_kw(src, start, len, "match") { return TK_MATCH }
+    if sh_match_kw(src, start, len, "defer") { return TK_DEFER }
+    if sh_match_kw(src, start, len, "static") { return TK_STATIC }
+    if sh_match_kw(src, start, len, "pub") { return TK_PUB }
+    if sh_match_kw(src, start, len, "import") { return TK_IMPORT }
+    return TK_IDENT
+}
+
+fn sh_skip_ws_and_comments(lx: *ShLexer) {
+    while true {
+        let ch = sh_at(lx, 0)
+        if ch == 32 or ch == 9 or ch == 13 {
+            lx.pos += 1
+        } elif ch == 10 {
+            lx.pos += 1
+            lx.line += 1
+        } elif ch == 47 and sh_at(lx, 1) == 47 { // '//'
+            lx.pos += 2
+            while sh_at(lx, 0) != 0 and sh_at(lx, 0) != 10 {
+                lx.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+pub fn sh_lexer_next(lx: *ShLexer, out: *ShToken) -> i32 {
+    if lx == null or out == null or lx.src == null {
+        return TK_EOF
+    }
+    sh_skip_ws_and_comments(lx)
+    let ch = sh_at(lx, 0)
+    out.start = lx.pos
+    out.line = lx.line
+
+    if ch == 0 {
+        out.kind = TK_EOF
+        out.len = 0
+        return TK_EOF
+    }
+
+    if sh_is_alpha(ch) {
+        while sh_is_alnum(sh_at(lx, 0)) {
+            lx.pos += 1
+        }
+        out.len = lx.pos - out.start
+        out.kind = sh_ident_kind(lx.src, out.start, out.len)
+        return out.kind
+    }
+
+    if sh_is_digit(ch) {
+        while sh_is_alnum(sh_at(lx, 0)) or sh_at(lx, 0) == 95 {
+            lx.pos += 1
+        }
+        out.len = lx.pos - out.start
+        out.kind = TK_INT
+        return TK_INT
+    }
+
+    if ch == 34 { // '"'
+        lx.pos += 1
+        while sh_at(lx, 0) != 0 and sh_at(lx, 0) != 34 {
+            if sh_at(lx, 0) == 92 and sh_at(lx, 1) != 0 {
+                lx.pos += 2
+            } else {
+                lx.pos += 1
+            }
+        }
+        if sh_at(lx, 0) == 34 { lx.pos += 1 }
+        out.len = lx.pos - out.start
+        out.kind = TK_STRING
+        return TK_STRING
+    }
+
+    if ch == 45 and sh_at(lx, 1) == 62 { // '->'
+        lx.pos += 2
+        out.len = 2
+        out.kind = TK_ARROW
+        return TK_ARROW
+    }
+    if ch == 61 and sh_at(lx, 1) == 61 { // '=='
+        lx.pos += 2
+        out.len = 2
+        out.kind = TK_EQEQ
+        return TK_EQEQ
+    }
+
+    lx.pos += 1
+    out.len = 1
+    if ch == 40 { out.kind = TK_LPAREN; return TK_LPAREN }
+    if ch == 41 { out.kind = TK_RPAREN; return TK_RPAREN }
+    if ch == 123 { out.kind = TK_LBRACE; return TK_LBRACE }
+    if ch == 125 { out.kind = TK_RBRACE; return TK_RBRACE }
+    if ch == 58 { out.kind = TK_COLON; return TK_COLON }
+    if ch == 44 { out.kind = TK_COMMA; return TK_COMMA }
+    if ch == 43 { out.kind = TK_PLUS; return TK_PLUS }
+    if ch == 45 { out.kind = TK_MINUS; return TK_MINUS }
+    if ch == 42 { out.kind = TK_STAR; return TK_STAR }
+    if ch == 47 { out.kind = TK_SLASH; return TK_SLASH }
+    if ch == 61 { out.kind = TK_EQ; return TK_EQ }
+    out.kind = TK_OTHER
+    return TK_OTHER
+}

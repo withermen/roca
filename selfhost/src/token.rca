@@ -1,0 +1,45 @@
+// Roca Self-Host Derleyici - Token Tanimlari (Saf Roca, Freestanding)
+
+pub const TK_EOF: i32       = 0
+pub const TK_IDENT: i32     = 1
+pub const TK_INT: i32       = 2
+pub const TK_STRING: i32    = 3
+pub const TK_FN: i32        = 10
+pub const TK_LET: i32       = 11
+pub const TK_MUT: i32       = 12
+pub const TK_RETURN: i32    = 13
+pub const TK_IF: i32        = 14
+pub const TK_ELIF: i32      = 15
+pub const TK_ELSE: i32      = 16
+pub const TK_WHILE: i32     = 17
+pub const TK_FOR: i32       = 18
+pub const TK_IN: i32        = 19
+pub const TK_STRUCT: i32    = 20
+pub const TK_UNION: i32     = 21
+pub const TK_ENUM: i32      = 22
+pub const TK_MATCH: i32     = 23
+pub const TK_DEFER: i32     = 24
+pub const TK_STATIC: i32    = 25
+pub const TK_PUB: i32       = 26
+pub const TK_IMPORT: i32    = 27
+pub const TK_ARROW: i32     = 40
+pub const TK_LPAREN: i32    = 41
+pub const TK_RPAREN: i32    = 42
+pub const TK_LBRACE: i32    = 43
+pub const TK_RBRACE: i32    = 44
+pub const TK_COLON: i32     = 45
+pub const TK_COMMA: i32     = 46
+pub const TK_PLUS: i32      = 47
+pub const TK_MINUS: i32     = 48
+pub const TK_STAR: i32      = 49
+pub const TK_SLASH: i32     = 50
+pub const TK_EQ: i32        = 51
+pub const TK_EQEQ: i32      = 52
+pub const TK_OTHER: i32     = 99
+
+pub struct ShToken {
+    pub kind: i32
+    pub start: u64
+    pub len: u64
+    pub line: i32
+}

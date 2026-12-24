@@ -1,0 +1,28 @@
+// Roca Self-Host Derleyici - Stage 1 (Bootstrap C11 derleyicisiyle derlenir)
+import token
+import lexer
+
+pub fn selfhost_count_tokens(src: *u8) -> i64 {
+    mut lx: ShLexer
+    sh_lexer_init(&lx, src)
+    mut tok: ShToken
+    mut count: i64 = 0
+    while true {
+        let k = sh_lexer_next(&lx, &tok)
+        if k == TK_EOF { break }
+        count += 1
+    }
+    return count
+}
+
+fn main() -> i64 {
+    let sample = "// self-host test\nfn topla(a: i64, b: i64) -> i64 {\n    return a + b\n}\n"
+    let n = selfhost_count_tokens(sample)
+    // Beklenen token sayisi:
+    // fn(1) topla(2) ((3) a(4) :(5) i64(6) ,(7) b(8) :(9) i64(10) )(11) ->(12) i64(13) {(14)
+    // return(15) a(16) +(17) b(18) }(19)
+    if n == 19 {
+        return 0
+    }
+    return n
+}

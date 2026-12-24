@@ -1,0 +1,5 @@
+name = "roca-selfhost"
+version = "0.1.0"
+kind = "app"
+freestanding = true
+entry = "src/main.rca"
