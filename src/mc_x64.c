@@ -1263,6 +1263,11 @@ static bool mc_is_intrinsic_call(const IRInstr *in) {
     if (strcmp(nm, "irq_restore") == 0 && in->arg_count >= 1) return true;
     if (strcmp(nm, "rdmsr") == 0 && in->arg_count >= 1) return true;
     if (strcmp(nm, "wrmsr") == 0 && in->arg_count >= 2) return true;
+    if (strcmp(nm, "swapgs") == 0) return true;
+    if ((strcmp(nm, "sgdt") == 0 || strcmp(nm, "sidt") == 0 ||
+         strcmp(nm, "fxsave") == 0 || strcmp(nm, "fxrstor") == 0 ||
+         strcmp(nm, "wrfsbase") == 0) && in->arg_count >= 1) return true;
+    if (strcmp(nm, "rdfsbase") == 0) return true;
     return false;
 }
 
@@ -2614,6 +2619,48 @@ static bool mc_emit_intrinsic_call(McObject *obj, const IRInstr *in,
         mc_buf_push_u8(b, 0x0F);
         mc_buf_push_u8(b, 0x22);
         mc_buf_push_u8(b, modrm);
+        return true;
+    }
+    if (strcmp(nm, "swapgs") == 0) {
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x01);
+        mc_buf_push_u8(b, 0xF8);
+        return true;
+    }
+    if ((strcmp(nm, "sgdt") == 0 || strcmp(nm, "sidt") == 0) && in->arg_count >= 1) {
+        uint8_t modrm = (nm[1] == 'g') ? 0x00 : 0x08; /* /0 sgdt [rax], /1 sidt [rax] */
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x01);
+        mc_buf_push_u8(b, modrm);
+        return true;
+    }
+    if ((strcmp(nm, "fxsave") == 0 || strcmp(nm, "fxrstor") == 0) && in->arg_count >= 1) {
+        uint8_t modrm = (nm[2] == 's') ? 0x00 : 0x08; /* /0 fxsave [rax], /1 fxrstor [rax] */
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xAE);
+        mc_buf_push_u8(b, modrm);
+        return true;
+    }
+    if (strcmp(nm, "rdfsbase") == 0) {
+        mc_buf_push_u8(b, 0xF3);
+        mc_buf_push_u8(b, 0x48);
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xAE);
+        mc_buf_push_u8(b, 0xC0); /* rdfsbase rax */
+        if (in->dst.kind != OP_NONE) {
+            mc_emit_store_op(obj, &in->dst, X64_RAX, f, fl);
+        }
+        return true;
+    }
+    if (strcmp(nm, "wrfsbase") == 0 && in->arg_count >= 1) {
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        mc_buf_push_u8(b, 0xF3);
+        mc_buf_push_u8(b, 0x48);
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xAE);
+        mc_buf_push_u8(b, 0xD0); /* wrfsbase rax */
         return true;
     }
     return false;

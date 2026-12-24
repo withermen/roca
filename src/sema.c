@@ -1216,6 +1216,13 @@ static void register_builtins(SemaContext *ctx) {
     register_builtin_fn(ctx, "irq_restore", t_void, 1, t_u64);
     register_builtin_fn(ctx, "rdmsr",       t_u64,  1, t_u32);
     register_builtin_fn(ctx, "wrmsr",       t_void, 2, t_u32, t_u64);
+    register_builtin_fn(ctx, "swapgs",      t_void, 0);
+    register_builtin_fn(ctx, "sgdt",        t_void, 1, t_u64);
+    register_builtin_fn(ctx, "sidt",        t_void, 1, t_u64);
+    register_builtin_fn(ctx, "fxsave",      t_void, 1, t_u64);
+    register_builtin_fn(ctx, "fxrstor",     t_void, 1, t_u64);
+    register_builtin_fn(ctx, "rdfsbase",    t_u64,  0);
+    register_builtin_fn(ctx, "wrfsbase",    t_void, 1, t_u64);
 }
 
 void sema_init(SemaContext *ctx) {
