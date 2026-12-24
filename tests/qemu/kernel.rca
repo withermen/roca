@@ -1,5 +1,6 @@
-// Bare-Metal x86_64 Kernel - Tamamen Roca ile yazilmis QEMU boot testi
+// Bare-Metal x86_64 Kernel - Kapsamli QEMU Boot & Entegrasyon Testi
 import std.core.spinlock
+import rocaui
 
 const COM1: u16 = 0x3F8 as u16
 
@@ -35,27 +36,58 @@ fn serial_init() {
     outb(COM1 + 4, 0x0B)
 }
 
+type OpCallback = fn(u64, u64) -> u64
+
+fn add_cb(a: u64, b: u64) -> u64 {
+    return a + b
+}
+
 mut g_lock: SpinLock
 mut g_counter: u64 = 0
+mut g_fb: [4096]u32 // 64x64 ARGB8888 bare-metal framebuffer
+@align(16)
+mut g_fpu_area: [512]u8
+mut g_desc_buf: [16]u8
 
 @export
 fn roca_kernel_main() -> u64 {
     serial_init()
 
+    // 1. SpinLock + 64-bit Atomik + fn pointer callback
     spin_init(&g_lock)
     spin_lock(&g_lock)
-    atomic_add_u64(&g_counter, 40)
-    atomic_add_u64(&g_counter, 2)
+    let cb: OpCallback = add_cb
+    let total = cb(40, 2)
+    atomic_add_u64(&g_counter, total)
     spin_unlock(&g_lock)
-
     let val = atomic_load_u64(&g_counter)
-    if val == 42 {
+
+    // 2. CPUID + SGDT + SIDT + FXSAVE/FXRSTOR
+    let max_leaf = cpuid_eax(0, 0)
+    sgdt(&g_desc_buf[0] as u64)
+    sidt(&g_desc_buf[0] as u64)
+    fxsave(&g_fpu_area[0] as u64)
+    fxrstor(&g_fpu_area[0] as u64)
+
+    // 3. Bare-metal RocaUI CSS + Flexbox + Bitmap Font cizimi
+    mut c: Canvas
+    canvas_init(&c, &g_fb[0], 64, 64, 64)
+    canvas_clear(&c, 0xFF000000 as u32)
+    mut card: UiNode
+    ui_node_init(&card, 1, "background: #1E222A; border-color: #3B82F6; border-width: 2; border-radius: 6px; width: 60px; height: 40px;")
+    card.x = 2
+    card.y = 2
+    ui_draw_node(&c, &card)
+    canvas_draw_text(&c, 8, 12, "ROCA", 0xFFE6EDF3 as u32, 1)
+    let ui_ok = canvas_get_pixel(&c, 8, 12) == (0xFFE6EDF3 as u32) and canvas_get_pixel(&c, 30, 2) == (0xFF3B82F6 as u32)
+
+    if val == 42 and max_leaf >= 1 and ui_ok {
         serial_puts("ROCA_KERNEL_OK:42\n")
     } else {
         serial_puts("ROCA_KERNEL_FAIL\n")
     }
 
-    // QEMU isa-debug-exit (port 0xF4): 0x10 -> exit code (0x10<<1)|1 = 33
+    // QEMU isa-debug-exit
     outb(0xF4 as u16, 0x10 as u8)
     while true {
         asm { "hlt" }
