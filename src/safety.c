@@ -27,10 +27,19 @@ typedef struct {
 } TrackedVar;
 
 typedef struct {
+    const char *name;
+    uint64_t    frees_param_mask;
+    bool        returns_owned;
+} FnSummary;
+
+typedef struct {
     SemaContext       *sema;
     TrackedVar        *vars;
     size_t             var_count;
     size_t             var_cap;
+    FnSummary         *summaries;
+    size_t             summary_count;
+    size_t             summary_cap;
     int                scope_depth;
     int                error_count;
     int                warning_count;
@@ -202,9 +211,78 @@ static bool is_local_addr_of(SafetyCtx *ctx, const Expr *e, const char **out_nam
 
 static void sf_check_expr(SafetyCtx *ctx, const Expr *e, bool is_deref_target);
 
-static void sf_check_free_call(SafetyCtx *ctx, const Expr *e) {
-    if (e->as.call.arg_count != 1) return;
-    const Expr *arg = unwrap_cast(e->as.call.args[0]);
+static FnSummary *sf_find_summary(const SafetyCtx *ctx, const char *name) {
+    if (!name) return NULL;
+    for (size_t i = 0; i < ctx->summary_count; i++) {
+        if (strcmp(ctx->summaries[i].name, name) == 0) {
+            return &ctx->summaries[i];
+        }
+    }
+    return NULL;
+}
+
+static void sf_collect_stmt_summary(const Decl *fn_decl, const Stmt *s, FnSummary *sum) {
+    if (!s) return;
+    switch (s->kind) {
+        case STMT_BLOCK:
+            for (size_t i = 0; i < s->as.block.count; i++) {
+                sf_collect_stmt_summary(fn_decl, s->as.block.stmts[i], sum);
+            }
+            break;
+        case STMT_EXPR: {
+            const Expr *e = s->as.expr_stmt.expr;
+            if (e && e->kind == EXPR_CALL && e->as.call.callee &&
+                e->as.call.callee->kind == EXPR_IDENT &&
+                is_free_fn_name(e->as.call.callee->as.ident.name) &&
+                e->as.call.arg_count == 1) {
+                const Expr *arg = unwrap_cast(e->as.call.args[0]);
+                if (arg && arg->kind == EXPR_IDENT) {
+                    for (size_t p = 0; p < fn_decl->as.fn.param_count && p < 64; p++) {
+                        if (strcmp(fn_decl->as.fn.params[p].name, arg->as.ident.name) == 0) {
+                            sum->frees_param_mask |= (1ULL << p);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case STMT_DEFER:
+            sf_collect_stmt_summary(fn_decl, s->as.defer_stmt.stmt, sum);
+            break;
+        case STMT_RETURN: {
+            const Expr *rv = unwrap_cast(s->as.ret.value);
+            if (rv && rv->kind == EXPR_CALL && rv->as.call.callee &&
+                rv->as.call.callee->kind == EXPR_IDENT &&
+                is_alloc_fn_name(rv->as.call.callee->as.ident.name)) {
+                sum->returns_owned = true;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static void sf_build_summaries(SafetyCtx *ctx, const Program *prog) {
+    for (size_t i = 0; i < prog->count; i++) {
+        const Decl *d = prog->decls[i];
+        if (!d || d->kind != DECL_FN || d->as.fn.is_extern || !d->as.fn.body) continue;
+        if (ctx->summary_count == ctx->summary_cap) {
+            size_t ncap = ctx->summary_cap ? ctx->summary_cap * 2 : 32;
+            FnSummary *ns = (FnSummary *)realloc(ctx->summaries, ncap * sizeof(FnSummary));
+            if (!ns) return;
+            ctx->summaries = ns;
+            ctx->summary_cap = ncap;
+        }
+        FnSummary *sum = &ctx->summaries[ctx->summary_count++];
+        memset(sum, 0, sizeof(*sum));
+        sum->name = d->as.fn.name;
+        sf_collect_stmt_summary(d, d->as.fn.body, sum);
+    }
+}
+
+static void sf_check_free_arg(SafetyCtx *ctx, int line, int col, const Expr *raw_arg) {
+    const Expr *arg = unwrap_cast(raw_arg);
     if (!arg || arg->kind != EXPR_IDENT) return;
     TrackedVar *v = sf_find_var(ctx, arg->as.ident.name);
     if (!v) return;
@@ -215,13 +293,18 @@ static void sf_check_free_call(SafetyCtx *ctx, const Expr *e) {
     }
 
     if (v->state == STATE_FREED) {
-        sf_error(ctx, e->line, e->col,
+        sf_error(ctx, line, col,
                  "Cift serbest birakma (double-free): '%s' daha once satir %d'de serbest birakildi.",
                  v->name, v->free_line);
         return;
     }
     v->state = STATE_FREED;
-    v->free_line = e->line;
+    v->free_line = line;
+}
+
+static void sf_check_free_call(SafetyCtx *ctx, const Expr *e) {
+    if (e->as.call.arg_count != 1) return;
+    sf_check_free_arg(ctx, e->line, e->col, e->as.call.args[0]);
 }
 
 static void sf_check_expr(SafetyCtx *ctx, const Expr *e, bool is_deref_target) {
@@ -302,6 +385,16 @@ static void sf_check_expr(SafetyCtx *ctx, const Expr *e, bool is_deref_target) {
             sf_check_expr(ctx, callee, false);
             for (size_t i = 0; i < e->as.call.arg_count; i++) {
                 sf_check_expr(ctx, e->as.call.args[i], false);
+            }
+            if (fname) {
+                FnSummary *sum = sf_find_summary(ctx, fname);
+                if (sum && sum->frees_param_mask != 0) {
+                    for (size_t i = 0; i < e->as.call.arg_count && i < 64; i++) {
+                        if (sum->frees_param_mask & (1ULL << i)) {
+                            sf_check_free_arg(ctx, e->line, e->col, e->as.call.args[i]);
+                        }
+                    }
+                }
             }
             break;
         }
@@ -649,6 +742,7 @@ bool safety_analyze(const Program *prog, SemaContext *sema, SafetyReport *out_re
     SafetyCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.sema = sema;
+    sf_build_summaries(&ctx, prog);
 
     for (size_t i = 0; i < prog->count; i++) {
         const Decl *d = prog->decls[i];
@@ -669,5 +763,6 @@ bool safety_analyze(const Program *prog, SemaContext *sema, SafetyReport *out_re
     }
 
     free(ctx.vars);
+    free(ctx.summaries);
     return !ctx.had_error;
 }
