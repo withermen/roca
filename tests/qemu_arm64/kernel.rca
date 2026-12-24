@@ -1,0 +1,57 @@
+// Bare-Metal AArch64 Kernel - QEMU virt PL011 UART Boot Testi
+import rocaui
+
+const UART0_BASE: u64 = 0x09000000
+
+fn uart_putc(ch: u8) {
+    let dr = UART0_BASE as *volatile u32
+    *dr = ch as u32
+}
+
+fn uart_puts(s: *u8) {
+    mut i: u64 = 0
+    while true {
+        let p = (s as u64 + i) as *u8
+        let ch = *p
+        if ch == 0 { break }
+        uart_putc(ch)
+        i += 1
+    }
+}
+
+type OpCallback = fn(u64, u64) -> u64
+
+fn add_cb(a: u64, b: u64) -> u64 {
+    return a + b
+}
+
+mut g_fb: [4096]u32 // 64x64 ARGB8888 bare-metal framebuffer
+
+@export
+fn roca_arm64_main() -> u64 {
+    let cb: OpCallback = add_cb
+    let val = cb(40, 2)
+
+    mut c: Canvas
+    canvas_init(&c, &g_fb[0], 64, 64, 64)
+    canvas_clear(&c, 0xFF000000 as u32)
+
+    mut card: UiNode
+    ui_node_init(&card, 1, "background: #1E222A; border-color: #3B82F6; border-width: 2; border-radius: 6px; width: 60px; height: 40px;")
+    card.x = 2
+    card.y = 2
+    ui_draw_node(&c, &card)
+    canvas_draw_text(&c, 8, 12, "ROCA", 0xFFE6EDF3 as u32, 1)
+
+    let ui_ok = canvas_get_pixel(&c, 8, 12) == (0xFFE6EDF3 as u32) and canvas_get_pixel(&c, 30, 2) == (0xFF3B82F6 as u32)
+    if val == 42 and ui_ok {
+        uart_puts("ROCA_ARM64_OK:42\n")
+    } else {
+        uart_puts("ROCA_ARM64_FAIL\n")
+    }
+
+    while true {
+        asm { "wfi" }
+    }
+    return 0
+}

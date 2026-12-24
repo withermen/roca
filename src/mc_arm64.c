@@ -526,8 +526,18 @@ static bool a64_emit_asm_mnemonic(McBuf *b, const char *s) {
 
     if (strcmp(cmd, "nop") == 0) {
         emit_nop(b);
-    } else if (strcmp(cmd, "yield") == 0) {
+    } else if (strcmp(cmd, "yield") == 0 || strcmp(cmd, "pause") == 0) {
         emit_insn(b, 0xD503203Fu);
+    } else if (strcmp(cmd, "clrex") == 0) {
+        emit_insn(b, 0xD5033F5Fu);
+    } else if (strcmp(cmd, "dmb ishst") == 0) {
+        emit_insn(b, 0xD5033ABFu);
+    } else if (strcmp(cmd, "dsb ishst") == 0) {
+        emit_insn(b, 0xD5033A9Fu);
+    } else if (strcmp(cmd, "tlbi vmalle1") == 0) {
+        emit_insn(b, 0xD508871Fu);
+    } else if (strcmp(cmd, "tlbi alle1") == 0) {
+        emit_insn(b, 0xD50C871Fu);
     } else if (strcmp(cmd, "wfe") == 0) {
         emit_insn(b, 0xD503205Fu);
     } else if (strcmp(cmd, "wfi") == 0) {
