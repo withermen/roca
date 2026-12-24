@@ -421,18 +421,18 @@ static void opt_dce(IRFunc *f) {
             const IRInstr *in = &f->instrs[i];
             if (in->dead) continue;
 
-            if (in->src1.kind == OP_TEMP && in->src1.as.temp_id < num_temps) {
+            if (in->src1.kind == OP_TEMP && in->src1.as.temp_id >= 0 && in->src1.as.temp_id < num_temps) {
                 uses[in->src1.as.temp_id]++;
             }
-            if (in->src2.kind == OP_TEMP && in->src2.as.temp_id < num_temps) {
+            if (in->src2.kind == OP_TEMP && in->src2.as.temp_id >= 0 && in->src2.as.temp_id < num_temps) {
                 uses[in->src2.as.temp_id]++;
             }
-            if (in->op == IR_STORE && in->dst.kind == OP_TEMP && in->dst.as.temp_id < num_temps) {
+            if (in->op == IR_STORE && in->dst.kind == OP_TEMP && in->dst.as.temp_id >= 0 && in->dst.as.temp_id < num_temps) {
                 uses[in->dst.as.temp_id]++;
             }
             if (in->args) {
                 for (size_t k = 0; k < in->arg_count; k++) {
-                    if (in->args[k].kind == OP_TEMP && in->args[k].as.temp_id < num_temps) {
+                    if (in->args[k].kind == OP_TEMP && in->args[k].as.temp_id >= 0 && in->args[k].as.temp_id < num_temps) {
                         uses[in->args[k].as.temp_id]++;
                     }
                 }
@@ -449,7 +449,7 @@ static void opt_dce(IRFunc *f) {
                 continue;
             }
 
-            if (in->dst.kind == OP_TEMP && in->dst.as.temp_id < num_temps) {
+            if (in->dst.kind == OP_TEMP && in->dst.as.temp_id >= 0 && in->dst.as.temp_id < num_temps) {
                 if (uses[in->dst.as.temp_id] == 0) {
                     in->dead = true;
                     changed = true;
@@ -635,7 +635,14 @@ static bool inline_into_func(IRModule *mod, IRFunc *caller) {
         IRFunc *callee = find_func_by_name(mod, in->call_name);
         if (!callee || callee == caller ||
             in->arg_count != callee->param_count ||
-            !is_inlinable_func(callee)) {
+            !is_inlinable_func(callee) ||
+            out_count > 4096 ||
+            caller->next_temp_id > 8192 ||
+            callee->next_temp_id < 0 ||
+            callee->next_temp_id > 1024 ||
+            caller->next_label_id > 8192 ||
+            callee->next_label_id < 0 ||
+            callee->next_label_id > 1024) {
             push_instr(&out, &out_count, &out_cap, *in);
             continue;
         }
@@ -1227,6 +1234,7 @@ static void opt_unroll_loops(IRFunc *f) {
             }
         }
         if (external_entry) continue;
+        if (f->next_temp_id > 1024 || f->next_label_id > 1024) return;
 
         /* Baslik karsilastirmasi ve cikis dallanmasi */
         size_t cmp_idx = next_live_instr(f, hdr);
@@ -1673,7 +1681,8 @@ static void opt_inline_self_once(IRModule *mod) {
             }
         }
 
-        if (has_asm || live_count > 56 || self_calls == 0 || self_calls > 4) {
+        if (has_asm || live_count > 56 || self_calls == 0 || self_calls > 4 ||
+            f->next_temp_id > 2048 || f->next_label_id > 2048) {
             continue;
         }
         if (first_self_idx >= f->instr_count ||

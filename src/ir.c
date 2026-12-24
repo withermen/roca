@@ -707,6 +707,56 @@ static void lower_block(IRBuilder *b, const Stmt *blk, bool new_scope) {
     if (new_scope) pop_local_scope(b);
 }
 
+static bool is_struct_lvalue_expr(const Expr *e) {
+    if (!e) return false;
+    if (e->kind == EXPR_IDENT || e->kind == EXPR_FIELD || e->kind == EXPR_INDEX) return true;
+    if (e->kind == EXPR_UNARY && e->as.unary.op == UN_DEREF) return true;
+    return false;
+}
+
+static void emit_struct_copy(IRBuilder *b, IROperand dst_addr, IROperand src_addr, size_t size) {
+    size_t off = 0;
+    while (off + 8 <= size) {
+        IROperand sa = op_temp(new_temp(b), IR_PTR);
+        IROperand da = op_temp(new_temp(b), IR_PTR);
+        IROperand v  = op_temp(new_temp(b), IR_U64);
+        emit_instr(b, IR_GEP, IR_PTR, sa, op_clone(&src_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_LOAD, IR_U64, v, sa, op_none());
+        emit_instr(b, IR_GEP, IR_PTR, da, op_clone(&dst_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_STORE, IR_U64, da, v, op_none());
+        off += 8;
+    }
+    if (off + 4 <= size) {
+        IROperand sa = op_temp(new_temp(b), IR_PTR);
+        IROperand da = op_temp(new_temp(b), IR_PTR);
+        IROperand v  = op_temp(new_temp(b), IR_U32);
+        emit_instr(b, IR_GEP, IR_PTR, sa, op_clone(&src_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_LOAD, IR_U32, v, sa, op_none());
+        emit_instr(b, IR_GEP, IR_PTR, da, op_clone(&dst_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_STORE, IR_U32, da, v, op_none());
+        off += 4;
+    }
+    if (off + 2 <= size) {
+        IROperand sa = op_temp(new_temp(b), IR_PTR);
+        IROperand da = op_temp(new_temp(b), IR_PTR);
+        IROperand v  = op_temp(new_temp(b), IR_U16);
+        emit_instr(b, IR_GEP, IR_PTR, sa, op_clone(&src_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_LOAD, IR_U16, v, sa, op_none());
+        emit_instr(b, IR_GEP, IR_PTR, da, op_clone(&dst_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_STORE, IR_U16, da, v, op_none());
+        off += 2;
+    }
+    if (off < size) {
+        IROperand sa = op_temp(new_temp(b), IR_PTR);
+        IROperand da = op_temp(new_temp(b), IR_PTR);
+        IROperand v  = op_temp(new_temp(b), IR_U8);
+        emit_instr(b, IR_GEP, IR_PTR, sa, op_clone(&src_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_LOAD, IR_U8, v, sa, op_none());
+        emit_instr(b, IR_GEP, IR_PTR, da, op_clone(&dst_addr), op_imm_int((int64_t)off, IR_U64));
+        emit_instr(b, IR_STORE, IR_U8, da, v, op_none());
+    }
+}
+
 static void lower_stmt(IRBuilder *b, const Stmt *s) {
     if (!s) return;
     if (s->line > 0) b->current_line = s->line;
@@ -758,14 +808,32 @@ static void lower_stmt(IRBuilder *b, const Stmt *s) {
 
             int loc_id = alloc_local_slot(b, s->as.let.name, lt);
             if (s->as.let.init) {
-                IROperand val = lower_expr(b, s->as.let.init);
-                emit_instr(b, IR_MOV, irt, op_local(loc_id, irt), val, op_none());
+                if (lt && lt->kind == STYPE_STRUCT && lt->size > 8 &&
+                    is_struct_lvalue_expr(s->as.let.init)) {
+                    IROperand dst_addr = op_temp(new_temp(b), IR_PTR);
+                    emit_instr(b, IR_ADDR_OF, IR_PTR, dst_addr,
+                               op_local(loc_id, IR_PTR), op_none());
+                    IROperand src_addr = lower_lvalue_addr(b, s->as.let.init, NULL, NULL);
+                    emit_struct_copy(b, dst_addr, src_addr, lt->size);
+                } else {
+                    IROperand val = lower_expr(b, s->as.let.init);
+                    emit_instr(b, IR_MOV, irt, op_local(loc_id, irt), val, op_none());
+                }
             }
             break;
         }
 
         case STMT_ASSIGN: {
             Expr *target = s->as.assign.target;
+            SemaType *rhs_t = sema_get_expr_type(b->sema, s->as.assign.value);
+            if (s->as.assign.op == ASSIGN_EQ && rhs_t && rhs_t->kind == STYPE_STRUCT &&
+                rhs_t->size > 8 && is_struct_lvalue_expr(target) &&
+                is_struct_lvalue_expr(s->as.assign.value)) {
+                IROperand dst_addr = lower_lvalue_addr(b, target, NULL, NULL);
+                IROperand src_addr = lower_lvalue_addr(b, s->as.assign.value, NULL, NULL);
+                emit_struct_copy(b, dst_addr, src_addr, rhs_t->size);
+                break;
+            }
             IROperand rhs = lower_expr(b, s->as.assign.value);
 
             if (target->kind == EXPR_IDENT) {
