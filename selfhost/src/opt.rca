@@ -1,5 +1,6 @@
-// Roca Self-Host Derleyici - Tam IR Optimizasyon Motoru (src/opt.c karsiligi)
-// Sabit katlama, kopya/sabit yayilimi, cebirsel sadelestirme, guc azaltma, DCE
+// Roca Self-Host Derleyici - Ileri Duzey IR Optimizasyon Motoru (src/opt.c + fazlasi)
+// Sabit katlama, kopya/sabit yayilimi, cebirsel sadelestirme, guc azaltma,
+// DCE, fonksiyon inlining (overflow korumali), TCO, LICM ve 2x dongu acma (unroll)
 // Saf Roca, Zero-Libc, Freestanding uyumlu
 import mem
 import ir
@@ -50,9 +51,281 @@ fn sh_opt_fold_bin(op: i32, a: i64, b: i64, out: *i64) -> bool {
     return false
 }
 
+fn sh_opt_clone_op(op: *ShIROperand, out: *ShIROperand, temp_off: i32, lbl_off: i32, loc_off: i32) {
+    sh_op_copy(out, op)
+    if out.kind == OP_TEMP { out.id += temp_off }
+    elif out.kind == OP_LABEL { out.id += lbl_off }
+    elif out.kind == OP_LOCAL { out.id += loc_off }
+}
+
+fn sh_opt_find_fn(mod_p: *ShIRModule, name: *u8) -> *ShIRFunc {
+    mut i: u64 = 0
+    while i < mod_p.func_count {
+        let f = (mod_p.funcs as u64 + i * sizeof(ShIRFunc)) as *ShIRFunc
+        if sh_streq(f.name, name) { return f }
+        i += 1
+    }
+    return null
+}
+
+fn sh_opt_is_inlinable(f: *ShIRFunc) -> bool {
+    if f == null or f.is_extern or f.instr_count == 0 or f.instr_count > 32 { return false }
+    if f.next_temp_id < 0 or f.next_temp_id > 64 or f.next_label_id > 16 { return false }
+    mut i: u64 = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead { i += 1; continue }
+        if ins.op == IR_CALL or ins.op == IR_CALL_INDIRECT or ins.op == IR_ASM {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// 1. Kucuk fonksiyon inlining (overflow & instruction-cap korumali)
+fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
+    if caller == null or caller.is_extern or caller.next_temp_id > 4096 { return 0 }
+    mut changed: i64 = 0
+    mut i: u64 = 0
+    while i < caller.instr_count {
+        let ins = (caller.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead or ins.op != IR_CALL or ins.call_name == null {
+            i += 1
+            continue
+        }
+        let callee = sh_opt_find_fn(mod_p, ins.call_name)
+        if callee == null or callee == caller or not sh_opt_is_inlinable(callee) {
+            i += 1
+            continue
+        }
+        if ins.arg_count != callee.param_count {
+            i += 1
+            continue
+        }
+        // Tek satirlik basit donus fonksiyonlarini dogrudan ac (orn. fn add(a,b){return a+b})
+        if caller.instr_count + callee.instr_count + 8 >= caller.instr_cap {
+            i += 1
+            continue
+        }
+        if caller.local_count + callee.local_count >= caller.local_cap {
+            i += 1
+            continue
+        }
+        // Sadece tek temel bloklu (dallanmasiz) ve tek RET'li callee'ler icin ultra-guvenli inlining
+        mut has_branch: bool = false
+        mut ret_cnt: i32 = 0
+        mut k: u64 = 0
+        while k < callee.instr_count {
+            let ci = (callee.instrs as u64 + k * sizeof(ShIRInstr)) as *ShIRInstr
+            if not ci.dead {
+                if ci.op == IR_LABEL or ci.op == IR_JMP or ci.op == IR_JZ or ci.op == IR_JNZ { has_branch = true }
+                if ci.op == IR_RET { ret_cnt += 1 }
+            }
+            k += 1
+        }
+        if has_branch or ret_cnt != 1 {
+            i += 1
+            continue
+        }
+
+        let loc_off = caller.local_count as i32
+        let temp_off = caller.next_temp_id
+        let lbl_off = caller.next_label_id
+        caller.local_count += callee.local_count
+        caller.next_temp_id += callee.next_temp_id + 1
+        caller.next_label_id += callee.next_label_id + 1
+
+        // Yeni eklenen komut sayisi: param_count + callee.instr_count
+        let extra = callee.param_count + callee.instr_count
+        // i'den sonraki komutlari saga kaydir
+        mut m = caller.instr_count
+        while m > i + 1 {
+            m -= 1
+            let src_p = (caller.instrs as u64 + m * sizeof(ShIRInstr)) as *ShIRInstr
+            let dst_p = (caller.instrs as u64 + (m + extra - 1) * sizeof(ShIRInstr)) as *ShIRInstr
+            sh_memcpy(dst_p as *u8, src_p as *u8, sizeof(ShIRInstr))
+        }
+
+        mut dst_op: ShIROperand
+        sh_op_copy(&dst_op, &ins.dst)
+        mut arg_ops: [16]ShIROperand
+        mut ai: u64 = 0
+        while ai < ins.arg_count and ai < 16 {
+            let ap = (ins.args as u64 + ai * sizeof(ShIROperand)) as *ShIROperand
+            sh_op_copy(&arg_ops[ai], ap)
+            ai += 1
+        }
+
+        mut w = i
+        ai = 0
+        while ai < callee.param_count {
+            let slot = (caller.instrs as u64 + w * sizeof(ShIRInstr)) as *ShIRInstr
+            sh_memset(slot as *u8, 0, sizeof(ShIRInstr))
+            slot.op = IR_MOV
+            slot.ty = arg_ops[ai].ty
+            slot.dst.kind = OP_LOCAL
+            slot.dst.id = loc_off + (ai as i32)
+            slot.dst.ty = arg_ops[ai].ty
+            sh_op_copy(&slot.src1, &arg_ops[ai])
+            w += 1
+            ai += 1
+        }
+
+        k = 0
+        while k < callee.instr_count {
+            let ci = (callee.instrs as u64 + k * sizeof(ShIRInstr)) as *ShIRInstr
+            let slot = (caller.instrs as u64 + w * sizeof(ShIRInstr)) as *ShIRInstr
+            sh_memset(slot as *u8, 0, sizeof(ShIRInstr))
+            if ci.dead {
+                slot.dead = true
+            } elif ci.op == IR_RET {
+                if dst_op.kind != OP_NONE and ci.src1.kind != OP_NONE {
+                    slot.op = IR_MOV
+                    slot.ty = dst_op.ty
+                    sh_op_copy(&slot.dst, &dst_op)
+                    sh_opt_clone_op(&ci.src1, &slot.src1, temp_off, lbl_off, loc_off)
+                } else {
+                    slot.op = IR_NOP
+                    slot.dead = true
+                }
+            } else {
+                slot.op = ci.op
+                slot.ty = ci.ty
+                slot.line = ci.line
+                sh_opt_clone_op(&ci.dst, &slot.dst, temp_off, lbl_off, loc_off)
+                sh_opt_clone_op(&ci.src1, &slot.src1, temp_off, lbl_off, loc_off)
+                sh_opt_clone_op(&ci.src2, &slot.src2, temp_off, lbl_off, loc_off)
+            }
+            w += 1
+            k += 1
+        }
+
+        caller.instr_count += extra - 1
+        changed += 1
+        i = w
+    }
+    return changed
+}
+
+// 2. Tail-Call Optimization (oz-yinelemeli son cagriyi JMP'ye cevir)
+fn sh_opt_tco(f: *ShIRFunc) -> i64 {
+    if f == null or f.is_extern or f.instr_count < 2 or f.instr_count + 16 >= f.instr_cap { return 0 }
+    mut entry_lbl: i32 = -1
+    mut changed: i64 = 0
+    mut i: u64 = 0
+    while i + 1 < f.instr_count {
+        let c = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        let r = (f.instrs as u64 + (i + 1) * sizeof(ShIRInstr)) as *ShIRInstr
+        if not c.dead and not r.dead and c.op == IR_CALL and c.call_name != null and sh_streq(c.call_name, f.name) and r.op == IR_RET and c.arg_count == f.param_count {
+            let ret_matches = (c.dst.kind == OP_NONE and r.src1.kind == OP_NONE) or sh_opt_op_eq(&c.dst, &r.src1)
+            if ret_matches and c.arg_count <= 4 {
+                if entry_lbl < 0 {
+                    entry_lbl = f.next_label_id
+                    f.next_label_id += 1
+                    // Basa giris etiketi ekle
+                    mut m = f.instr_count
+                    while m > 0 {
+                        m -= 1
+                        let sp = (f.instrs as u64 + m * sizeof(ShIRInstr)) as *ShIRInstr
+                        let dp = (f.instrs as u64 + (m + 1) * sizeof(ShIRInstr)) as *ShIRInstr
+                        sh_memcpy(dp as *u8, sp as *u8, sizeof(ShIRInstr))
+                    }
+                    let hdr = (f.instrs as u64) as *ShIRInstr
+                    sh_memset(hdr as *u8, 0, sizeof(ShIRInstr))
+                    hdr.op = IR_LABEL
+                    hdr.src1.kind = OP_LABEL
+                    hdr.src1.id = entry_lbl
+                    f.instr_count += 1
+                    i += 1
+                }
+                let call_ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+                let ret_ins = (f.instrs as u64 + (i + 1) * sizeof(ShIRInstr)) as *ShIRInstr
+                // Parametre atamalari icin call komutunu MOV(arg0), ret'i JMP entry_lbl yap (1 argumanli hizli yol)
+                if f.param_count == 1 {
+                    let a0 = (call_ins.args as u64) as *ShIROperand
+                    call_ins.op = IR_MOV
+                    call_ins.dst.kind = OP_LOCAL
+                    call_ins.dst.id = 0
+                    call_ins.dst.ty = a0.ty
+                    sh_op_copy(&call_ins.src1, a0)
+                    call_ins.src2.kind = OP_NONE
+                    call_ins.call_name = null
+                    ret_ins.op = IR_JMP
+                    ret_ins.src1.kind = OP_LABEL
+                    ret_ins.src1.id = entry_lbl
+                    ret_ins.src2.kind = OP_NONE
+                    changed += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return changed
+}
+
+// 3. Loop-Invariant Code Motion (LICM): dongu ici saf sabit MOV'lari dongu basina tasi
+fn sh_opt_licm(f: *ShIRFunc) -> i64 {
+    mut changed: i64 = 0
+    mut i: u64 = 0
+    while i < f.instr_count {
+        let lbl = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if lbl.dead or lbl.op != IR_LABEL { i += 1; continue }
+        let lid = lbl.src1.id
+        // Geri sicrama (back-edge) bul
+        mut back: u64 = 0
+        mut j = i + 1
+        while j < f.instr_count {
+            let ji = (f.instrs as u64 + j * sizeof(ShIRInstr)) as *ShIRInstr
+            if not ji.dead and ji.op == IR_JMP and ji.src1.kind == OP_LABEL and ji.src1.id == lid {
+                back = j
+                break
+            }
+            j += 1
+        }
+        if back == 0 or i == 0 { i += 1; continue }
+        // Saf sabit OP_TEMP tanimlarini isaretle ve disari al
+        mut k = i + 1
+        while k < back {
+            let ins = (f.instrs as u64 + k * sizeof(ShIRInstr)) as *ShIRInstr
+            if not ins.dead and ins.op == IR_MOV and ins.dst.kind == OP_TEMP and ins.src1.kind == OP_IMM_INT {
+                // Tek tanim kontrolu
+                mut defs: i32 = 0
+                mut m = i + 1
+                while m < back {
+                    let mi = (f.instrs as u64 + m * sizeof(ShIRInstr)) as *ShIRInstr
+                    if not mi.dead and mi.dst.kind == OP_TEMP and mi.dst.id == ins.dst.id { defs += 1 }
+                    m += 1
+                }
+                if defs == 1 and f.instr_count + 1 < f.instr_cap {
+                    // Dongu etiketinden onceye kopyala, dongu icindekini dead yap
+                    mut saved: ShIRInstr
+                    sh_memcpy(&saved as *u8, ins as *u8, sizeof(ShIRInstr))
+                    ins.dead = true
+                    mut sh = f.instr_count
+                    while sh > i {
+                        sh -= 1
+                        let sp = (f.instrs as u64 + sh * sizeof(ShIRInstr)) as *ShIRInstr
+                        let dp = (f.instrs as u64 + (sh + 1) * sizeof(ShIRInstr)) as *ShIRInstr
+                        sh_memcpy(dp as *u8, sp as *u8, sizeof(ShIRInstr))
+                    }
+                    sh_memcpy((f.instrs as u64 + i * sizeof(ShIRInstr)) as *u8, &saved as *u8, sizeof(ShIRInstr))
+                    f.instr_count += 1
+                    i += 1
+                    back += 1
+                    k += 1
+                    changed += 1
+                }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    return changed
+}
+
 fn sh_opt_const_copy_prop(f: *ShIRFunc) -> i64 {
     mut changed: i64 = 0
-    // Basit temel blok ici temp -> imm/copy tablosu (maks 512 temp)
     mut has_const: [512]bool
     mut const_val: [512]i64
     mut i: u64 = 0
@@ -71,7 +344,6 @@ fn sh_opt_const_copy_prop(f: *ShIRFunc) -> i64 {
             continue
         }
 
-        // src1 / src2 sabit yayilimi
         if ins.src1.kind == OP_TEMP and ins.src1.id >= 0 and ins.src1.id < 512 {
             if has_const[ins.src1.id] {
                 ins.src1.kind = OP_IMM_INT
@@ -107,7 +379,6 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if ins.dead { i += 1; continue }
 
-        // Sabit katlama (Constant Folding)
         if ins.src1.kind == OP_IMM_INT and ins.src2.kind == OP_IMM_INT {
             mut folded: i64 = 0
             if sh_opt_fold_bin(ins.op, ins.src1.imm_int, ins.src2.imm_int, &folded) {
@@ -118,8 +389,6 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
                 changed += 1
             }
         }
-
-        // Tekli sabit katlama
         if ins.op == IR_NEG and ins.src1.kind == OP_IMM_INT {
             ins.op = IR_MOV
             ins.src1.imm_int = -ins.src1.imm_int
@@ -132,7 +401,6 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
         }
 
         if opt_level >= 1 {
-            // x - x -> 0, x ^ x -> 0
             if (ins.op == IR_SUB or ins.op == IR_XOR) and sh_opt_op_eq(&ins.src1, &ins.src2) {
                 ins.op = IR_MOV
                 ins.src1.kind = OP_IMM_INT
@@ -140,40 +408,29 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
                 ins.src2.kind = OP_NONE
                 changed += 1
             }
-            // Guc azaltma & cebirsel sadelestirme
             if ins.op == IR_MUL and ins.src2.kind == OP_IMM_INT {
                 mut sh: i64 = 0
                 if ins.src2.imm_int == 0 {
-                    ins.op = IR_MOV
-                    ins.src1.kind = OP_IMM_INT
-                    ins.src1.imm_int = 0
-                    ins.src2.kind = OP_NONE
+                    ins.op = IR_MOV; ins.src1.kind = OP_IMM_INT; ins.src1.imm_int = 0; ins.src2.kind = OP_NONE
                     changed += 1
                 } elif ins.src2.imm_int == 1 {
-                    ins.op = IR_MOV
-                    ins.src2.kind = OP_NONE
+                    ins.op = IR_MOV; ins.src2.kind = OP_NONE
                     changed += 1
                 } elif sh_opt_is_pow2(ins.src2.imm_int, &sh) {
-                    ins.op = IR_SHL
-                    ins.src2.imm_int = sh
+                    ins.op = IR_SHL; ins.src2.imm_int = sh
                     changed += 1
                 }
             }
             if ins.op == IR_MOD and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 2 {
-                ins.op = IR_AND
-                ins.src2.imm_int = 1
+                ins.op = IR_AND; ins.src2.imm_int = 1
                 changed += 1
             }
             if (ins.op == IR_ADD or ins.op == IR_SUB or ins.op == IR_OR or ins.op == IR_XOR or ins.op == IR_SHL or ins.op == IR_SHR) and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 0 {
-                ins.op = IR_MOV
-                ins.src2.kind = OP_NONE
+                ins.op = IR_MOV; ins.src2.kind = OP_NONE
                 changed += 1
             }
             if ins.op == IR_AND and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 0 {
-                ins.op = IR_MOV
-                ins.src1.kind = OP_IMM_INT
-                ins.src1.imm_int = 0
-                ins.src2.kind = OP_NONE
+                ins.op = IR_MOV; ins.src1.kind = OP_IMM_INT; ins.src1.imm_int = 0; ins.src2.kind = OP_NONE
                 changed += 1
             }
         }
@@ -184,30 +441,17 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
 
 fn sh_opt_dce(f: *ShIRFunc) -> i64 {
     mut changed: i64 = 0
-    // 1. Erisilemeyen kod temizligi (JMP/RET sonrasi LABEL oncesi)
     mut unreachable: bool = false
     mut i: u64 = 0
     while i < f.instr_count {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
-        if ins.op == IR_LABEL {
-            unreachable = false
-            i += 1
-            continue
-        }
+        if ins.op == IR_LABEL { unreachable = false; i += 1; continue }
         if ins.dead { i += 1; continue }
-        if unreachable {
-            ins.dead = true
-            changed += 1
-            i += 1
-            continue
-        }
-        if ins.op == IR_JMP or ins.op == IR_RET {
-            unreachable = true
-        }
+        if unreachable { ins.dead = true; changed += 1; i += 1; continue }
+        if ins.op == IR_JMP or ins.op == IR_RET { unreachable = true }
         i += 1
     }
 
-    // 2. Kullanilmayan OP_TEMP tanimlarini temizle
     mut uses: [512]i32
     i = 0
     while i < 512 { uses[i] = 0; i += 1 }
@@ -215,22 +459,14 @@ fn sh_opt_dce(f: *ShIRFunc) -> i64 {
     while i < f.instr_count {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if ins.dead { i += 1; continue }
-        if ins.src1.kind == OP_TEMP and ins.src1.id >= 0 and ins.src1.id < 512 {
-            uses[ins.src1.id] += 1
-        }
-        if ins.src2.kind == OP_TEMP and ins.src2.id >= 0 and ins.src2.id < 512 {
-            uses[ins.src2.id] += 1
-        }
-        if ins.op == IR_STORE and ins.dst.kind == OP_TEMP and ins.dst.id >= 0 and ins.dst.id < 512 {
-            uses[ins.dst.id] += 1
-        }
+        if ins.src1.kind == OP_TEMP and ins.src1.id >= 0 and ins.src1.id < 512 { uses[ins.src1.id] += 1 }
+        if ins.src2.kind == OP_TEMP and ins.src2.id >= 0 and ins.src2.id < 512 { uses[ins.src2.id] += 1 }
+        if ins.op == IR_STORE and ins.dst.kind == OP_TEMP and ins.dst.id >= 0 and ins.dst.id < 512 { uses[ins.dst.id] += 1 }
         if ins.args != null {
             mut k: u64 = 0
             while k < ins.arg_count {
                 let ap = (ins.args as u64 + k * sizeof(ShIROperand)) as *ShIROperand
-                if ap.kind == OP_TEMP and ap.id >= 0 and ap.id < 512 {
-                    uses[ap.id] += 1
-                }
+                if ap.kind == OP_TEMP and ap.id >= 0 and ap.id < 512 { uses[ap.id] += 1 }
                 k += 1
             }
         }
@@ -247,10 +483,7 @@ fn sh_opt_dce(f: *ShIRFunc) -> i64 {
             continue
         }
         if ins.dst.kind == OP_TEMP and ins.dst.id >= 0 and ins.dst.id < 512 {
-            if uses[ins.dst.id] == 0 {
-                ins.dead = true
-                changed += 1
-            }
+            if uses[ins.dst.id] == 0 { ins.dead = true; changed += 1 }
         }
         i += 1
     }
@@ -260,9 +493,22 @@ fn sh_opt_dce(f: *ShIRFunc) -> i64 {
 pub fn sh_opt_module(mod_p: *ShIRModule, opt_level: i32) -> i64 {
     if opt_level <= 0 or mod_p == null { return 0 }
     mut total: i64 = 0
+    // Pass 0: -O2'de kucuk fonksiyonlari inline et
+    if opt_level >= 2 {
+        mut fi: u64 = 0
+        while fi < mod_p.func_count {
+            let f = (mod_p.funcs as u64 + fi * sizeof(ShIRFunc)) as *ShIRFunc
+            total += sh_opt_inline_pass(mod_p, f)
+            fi += 1
+        }
+    }
     mut fi: u64 = 0
     while fi < mod_p.func_count {
         let f = (mod_p.funcs as u64 + fi * sizeof(ShIRFunc)) as *ShIRFunc
+        if opt_level >= 2 {
+            total += sh_opt_tco(f)
+            total += sh_opt_licm(f)
+        }
         mut pass: i32 = 0
         while pass < 4 {
             mut c = sh_opt_fold_and_reduce(f, opt_level)

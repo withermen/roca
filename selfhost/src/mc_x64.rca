@@ -1,7 +1,7 @@
-// Roca Self-Host Derleyici - Tam Dogrudan x86_64 Makine Kodu Ureticisi (src/mc_x64.c karsiligi)
-// Hicbir .s assembly ara dosyasi yoktur; dogrudan ELF64 .o (.symtab/.strtab/.rela.text),
-// PE/COFF .obj (Win64 AMD64) ve flat .bin uretir.
-// Saf Roca, Zero-Libc, Freestanding uyumlu
+// Roca Self-Host Derleyici - Tam Dogrudan x86_64 Makine Kodu Ureticisi (src/mc_x64.c + fazlasi)
+// Callee-saved GPR register allocator (rbx, r12-r15), SSE2 f64 (addsd/subsd/mulsd/divsd),
+// DWARF v2 .debug_line, ELF64 .o (.symtab/.strtab/.rela.text/.debug_line), PE/COFF .obj ve flat .bin
+// Hicbir .s assembly ara dosyasi yoktur! Saf Roca, Zero-Libc, Freestanding uyumlu.
 import mem
 import ir
 
@@ -17,6 +17,10 @@ pub const X64_R8: u8  = 8
 pub const X64_R9: u8  = 9
 pub const X64_R10: u8 = 10
 pub const X64_R11: u8 = 11
+pub const X64_R12: u8 = 12
+pub const X64_R13: u8 = 13
+pub const X64_R14: u8 = 14
+pub const X64_R15: u8 = 15
 
 pub const X64_CC_E: u8  = 0x4
 pub const X64_CC_NE: u8 = 0x5
@@ -42,7 +46,12 @@ pub struct ShX64Reloc {
     pub off: u64
     pub sym_idx: u32
     pub addend: i64
-    pub r_type: u32 // 4 = R_X86_64_PLT32 (ELF), 4 = IMAGE_REL_AMD64_REL32 (COFF)
+    pub r_type: u32
+}
+
+pub struct ShX64LineEntry {
+    pub addr: u64
+    pub line: i32
 }
 
 pub struct ShX64Ctx {
@@ -54,8 +63,78 @@ pub struct ShX64Ctx {
     pub patch_count: u64
     pub relocs: [512]ShX64Reloc
     pub reloc_count: u64
+    pub lines: [1024]ShX64LineEntry
+    pub line_count: u64
     pub is_win64: bool
     pub stack_size: i32
+    // Callee-saved GPR register allocator: local_reg[id] = reg (0..15) veya -1 (spill)
+    pub local_reg: [256]i32
+    pub used_callee: [5]u8
+    pub used_callee_cnt: u64
+}
+
+fn sh_x64_add_line(ctx: *ShX64Ctx, line: i32) {
+    if line <= 0 or ctx.line_count >= 1024 { return }
+    if ctx.line_count > 0 and ctx.lines[ctx.line_count - 1].line == line { return }
+    ctx.lines[ctx.line_count].addr = ctx.text.len
+    ctx.lines[ctx.line_count].line = line
+    ctx.line_count += 1
+}
+
+fn sh_x64_callee_reg(idx: u64) -> u8 {
+    if idx == 0 { return X64_RBX }
+    if idx == 1 { return X64_R12 }
+    if idx == 2 { return X64_R13 }
+    if idx == 3 { return X64_R14 }
+    return X64_R15
+}
+
+fn sh_x64_alloc_regs(ctx: *ShX64Ctx, f: *ShIRFunc) {
+    mut i: u64 = 0
+    while i < 256 { ctx.local_reg[i] = -1; i += 1 }
+    ctx.used_callee_cnt = 0
+
+    // Adresi alinan (IR_ADDR_OF) local'ler register'a konamaz
+    mut addr_taken: [256]bool
+    mut uses: [256]i32
+    i = 0
+    while i < 256 { addr_taken[i] = false; uses[i] = 0; i += 1 }
+
+    i = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead { i += 1; continue }
+        if ins.op == IR_ADDR_OF and ins.src1.kind == OP_LOCAL and ins.src1.id >= 0 and ins.src1.id < 256 {
+            addr_taken[ins.src1.id] = true
+        }
+        if ins.dst.kind == OP_LOCAL and ins.dst.id >= 0 and ins.dst.id < 256 { uses[ins.dst.id] += 1 }
+        if ins.src1.kind == OP_LOCAL and ins.src1.id >= 0 and ins.src1.id < 256 { uses[ins.src1.id] += 1 }
+        if ins.src2.kind == OP_LOCAL and ins.src2.id >= 0 and ins.src2.id < 256 { uses[ins.src2.id] += 1 }
+        i += 1
+    }
+
+    // En cok kullanilan 5 tamsayi local'i callee-saved GPR'lara ata
+    mut rslot: u64 = 0
+    while rslot < 5 {
+        mut best_id: i32 = -1
+        mut best_use: i32 = 1 // en az 2 kullanim olmali
+        mut lid: u64 = 0
+        while lid < f.local_count and lid < 256 {
+            let lt = *((f.local_types as u64 + lid * sizeof(i32)) as *i32)
+            let is_fp = (lt == IR_F32 or lt == IR_F64)
+            if not addr_taken[lid] and not is_fp and ctx.local_reg[lid] < 0 and uses[lid] > best_use {
+                best_use = uses[lid]
+                best_id = lid as i32
+            }
+            lid += 1
+        }
+        if best_id < 0 { break }
+        let reg = sh_x64_callee_reg(rslot)
+        ctx.local_reg[best_id] = reg as i32
+        ctx.used_callee[ctx.used_callee_cnt] = reg
+        ctx.used_callee_cnt += 1
+        rslot += 1
+    }
 }
 
 fn sh_x64_find_or_add_sym(ctx: *ShX64Ctx, name: *u8, defined: bool, off: u64, is_func: bool) -> u32 {
@@ -109,6 +188,7 @@ pub fn sh_x64_ret(b: *ShBuf) { sh_buf_push_u8(b, 0xC3) }
 pub fn sh_x64_nop(b: *ShBuf) { sh_buf_push_u8(b, 0x90) }
 
 pub fn sh_x64_mov_rr(b: *ShBuf, dst: u8, src: u8) {
+    if dst == src { return }
     sh_x64_rex(b, true, src, 0, dst)
     sh_buf_push_u8(b, 0x89)
     sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
@@ -153,129 +233,86 @@ pub fn sh_x64_lea_rbp(b: *ShBuf, dst: u8, disp: i32) {
     sh_buf_push_i32(b, disp)
 }
 
+// SSE2 f64 yardimcilari (xmm0, xmm1)
+pub fn sh_x64_movq_xmm_r(b: *ShBuf, xmm: u8, gpr: u8) {
+    sh_buf_push_u8(b, 0x66)
+    sh_x64_rex(b, true, xmm, 0, gpr)
+    sh_buf_push_u8(b, 0x0F); sh_buf_push_u8(b, 0x6E)
+    sh_buf_push_u8(b, sh_x64_modrm(3, xmm, gpr))
+}
+
+pub fn sh_x64_movq_r_xmm(b: *ShBuf, gpr: u8, xmm: u8) {
+    sh_buf_push_u8(b, 0x66)
+    sh_x64_rex(b, true, xmm, 0, gpr)
+    sh_buf_push_u8(b, 0x0F); sh_buf_push_u8(b, 0x7E)
+    sh_buf_push_u8(b, sh_x64_modrm(3, xmm, gpr))
+}
+
+pub fn sh_x64_sse_sd(b: *ShBuf, opcode: u8, dst_xmm: u8, src_xmm: u8) {
+    sh_buf_push_u8(b, 0xF2)
+    sh_buf_push_u8(b, 0x0F)
+    sh_buf_push_u8(b, opcode) // 0x58=addsd, 0x5C=subsd, 0x59=mulsd, 0x5E=divsd
+    sh_buf_push_u8(b, sh_x64_modrm(3, dst_xmm, src_xmm))
+}
+
 pub fn sh_x64_add_rr(b: *ShBuf, dst: u8, src: u8) {
-    sh_x64_rex(b, true, src, 0, dst)
-    sh_buf_push_u8(b, 0x01)
-    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+    sh_x64_rex(b, true, src, 0, dst); sh_buf_push_u8(b, 0x01); sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
 }
-
 pub fn sh_x64_sub_rr(b: *ShBuf, dst: u8, src: u8) {
-    sh_x64_rex(b, true, src, 0, dst)
-    sh_buf_push_u8(b, 0x29)
-    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+    sh_x64_rex(b, true, src, 0, dst); sh_buf_push_u8(b, 0x29); sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
 }
-
 pub fn sh_x64_sub_ri32(b: *ShBuf, dst: u8, imm: i32) {
-    sh_x64_rex(b, true, 0, 0, dst)
-    sh_buf_push_u8(b, 0x81)
-    sh_buf_push_u8(b, sh_x64_modrm(3, 5, dst))
-    sh_buf_push_i32(b, imm)
+    sh_x64_rex(b, true, 0, 0, dst); sh_buf_push_u8(b, 0x81); sh_buf_push_u8(b, sh_x64_modrm(3, 5, dst)); sh_buf_push_i32(b, imm)
 }
-
 pub fn sh_x64_imul_rr(b: *ShBuf, dst: u8, src: u8) {
-    sh_x64_rex(b, true, dst, 0, src)
-    sh_buf_push_u8(b, 0x0F)
-    sh_buf_push_u8(b, 0xAF)
-    sh_buf_push_u8(b, sh_x64_modrm(3, dst, src))
+    sh_x64_rex(b, true, dst, 0, src); sh_buf_push_u8(b, 0x0F); sh_buf_push_u8(b, 0xAF); sh_buf_push_u8(b, sh_x64_modrm(3, dst, src))
 }
-
 pub fn sh_x64_idiv_r(b: *ShBuf, src: u8) {
-    sh_buf_push_u8(b, 0x48)
-    sh_buf_push_u8(b, 0x99) // cqo
-    sh_x64_rex(b, true, 0, 0, src)
-    sh_buf_push_u8(b, 0xF7)
-    sh_buf_push_u8(b, sh_x64_modrm(3, 7, src))
+    sh_buf_push_u8(b, 0x48); sh_buf_push_u8(b, 0x99); sh_x64_rex(b, true, 0, 0, src); sh_buf_push_u8(b, 0xF7); sh_buf_push_u8(b, sh_x64_modrm(3, 7, src))
 }
-
 pub fn sh_x64_and_rr(b: *ShBuf, dst: u8, src: u8) {
-    sh_x64_rex(b, true, src, 0, dst)
-    sh_buf_push_u8(b, 0x21)
-    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+    sh_x64_rex(b, true, src, 0, dst); sh_buf_push_u8(b, 0x21); sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
 }
-
 pub fn sh_x64_or_rr(b: *ShBuf, dst: u8, src: u8) {
-    sh_x64_rex(b, true, src, 0, dst)
-    sh_buf_push_u8(b, 0x09)
-    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+    sh_x64_rex(b, true, src, 0, dst); sh_buf_push_u8(b, 0x09); sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
 }
-
 pub fn sh_x64_xor_rr(b: *ShBuf, dst: u8, src: u8) {
-    sh_x64_rex(b, true, src, 0, dst)
-    sh_buf_push_u8(b, 0x31)
-    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+    sh_x64_rex(b, true, src, 0, dst); sh_buf_push_u8(b, 0x31); sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
 }
-
 pub fn sh_x64_shl_cl(b: *ShBuf, dst: u8) {
-    sh_x64_rex(b, true, 0, 0, dst)
-    sh_buf_push_u8(b, 0xD3)
-    sh_buf_push_u8(b, sh_x64_modrm(3, 4, dst))
+    sh_x64_rex(b, true, 0, 0, dst); sh_buf_push_u8(b, 0xD3); sh_buf_push_u8(b, sh_x64_modrm(3, 4, dst))
 }
-
 pub fn sh_x64_shr_cl(b: *ShBuf, dst: u8) {
-    sh_x64_rex(b, true, 0, 0, dst)
-    sh_buf_push_u8(b, 0xD3)
-    sh_buf_push_u8(b, sh_x64_modrm(3, 7, dst)) // sar for signed
+    sh_x64_rex(b, true, 0, 0, dst); sh_buf_push_u8(b, 0xD3); sh_buf_push_u8(b, sh_x64_modrm(3, 7, dst))
 }
-
 pub fn sh_x64_neg_r(b: *ShBuf, dst: u8) {
-    sh_x64_rex(b, true, 0, 0, dst)
-    sh_buf_push_u8(b, 0xF7)
-    sh_buf_push_u8(b, sh_x64_modrm(3, 3, dst))
+    sh_x64_rex(b, true, 0, 0, dst); sh_buf_push_u8(b, 0xF7); sh_buf_push_u8(b, sh_x64_modrm(3, 3, dst))
 }
-
 pub fn sh_x64_not_r(b: *ShBuf, dst: u8) {
-    sh_x64_rex(b, true, 0, 0, dst)
-    sh_buf_push_u8(b, 0xF7)
-    sh_buf_push_u8(b, sh_x64_modrm(3, 2, dst))
+    sh_x64_rex(b, true, 0, 0, dst); sh_buf_push_u8(b, 0xF7); sh_buf_push_u8(b, sh_x64_modrm(3, 2, dst))
 }
-
 pub fn sh_x64_cmp_rr(b: *ShBuf, lhs: u8, rhs: u8) {
-    sh_x64_rex(b, true, rhs, 0, lhs)
-    sh_buf_push_u8(b, 0x39)
-    sh_buf_push_u8(b, sh_x64_modrm(3, rhs, lhs))
+    sh_x64_rex(b, true, rhs, 0, lhs); sh_buf_push_u8(b, 0x39); sh_buf_push_u8(b, sh_x64_modrm(3, rhs, lhs))
 }
-
 pub fn sh_x64_test_rr(b: *ShBuf, a: u8, c: u8) {
-    sh_x64_rex(b, true, c, 0, a)
-    sh_buf_push_u8(b, 0x85)
-    sh_buf_push_u8(b, sh_x64_modrm(3, c, a))
+    sh_x64_rex(b, true, c, 0, a); sh_buf_push_u8(b, 0x85); sh_buf_push_u8(b, sh_x64_modrm(3, c, a))
 }
-
 pub fn sh_x64_setcc_al(b: *ShBuf, cc: u8) {
-    sh_buf_push_u8(b, 0x0F)
-    sh_buf_push_u8(b, 0x90 + (cc & 0xF))
-    sh_buf_push_u8(b, 0xC0)
-    sh_buf_push_u8(b, 0x48)
-    sh_buf_push_u8(b, 0x0F)
-    sh_buf_push_u8(b, 0xB6)
-    sh_buf_push_u8(b, 0xC0)
+    sh_buf_push_u8(b, 0x0F); sh_buf_push_u8(b, 0x90 + (cc & 0xF)); sh_buf_push_u8(b, 0xC0)
+    sh_buf_push_u8(b, 0x48); sh_buf_push_u8(b, 0x0F); sh_buf_push_u8(b, 0xB6); sh_buf_push_u8(b, 0xC0)
 }
-
 pub fn sh_x64_load_ptr(b: *ShBuf, dst: u8, ptr_reg: u8) {
-    sh_x64_rex(b, true, dst, 0, ptr_reg)
-    sh_buf_push_u8(b, 0x8B)
-    if (ptr_reg & 7) == X64_RBP {
-        sh_buf_push_u8(b, sh_x64_modrm(1, dst, ptr_reg))
-        sh_buf_push_u8(b, 0)
-    } else {
-        sh_buf_push_u8(b, sh_x64_modrm(0, dst, ptr_reg))
-    }
+    sh_x64_rex(b, true, dst, 0, ptr_reg); sh_buf_push_u8(b, 0x8B)
+    if (ptr_reg & 7) == X64_RBP { sh_buf_push_u8(b, sh_x64_modrm(1, dst, ptr_reg)); sh_buf_push_u8(b, 0) }
+    else { sh_buf_push_u8(b, sh_x64_modrm(0, dst, ptr_reg)) }
 }
-
 pub fn sh_x64_store_ptr(b: *ShBuf, ptr_reg: u8, src: u8) {
-    sh_x64_rex(b, true, src, 0, ptr_reg)
-    sh_buf_push_u8(b, 0x89)
-    if (ptr_reg & 7) == X64_RBP {
-        sh_buf_push_u8(b, sh_x64_modrm(1, src, ptr_reg))
-        sh_buf_push_u8(b, 0)
-    } else {
-        sh_buf_push_u8(b, sh_x64_modrm(0, src, ptr_reg))
-    }
+    sh_x64_rex(b, true, src, 0, ptr_reg); sh_buf_push_u8(b, 0x89)
+    if (ptr_reg & 7) == X64_RBP { sh_buf_push_u8(b, sh_x64_modrm(1, src, ptr_reg)); sh_buf_push_u8(b, 0) }
+    else { sh_buf_push_u8(b, sh_x64_modrm(0, src, ptr_reg)) }
 }
 
-fn sh_x64_slot_off(slot_id: i32) -> i32 {
-    return -((slot_id + 1) * 8)
-}
+fn sh_x64_slot_off(slot_id: i32) -> i32 { return -((slot_id + 1) * 8) }
 
 fn sh_x64_op_slot(f: *ShIRFunc, op: *ShIROperand) -> i32 {
     if op.kind == OP_LOCAL { return op.id }
@@ -286,18 +323,25 @@ fn sh_x64_op_slot(f: *ShIRFunc, op: *ShIROperand) -> i32 {
 fn sh_x64_load_op(ctx: *ShX64Ctx, f: *ShIRFunc, op: *ShIROperand, dst: u8) {
     if op.kind == OP_IMM_INT {
         sh_x64_mov_ri64(&ctx.text, dst, op.imm_int)
+    } elif op.kind == OP_IMM_FLOAT {
+        // f64 bit desenini oku
+        mut fv: f64 = op.imm_float
+        let bits = *(((&fv) as u64) as *i64)
+        sh_x64_mov_ri64(&ctx.text, dst, bits)
+    } elif op.kind == OP_LOCAL and op.id >= 0 and op.id < 256 and ctx.local_reg[op.id] >= 0 {
+        sh_x64_mov_rr(&ctx.text, dst, ctx.local_reg[op.id] as u8)
     } elif op.kind == OP_LOCAL or op.kind == OP_TEMP {
-        let disp = sh_x64_slot_off(sh_x64_op_slot(f, op))
-        sh_x64_mov_r_rbp(&ctx.text, dst, disp)
+        sh_x64_mov_r_rbp(&ctx.text, dst, sh_x64_slot_off(sh_x64_op_slot(f, op)))
     } else {
         sh_x64_xor_rr(&ctx.text, dst, dst)
     }
 }
 
 fn sh_x64_store_op(ctx: *ShX64Ctx, f: *ShIRFunc, op: *ShIROperand, src: u8) {
-    if op.kind == OP_LOCAL or op.kind == OP_TEMP {
-        let disp = sh_x64_slot_off(sh_x64_op_slot(f, op))
-        sh_x64_mov_rbp_r(&ctx.text, disp, src)
+    if op.kind == OP_LOCAL and op.id >= 0 and op.id < 256 and ctx.local_reg[op.id] >= 0 {
+        sh_x64_mov_rr(&ctx.text, ctx.local_reg[op.id] as u8, src)
+    } elif op.kind == OP_LOCAL or op.kind == OP_TEMP {
+        sh_x64_mov_rbp_r(&ctx.text, sh_x64_slot_off(sh_x64_op_slot(f, op)), src)
     }
 }
 
@@ -316,35 +360,53 @@ fn sh_x64_arg_reg(is_win64: bool, idx: u64) -> u8 {
     return X64_R9
 }
 
+fn sh_x64_emit_epilogue(ctx: *ShX64Ctx) {
+    sh_x64_mov_rr(&ctx.text, X64_RSP, X64_RBP)
+    mut c = ctx.used_callee_cnt
+    while c > 0 {
+        c -= 1
+        sh_x64_pop(&ctx.text, ctx.used_callee[c])
+    }
+    sh_x64_pop(&ctx.text, X64_RBP)
+    sh_x64_ret(&ctx.text)
+}
+
 fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
     if f.is_extern {
         sh_x64_find_or_add_sym(ctx, f.name, false, 0, true)
         return
     }
-    // 16-byte function alignment
-    while (ctx.text.len % 16) != 0 {
-        sh_x64_nop(&ctx.text)
-    }
+    while (ctx.text.len % 16) != 0 { sh_x64_nop(&ctx.text) }
     sh_x64_find_or_add_sym(ctx, f.name, true, ctx.text.len, true)
     ctx.patch_count = 0
 
-    // Prologue
+    sh_x64_alloc_regs(ctx, f)
+
+    // Prologue: push rbp; push used callee-saved; mov rbp, rsp; sub rsp, frame
     sh_x64_push(&ctx.text, X64_RBP)
+    mut ci: u64 = 0
+    while ci < ctx.used_callee_cnt {
+        sh_x64_push(&ctx.text, ctx.used_callee[ci])
+        ci += 1
+    }
     sh_x64_mov_rr(&ctx.text, X64_RBP, X64_RSP)
     mut slots = (f.local_count as i32) + f.next_temp_id + 8
     if slots < 8 { slots = 8 }
     mut frame = slots * 8
-    if (frame % 16) != 0 { frame += 8 }
+    if ((frame + (ctx.used_callee_cnt as i32) * 8) % 16) != 0 { frame += 8 }
     ctx.stack_size = frame
     sh_x64_sub_ri32(&ctx.text, X64_RSP, frame)
 
-    // Parametreleri local slotlara kaydet
     mut max_reg_args: u64 = 6
     if ctx.is_win64 { max_reg_args = 4 }
     mut pi: u64 = 0
     while pi < f.param_count and pi < max_reg_args {
         let areg = sh_x64_arg_reg(ctx.is_win64, pi)
-        sh_x64_mov_rbp_r(&ctx.text, sh_x64_slot_off(pi as i32), areg)
+        if pi < 256 and ctx.local_reg[pi] >= 0 {
+            sh_x64_mov_rr(&ctx.text, ctx.local_reg[pi] as u8, areg)
+        } else {
+            sh_x64_mov_rbp_r(&ctx.text, sh_x64_slot_off(pi as i32), areg)
+        }
         pi += 1
     }
 
@@ -352,81 +414,68 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
     while i < f.instr_count {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if ins.dead or ins.op == IR_NOP { i += 1; continue }
+        sh_x64_add_line(ctx, ins.line)
         let op = ins.op
+        let is_fp = (ins.ty == IR_F32 or ins.ty == IR_F64)
 
         if op == IR_LABEL {
-            if ins.src1.id >= 0 and ins.src1.id < 512 {
-                ctx.labels[ins.src1.id] = ctx.text.len
-            }
+            if ins.src1.id >= 0 and ins.src1.id < 512 { ctx.labels[ins.src1.id] = ctx.text.len }
         } elif op == IR_MOV or op == IR_CAST {
             sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
             sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif is_fp and (op == IR_ADD or op == IR_SUB or op == IR_MUL or op == IR_DIV) {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_movq_xmm_r(&ctx.text, 0, X64_RAX)
+            sh_x64_movq_xmm_r(&ctx.text, 1, X64_RCX)
+            mut sop: u8 = 0x58 // addsd
+            if op == IR_SUB { sop = 0x5C }
+            elif op == IR_MUL { sop = 0x59 }
+            elif op == IR_DIV { sop = 0x5E }
+            sh_x64_sse_sd(&ctx.text, sop, 0, 1)
+            sh_x64_movq_r_xmm(&ctx.text, X64_RAX, 0)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_ADD {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_add_rr(&ctx.text, X64_RAX, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_add_rr(&ctx.text, X64_RAX, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_SUB {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_sub_rr(&ctx.text, X64_RAX, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_sub_rr(&ctx.text, X64_RAX, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_MUL {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_imul_rr(&ctx.text, X64_RAX, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_imul_rr(&ctx.text, X64_RAX, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_DIV {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_idiv_r(&ctx.text, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_idiv_r(&ctx.text, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_MOD {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_idiv_r(&ctx.text, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RDX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_idiv_r(&ctx.text, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RDX)
         } elif op == IR_AND {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_and_rr(&ctx.text, X64_RAX, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_and_rr(&ctx.text, X64_RAX, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_OR {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_or_rr(&ctx.text, X64_RAX, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_or_rr(&ctx.text, X64_RAX, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_XOR {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_xor_rr(&ctx.text, X64_RAX, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_xor_rr(&ctx.text, X64_RAX, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_SHL {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_shl_cl(&ctx.text, X64_RAX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_shl_cl(&ctx.text, X64_RAX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_SHR {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_shr_cl(&ctx.text, X64_RAX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_shr_cl(&ctx.text, X64_RAX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_NEG {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_neg_r(&ctx.text, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_neg_r(&ctx.text, X64_RAX)
             sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_BITNOT {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_not_r(&ctx.text, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_not_r(&ctx.text, X64_RAX)
             sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_NOT {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
-            sh_x64_setcc_al(&ctx.text, X64_CC_E)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
+            sh_x64_setcc_al(&ctx.text, X64_CC_E); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op >= IR_CMP_EQ and op <= IR_CMP_GE {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
             sh_x64_cmp_rr(&ctx.text, X64_RAX, X64_RCX)
             mut cc: u8 = X64_CC_E
             if op == IR_CMP_NE { cc = X64_CC_NE }
@@ -434,24 +483,18 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
             elif op == IR_CMP_LE { cc = X64_CC_LE }
             elif op == IR_CMP_GT { cc = X64_CC_G }
             elif op == IR_CMP_GE { cc = X64_CC_GE }
-            sh_x64_setcc_al(&ctx.text, cc)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_setcc_al(&ctx.text, cc); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_ADDR_OF {
-            let disp = sh_x64_slot_off(sh_x64_op_slot(f, &ins.src1))
-            sh_x64_lea_rbp(&ctx.text, X64_RAX, disp)
+            sh_x64_lea_rbp(&ctx.text, X64_RAX, sh_x64_slot_off(sh_x64_op_slot(f, &ins.src1)))
             sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_GEP {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
-            sh_x64_add_rr(&ctx.text, X64_RAX, X64_RCX)
-            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_add_rr(&ctx.text, X64_RAX, X64_RCX); sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_LOAD {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RCX)
-            sh_x64_load_ptr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RCX); sh_x64_load_ptr(&ctx.text, X64_RAX, X64_RCX)
             sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
         } elif op == IR_STORE {
-            sh_x64_load_op(ctx, f, &ins.dst, X64_RCX)
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.dst, X64_RCX); sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
             sh_x64_store_ptr(&ctx.text, X64_RCX, X64_RAX)
         } elif op == IR_JMP {
             sh_buf_push_u8(&ctx.text, 0xE9)
@@ -462,10 +505,8 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
             }
             sh_buf_push_i32(&ctx.text, 0)
         } elif op == IR_JZ {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
-            sh_buf_push_u8(&ctx.text, 0x0F)
-            sh_buf_push_u8(&ctx.text, 0x84)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
+            sh_buf_push_u8(&ctx.text, 0x0F); sh_buf_push_u8(&ctx.text, 0x84)
             if ctx.patch_count < 512 {
                 ctx.patches[ctx.patch_count].off = ctx.text.len
                 ctx.patches[ctx.patch_count].label_id = ins.src2.id
@@ -473,10 +514,8 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
             }
             sh_buf_push_i32(&ctx.text, 0)
         } elif op == IR_JNZ {
-            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
-            sh_buf_push_u8(&ctx.text, 0x0F)
-            sh_buf_push_u8(&ctx.text, 0x85)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX); sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
+            sh_buf_push_u8(&ctx.text, 0x0F); sh_buf_push_u8(&ctx.text, 0x85)
             if ctx.patch_count < 512 {
                 ctx.patches[ctx.patch_count].off = ctx.text.len
                 ctx.patches[ctx.patch_count].label_id = ins.src2.id
@@ -487,8 +526,7 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
             mut ai: u64 = 0
             while ai < ins.arg_count and ai < max_reg_args {
                 let ap = (ins.args as u64 + ai * sizeof(ShIROperand)) as *ShIROperand
-                let areg = sh_x64_arg_reg(ctx.is_win64, ai)
-                sh_x64_load_op(ctx, f, ap, areg)
+                sh_x64_load_op(ctx, f, ap, sh_x64_arg_reg(ctx.is_win64, ai))
                 ai += 1
             }
             if op == IR_CALL {
@@ -498,18 +536,15 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
                     ctx.relocs[ctx.reloc_count].off = ctx.text.len
                     ctx.relocs[ctx.reloc_count].sym_idx = sidx
                     ctx.relocs[ctx.reloc_count].addend = -4
-                    ctx.relocs[ctx.reloc_count].r_type = 4 // PLT32 / REL32
+                    ctx.relocs[ctx.reloc_count].r_type = 4
                     ctx.reloc_count += 1
                 }
                 sh_buf_push_i32(&ctx.text, 0)
             } else {
                 sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-                sh_buf_push_u8(&ctx.text, 0xFF)
-                sh_buf_push_u8(&ctx.text, 0xD0) // call rax
+                sh_buf_push_u8(&ctx.text, 0xFF); sh_buf_push_u8(&ctx.text, 0xD0)
             }
-            if ins.dst.kind != OP_NONE {
-                sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
-            }
+            if ins.dst.kind != OP_NONE { sh_x64_store_op(ctx, f, &ins.dst, X64_RAX) }
         } elif op == IR_ASM and ins.asm_text != null {
             if sh_streq(ins.asm_text, "nop") { sh_buf_push_u8(&ctx.text, 0x90) }
             elif sh_streq(ins.asm_text, "cli") { sh_buf_push_u8(&ctx.text, 0xFA) }
@@ -524,12 +559,8 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
             elif sh_streq(ins.asm_text, "mfence") { sh_buf_push_u8(&ctx.text, 0x0F); sh_buf_push_u8(&ctx.text, 0xAE); sh_buf_push_u8(&ctx.text, 0xF0) }
             elif sh_streq(ins.asm_text, "sfence") { sh_buf_push_u8(&ctx.text, 0x0F); sh_buf_push_u8(&ctx.text, 0xAE); sh_buf_push_u8(&ctx.text, 0xF8) }
         } elif op == IR_RET {
-            if ins.src1.kind != OP_NONE {
-                sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
-            }
-            sh_x64_mov_rr(&ctx.text, X64_RSP, X64_RBP)
-            sh_x64_pop(&ctx.text, X64_RBP)
-            sh_x64_ret(&ctx.text)
+            if ins.src1.kind != OP_NONE { sh_x64_load_op(ctx, f, &ins.src1, X64_RAX) }
+            sh_x64_emit_epilogue(ctx)
         }
         i += 1
     }
@@ -539,16 +570,12 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
         let poff = ctx.patches[p].off
         let lid = ctx.patches[p].label_id
         if lid >= 0 and lid < 512 {
-            let target = ctx.labels[lid]
-            let rel = (target as i64) - ((poff + 4) as i64)
+            let rel = (ctx.labels[lid] as i64) - ((poff + 4) as i64)
             sh_buf_patch_i32(&ctx.text, poff, rel as i32)
         }
         p += 1
     }
-
-    sh_x64_mov_rr(&ctx.text, X64_RSP, X64_RBP)
-    sh_x64_pop(&ctx.text, X64_RBP)
-    sh_x64_ret(&ctx.text)
+    sh_x64_emit_epilogue(ctx)
 }
 
 fn sh_x64_compile_ctx(ctx: *ShX64Ctx, mod_p: *ShIRModule, code_buf: *u8, code_cap: u64, is_win64: bool) {
@@ -561,7 +588,6 @@ fn sh_x64_compile_ctx(ctx: *ShX64Ctx, mod_p: *ShIRModule, code_buf: *u8, code_ca
         sh_x64_emit_func(ctx, f)
         fi += 1
     }
-    // Ic cagrilar (tanimli fonksiyonlar) icin rel32'leri dogrudan yamala
     mut ri: u64 = 0
     while ri < ctx.reloc_count {
         let sidx = ctx.relocs[ri].sym_idx as u64
@@ -579,7 +605,58 @@ pub fn sh_mc_x64_compile_bin(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, is_
     return ctx.text.len
 }
 
-// Tam ELF64 ET_REL (x86_64, EM_X86_64=62) - .text, .symtab, .strtab, .rela.text, .shstrtab
+// DWARF v2 .debug_line program uretici (satir numaralarini adreslere esler)
+fn sh_x64_emit_dwarf_lines(ctx: *ShX64Ctx, out: *ShBuf) -> u64 {
+    let start = out.len
+    let unit_len_pos = out.len
+    sh_buf_push_u32(out, 0) // unit_length (patched)
+    sh_buf_push_u16(out, 2) // DWARF version 2
+    let hdr_len_pos = out.len
+    sh_buf_push_u32(out, 0) // header_length (patched)
+    let hdr_start = out.len
+    sh_buf_push_u8(out, 1)   // minimum_instruction_length
+    sh_buf_push_u8(out, 1)   // default_is_stmt
+    sh_buf_push_u8(out, 251) // line_base (-5)
+    sh_buf_push_u8(out, 14)  // line_range
+    sh_buf_push_u8(out, 13)  // opcode_base
+    // standard_opcode_lengths (12 byte)
+    sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 1); sh_buf_push_u8(out, 1); sh_buf_push_u8(out, 1)
+    sh_buf_push_u8(out, 1); sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 0)
+    sh_buf_push_u8(out, 1); sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 1)
+    sh_buf_push_u8(out, 0) // include_directories (empty)
+    // file_names: "input.rca"
+    sh_buf_push_cstr(out, "input.rca"); sh_buf_push_u8(out, 0)
+    sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 0)
+    sh_buf_push_u8(out, 0) // end of file_names
+    let hdr_len = (out.len - hdr_start) as u32
+    sh_buf_patch_u32(out, hdr_len_pos, hdr_len)
+
+    // Line number program
+    mut cur_line: i32 = 1
+    mut li: u64 = 0
+    while li < ctx.line_count {
+        // DW_LNS_set_address (extended opcode 2)
+        sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 9); sh_buf_push_u8(out, 2)
+        sh_buf_push_u64(out, ctx.lines[li].addr)
+        let diff = ctx.lines[li].line - cur_line
+        cur_line = ctx.lines[li].line
+        // DW_LNS_advance_line (sleb128 basitleştirilmiş tek bayt -64..63)
+        if diff >= -63 and diff <= 63 {
+            sh_buf_push_u8(out, 3)
+            sh_buf_push_u8(out, (diff & 0x7F) as u8)
+        }
+        sh_buf_push_u8(out, 1) // DW_LNS_copy
+        li += 1
+    }
+    // DW_LNE_end_sequence
+    sh_buf_push_u8(out, 0); sh_buf_push_u8(out, 1); sh_buf_push_u8(out, 1)
+
+    let unit_len = (out.len - (unit_len_pos + 4)) as u32
+    sh_buf_patch_u32(out, unit_len_pos, unit_len)
+    return out.len - start
+}
+
+// Tam ELF64 ET_REL (x86_64) - .text, .symtab, .strtab, .rela.text, .debug_line, .shstrtab
 pub fn sh_mc_x64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, code_scratch: *u8, code_cap: u64) -> u64 {
     mut ctx: ShX64Ctx
     sh_x64_compile_ctx(&ctx, mod_p, code_scratch, code_cap, false)
@@ -588,113 +665,96 @@ pub fn sh_mc_x64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, code
     mut out: ShBuf
     sh_buf_init(&out, out_buf, out_cap)
 
-    // ELF64 Header (64 byte)
     sh_buf_push_u8(&out, 0x7F); sh_buf_push_u8(&out, 69); sh_buf_push_u8(&out, 76); sh_buf_push_u8(&out, 70)
     sh_buf_push_u8(&out, 2); sh_buf_push_u8(&out, 1); sh_buf_push_u8(&out, 1)
     sh_buf_push_zeros(&out, 9)
-    sh_buf_push_u16(&out, 1)  // ET_REL
-    sh_buf_push_u16(&out, 62) // EM_X86_64
-    sh_buf_push_u32(&out, 1)
+    sh_buf_push_u16(&out, 1); sh_buf_push_u16(&out, 62); sh_buf_push_u32(&out, 1)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, 0)
     let shoff_pos = out.len
     sh_buf_push_u64(&out, 0)
     sh_buf_push_u32(&out, 0)
+    sh_buf_push_u16(&out, 64); sh_buf_push_u16(&out, 0); sh_buf_push_u16(&out, 0)
     sh_buf_push_u16(&out, 64)
-    sh_buf_push_u16(&out, 0); sh_buf_push_u16(&out, 0)
-    sh_buf_push_u16(&out, 64)
-    sh_buf_push_u16(&out, 6)  // NULL, .text, .symtab, .strtab, .rela.text, .shstrtab
-    sh_buf_push_u16(&out, 5)  // e_shstrndx
+    sh_buf_push_u16(&out, 7) // NULL, .text, .symtab, .strtab, .rela.text, .debug_line, .shstrtab
+    sh_buf_push_u16(&out, 6) // e_shstrndx
 
-    // 1: .text
     let text_off = out.len
     sh_buf_push_bytes(&out, code_scratch, text_len)
     sh_buf_align(&out, 8)
 
-    // 3: .strtab
     let strtab_off = out.len
     sh_buf_push_u8(&out, 0)
     mut sym_name_offs: [512]u32
     mut si: u64 = 0
     while si < ctx.sym_count {
         sym_name_offs[si] = (out.len - strtab_off) as u32
-        sh_buf_push_cstr(&out, ctx.syms[si].name)
-        sh_buf_push_u8(&out, 0)
+        sh_buf_push_cstr(&out, ctx.syms[si].name); sh_buf_push_u8(&out, 0)
         si += 1
     }
     let strtab_len = out.len - strtab_off
     sh_buf_align(&out, 8)
 
-    // 2: .symtab (Elf64_Sym = 24 byte)
     let symtab_off = out.len
-    // 0: STN_UNDEF
     sh_buf_push_zeros(&out, 24)
     si = 0
     while si < ctx.sym_count {
         sh_buf_push_u32(&out, sym_name_offs[si])
-        mut info: u8 = (1 << 4) | 2 // STB_GLOBAL | STT_FUNC
-        sh_buf_push_u8(&out, info)
-        sh_buf_push_u8(&out, 0)
-        mut shndx: u16 = 0 // SHN_UNDEF
+        sh_buf_push_u8(&out, (1 << 4) | 2); sh_buf_push_u8(&out, 0)
+        mut shndx: u16 = 0
         if ctx.syms[si].is_defined { shndx = 1 }
         sh_buf_push_u16(&out, shndx)
-        sh_buf_push_u64(&out, ctx.syms[si].off)
-        sh_buf_push_u64(&out, 0)
+        sh_buf_push_u64(&out, ctx.syms[si].off); sh_buf_push_u64(&out, 0)
         si += 1
     }
     let symtab_len = out.len - symtab_off
     sh_buf_align(&out, 8)
 
-    // 4: .rela.text (Elf64_Rela = 24 byte)
     let rela_off = out.len
     mut ri: u64 = 0
     while ri < ctx.reloc_count {
         let sidx = ctx.relocs[ri].sym_idx as u64
-        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined {
-            ri += 1
-            continue
-        }
+        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined { ri += 1; continue }
         sh_buf_push_u64(&out, ctx.relocs[ri].off)
-        let rinfo = (((sidx + 1) as u64) << 32) | (ctx.relocs[ri].r_type as u64)
-        sh_buf_push_u64(&out, rinfo)
+        sh_buf_push_u64(&out, (((sidx + 1) as u64) << 32) | (ctx.relocs[ri].r_type as u64))
         sh_buf_push_u64(&out, ctx.relocs[ri].addend as u64)
         ri += 1
     }
     let rela_len = out.len - rela_off
     sh_buf_align(&out, 8)
 
-    // 5: .shstrtab
+    let dbg_off = out.len
+    let dbg_len = sh_x64_emit_dwarf_lines(&ctx, &out)
+    sh_buf_align(&out, 8)
+
     let shstr_off = out.len
     sh_buf_push_u8(&out, 0)
     let n_text = out.len - shstr_off; sh_buf_push_cstr(&out, ".text"); sh_buf_push_u8(&out, 0)
     let n_symtab = out.len - shstr_off; sh_buf_push_cstr(&out, ".symtab"); sh_buf_push_u8(&out, 0)
     let n_strtab = out.len - shstr_off; sh_buf_push_cstr(&out, ".strtab"); sh_buf_push_u8(&out, 0)
     let n_rela = out.len - shstr_off; sh_buf_push_cstr(&out, ".rela.text"); sh_buf_push_u8(&out, 0)
+    let n_dbg = out.len - shstr_off; sh_buf_push_cstr(&out, ".debug_line"); sh_buf_push_u8(&out, 0)
     let n_shstr = out.len - shstr_off; sh_buf_push_cstr(&out, ".shstrtab"); sh_buf_push_u8(&out, 0)
     let shstr_len = out.len - shstr_off
     sh_buf_align(&out, 8)
 
-    // Section headers
     let sh_off = out.len
     sh_buf_patch_u64(&out, shoff_pos, sh_off)
-    // 0: NULL
     sh_buf_push_zeros(&out, 64)
-    // 1: .text
     sh_buf_push_u32(&out, n_text as u32); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 6)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, text_off); sh_buf_push_u64(&out, text_len)
     sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 16); sh_buf_push_u64(&out, 0)
-    // 2: .symtab
     sh_buf_push_u32(&out, n_symtab as u32); sh_buf_push_u32(&out, 2); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, symtab_off); sh_buf_push_u64(&out, symtab_len)
     sh_buf_push_u32(&out, 3); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 24)
-    // 3: .strtab
     sh_buf_push_u32(&out, n_strtab as u32); sh_buf_push_u32(&out, 3); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, strtab_off); sh_buf_push_u64(&out, strtab_len)
     sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)
-    // 4: .rela.text
     sh_buf_push_u32(&out, n_rela as u32); sh_buf_push_u32(&out, 4); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, rela_off); sh_buf_push_u64(&out, rela_len)
     sh_buf_push_u32(&out, 2); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 24)
-    // 5: .shstrtab
+    sh_buf_push_u32(&out, n_dbg as u32); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 0)
+    sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, dbg_off); sh_buf_push_u64(&out, dbg_len)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)
     sh_buf_push_u32(&out, n_shstr as u32); sh_buf_push_u32(&out, 3); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, shstr_off); sh_buf_push_u64(&out, shstr_len)
     sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)
@@ -702,7 +762,7 @@ pub fn sh_mc_x64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, code
     return out.len
 }
 
-// Tam PE/COFF .obj (Win64, IMAGE_FILE_MACHINE_AMD64 = 0x8664) uretici
+// Tam PE/COFF .obj (Win64, 0x8664)
 pub fn sh_mc_x64_emit_coff(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, code_scratch: *u8, code_cap: u64) -> u64 {
     mut ctx: ShX64Ctx
     sh_x64_compile_ctx(&ctx, mod_p, code_scratch, code_cap, true)
@@ -715,92 +775,64 @@ pub fn sh_mc_x64_emit_coff(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, code_
     mut eri: u64 = 0
     while eri < ctx.reloc_count {
         let es = ctx.relocs[eri].sym_idx as u64
-        if not (es < ctx.sym_count and ctx.syms[es].is_defined) {
-            ext_reloc_count += 1
-        }
+        if not (es < ctx.sym_count and ctx.syms[es].is_defined) { ext_reloc_count += 1 }
         eri += 1
     }
 
-    let text_raw_off: u32 = 20 + 40 // COFF header (20) + 1 section header (40)
+    let text_raw_off: u32 = 20 + 40
     let reloc_off: u32 = text_raw_off + (text_len as u32)
     let symtab_off: u32 = reloc_off + ((ext_reloc_count as u32) * 10)
 
-    // COFF File Header (20 byte)
-    sh_buf_push_u16(&out, 0x8664) // IMAGE_FILE_MACHINE_AMD64
-    sh_buf_push_u16(&out, 1)      // NumberOfSections
-    sh_buf_push_u32(&out, 0)      // TimeDateStamp
-    sh_buf_push_u32(&out, symtab_off)
-    sh_buf_push_u32(&out, ctx.sym_count as u32)
-    sh_buf_push_u16(&out, 0)      // SizeOfOptionalHeader
-    sh_buf_push_u16(&out, 0)      // Characteristics
+    sh_buf_push_u16(&out, 0x8664); sh_buf_push_u16(&out, 1); sh_buf_push_u32(&out, 0)
+    sh_buf_push_u32(&out, symtab_off); sh_buf_push_u32(&out, ctx.sym_count as u32)
+    sh_buf_push_u16(&out, 0); sh_buf_push_u16(&out, 0)
 
-    // Section Header: .text (40 byte)
     sh_buf_push_cstr(&out, ".text"); sh_buf_push_zeros(&out, 3)
-    sh_buf_push_u32(&out, 0) // VirtualSize
-    sh_buf_push_u32(&out, 0) // VirtualAddress
-    sh_buf_push_u32(&out, text_len as u32)
-    sh_buf_push_u32(&out, text_raw_off)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0)
+    sh_buf_push_u32(&out, text_len as u32); sh_buf_push_u32(&out, text_raw_off)
     mut rptr: u32 = 0
     if ext_reloc_count > 0 { rptr = reloc_off }
-    sh_buf_push_u32(&out, rptr)
-    sh_buf_push_u32(&out, 0) // PointerToLinenumbers
-    sh_buf_push_u16(&out, ext_reloc_count as u16)
-    sh_buf_push_u16(&out, 0) // NumberOfLinenumbers
-    sh_buf_push_u32(&out, 0x60500020) // CNT_CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
+    sh_buf_push_u32(&out, rptr); sh_buf_push_u32(&out, 0)
+    sh_buf_push_u16(&out, ext_reloc_count as u16); sh_buf_push_u16(&out, 0)
+    sh_buf_push_u32(&out, 0x60500020)
 
-    // .text bytes
     sh_buf_push_bytes(&out, code_scratch, text_len)
 
-    // Relocations (10 byte each, sadece dis semboller)
     mut ri: u64 = 0
     while ri < ctx.reloc_count {
         let sidx = ctx.relocs[ri].sym_idx as u64
-        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined {
-            ri += 1
-            continue
-        }
+        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined { ri += 1; continue }
         sh_buf_push_u32(&out, ctx.relocs[ri].off as u32)
         sh_buf_push_u32(&out, ctx.relocs[ri].sym_idx)
-        sh_buf_push_u16(&out, 4) // IMAGE_REL_AMD64_REL32
+        sh_buf_push_u16(&out, 4)
         ri += 1
     }
 
-    // Symbol Table (18 byte each) + String Table
     mut str_len: u32 = 4
-    mut sym_str_offs: [512]u32
     mut si: u64 = 0
     while si < ctx.sym_count {
         let nm = ctx.syms[si].name
         let nl = sh_strlen(nm)
         if nl <= 8 {
-            sh_buf_push_bytes(&out, nm, nl)
-            sh_buf_push_zeros(&out, 8 - nl)
+            sh_buf_push_bytes(&out, nm, nl); sh_buf_push_zeros(&out, 8 - nl)
         } else {
-            sym_str_offs[si] = str_len
-            sh_buf_push_u32(&out, 0)
-            sh_buf_push_u32(&out, str_len)
+            sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, str_len)
             str_len += (nl as u32) + 1
         }
         sh_buf_push_u32(&out, ctx.syms[si].off as u32)
         mut sec: u16 = 0
         if ctx.syms[si].is_defined { sec = 1 }
-        sh_buf_push_u16(&out, sec)
-        sh_buf_push_u16(&out, 0x20) // DT_FUNCTION
-        sh_buf_push_u8(&out, 2)     // IMAGE_SYM_CLASS_EXTERNAL
-        sh_buf_push_u8(&out, 0)     // NumberOfAuxSymbols
+        sh_buf_push_u16(&out, sec); sh_buf_push_u16(&out, 0x20)
+        sh_buf_push_u8(&out, 2); sh_buf_push_u8(&out, 0)
         si += 1
     }
 
-    // COFF String Table
     sh_buf_push_u32(&out, str_len)
     si = 0
     while si < ctx.sym_count {
         let nm = ctx.syms[si].name
         let nl = sh_strlen(nm)
-        if nl > 8 {
-            sh_buf_push_bytes(&out, nm, nl)
-            sh_buf_push_u8(&out, 0)
-        }
+        if nl > 8 { sh_buf_push_bytes(&out, nm, nl); sh_buf_push_u8(&out, 0) }
         si += 1
     }
     return out.len

@@ -129,6 +129,119 @@ fn sh_write_file(path: *u8, buf: *u8, len: u64) -> bool {
     return n == len
 }
 
+fn sh_extract_dir(path: *u8, out_dir: *u8, cap: u64) {
+    let n = sh_strlen(path)
+    mut last_sep: i64 = -1
+    mut i: u64 = 0
+    while i < n {
+        let c = *((path as u64 + i) as *u8)
+        if c == 47 or c == 92 { last_sep = i as i64 }
+        i += 1
+    }
+    if last_sep < 0 {
+        *((out_dir as u64) as *u8) = 46 // '.'
+        *((out_dir as u64 + 1) as *u8) = 0
+        return
+    }
+    mut len = last_sep as u64
+    if len + 1 >= cap { len = cap - 1 }
+    sh_memcpy(out_dir, path, len)
+    *((out_dir as u64 + len) as *u8) = 0
+}
+
+fn sh_join_mod_path(dir: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) {
+    mut p: u64 = 0
+    let dlen = sh_strlen(dir)
+    if dlen + 1 < cap {
+        sh_memcpy(out_path, dir, dlen)
+        p = dlen
+    }
+    if p + 1 < cap { *((out_path as u64 + p) as *u8) = 47; p += 1 }
+    if p + mod_len < cap {
+        sh_memcpy((out_path as u64 + p) as *u8, mod_name, mod_len)
+        p += mod_len
+    }
+    let ext = ".rca"
+    if p + 5 < cap {
+        sh_memcpy((out_path as u64 + p) as *u8, ext, 4)
+        p += 4
+    }
+    *((out_path as u64 + p) as *u8) = 0
+}
+
+mut g_loaded_names: [64][64]u8
+mut g_loaded_count: u64
+
+fn sh_is_mod_loaded(name: *u8, len: u64) -> bool {
+    mut i: u64 = 0
+    while i < g_loaded_count {
+        if sh_streq_n(name, len, &g_loaded_names[i][0]) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn sh_mark_mod_loaded(name: *u8, len: u64) {
+    if g_loaded_count >= 64 or len >= 63 { return }
+    sh_memcpy(&g_loaded_names[g_loaded_count][0], name, len)
+    g_loaded_names[g_loaded_count][len] = 0
+    g_loaded_count += 1
+}
+
+fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
+    if depth > 16 { return false }
+    let tmp = malloc(262144)
+    if tmp == null { return false }
+    mut tlen: u64 = 0
+    if not sh_read_file(path, tmp, 262144, &tlen) {
+        free(tmp)
+        return false
+    }
+    mut dir: [512]u8
+    sh_extract_dir(path, &dir[0], 512)
+
+    mut pos: u64 = 0
+    while pos < tlen {
+        let line_start = pos
+        while pos < tlen and *((tmp as u64 + pos) as *u8) != 10 { pos += 1 }
+        let line_end = pos
+        if pos < tlen { pos += 1 }
+        let line_ptr = (tmp as u64 + line_start) as *u8
+        let line_len = line_end - line_start
+
+        // 'import <mod>' satirini algila
+        if line_len > 7 and sh_memcmp(line_ptr, "import ", 7) == 0 {
+            mut mstart: u64 = 7
+            while mstart < line_len and *((line_ptr as u64 + mstart) as *u8) == 32 { mstart += 1 }
+            mut mend = mstart
+            while mend < line_len {
+                let c = *((line_ptr as u64 + mend) as *u8)
+                if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 {
+                    mend += 1
+                } else {
+                    break
+                }
+            }
+            let mlen = mend - mstart
+            if mlen > 0 and not sh_is_mod_loaded((line_ptr as u64 + mstart) as *u8, mlen) {
+                sh_mark_mod_loaded((line_ptr as u64 + mstart) as *u8, mlen)
+                mut mpath: [512]u8
+                sh_join_mod_path(&dir[0], (line_ptr as u64 + mstart) as *u8, mlen, &mpath[0], 512)
+                if not sh_load_with_imports(&mpath[0], out, depth + 1) {
+                    free(tmp)
+                    return false
+                }
+                sh_buf_push_u8(out, 10)
+            }
+            continue
+        }
+        sh_buf_push_bytes(out, line_ptr, line_len)
+        sh_buf_push_u8(out, 10)
+    }
+    free(tmp)
+    return true
+}
+
 fn sh_print_help() {
     puts("Roca Self-Host Derleyici v0.1.0 (Saf Roca)")
     puts("Kullanim:")
@@ -159,7 +272,7 @@ fn sh_self_test() -> i64 {
     if res_x64.out_len < 64 { return 23 }
     if g_out_buf[0] != (0x7F as u8) or g_out_buf[1] != 69 or g_out_buf[2] != 76 or g_out_buf[3] != 70 { return 24 }
     if g_out_buf[4] != 2 or g_out_buf[18] != 62 { return 25 } // ELFCLASS64, EM_X86_64
-    if g_out_buf[60] != 6 { return 26 } // e_shnum == 6 (NULL, .text, .symtab, .strtab, .rela.text, .shstrtab)
+    if g_out_buf[60] != 7 { return 26 } // e_shnum == 7 (NULL, .text, .symtab, .strtab, .rela.text, .debug_line, .shstrtab)
 
     // 2. x86_64 PE/COFF (.obj) testi
     mut res_coff: ShCompileResult
@@ -267,11 +380,15 @@ fn main(argc: i32, argv: **u8) -> i64 {
         return 1
     }
 
-    mut src_len: u64 = 0
-    if not sh_read_file(input_path, &g_src_buf[0], 262144, &src_len) {
-        puts("Hata: Dosya okunamadi")
+    g_loaded_count = 0
+    mut src_buf_obj: ShBuf
+    sh_buf_init(&src_buf_obj, &g_src_buf[0], 262144)
+    if not sh_load_with_imports(input_path, &src_buf_obj, 0) {
+        puts("Hata: Dosya veya import okunamadi")
         return 1
     }
+    sh_buf_push_u8(&src_buf_obj, 0)
+    let src_len = src_buf_obj.len - 1
 
     mut res: ShCompileResult
     if not sh_compile(&g_src_buf[0], src_len, &g_arena[0], 4194304, target, opt_level, no_safety, &g_out_buf[0], 262144, &g_code_scratch[0], 131072, &res) {
