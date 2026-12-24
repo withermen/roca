@@ -1,165 +1,561 @@
-// Roca Self-Host Derleyici - Lexer (Saf Roca, Zero-Libc, Freestanding)
+// Roca Self-Host Derleyici - Tam Lexer (src/lexer.c 1:1 karsiligi)
+// Saf Roca, Zero-Libc, Freestanding uyumlu
+import mem
 import token
 
 pub struct ShLexer {
     pub src: *u8
+    pub len: u64
     pub pos: u64
     pub line: i32
+    pub col: i32
+    pub prev_was_newline: bool
 }
 
-pub fn sh_lexer_init(lx: *ShLexer, src: *u8) {
+pub fn sh_lexer_init(lx: *ShLexer, src: *u8, len: u64) {
     if lx == null { return }
     lx.src = src
+    lx.len = len
     lx.pos = 0
     lx.line = 1
+    lx.col = 1
+    lx.prev_was_newline = true
 }
 
-fn sh_at(lx: *ShLexer, off: u64) -> u8 {
+fn sh_is_alpha(c: u8) -> bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+}
+
+fn sh_is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57
+}
+
+fn sh_is_hex_digit(c: u8) -> bool {
+    return sh_is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+}
+
+fn sh_is_bin_digit(c: u8) -> bool {
+    return c == 48 or c == 49
+}
+
+fn sh_is_alnum(c: u8) -> bool {
+    return sh_is_alpha(c) or sh_is_digit(c)
+}
+
+fn sh_hex_val(c: u8) -> i32 {
+    if c >= 48 and c <= 57 { return (c - 48) as i32 }
+    if c >= 97 and c <= 102 { return (c - 97 + 10) as i32 }
+    if c >= 65 and c <= 70 { return (c - 65 + 10) as i32 }
+    return -1
+}
+
+fn sh_peek_at(lx: *ShLexer, off: u64) -> u8 {
+    if lx.pos + off >= lx.len { return 0 }
     let p = (lx.src as u64 + lx.pos + off) as *u8
     return *p
 }
 
-fn sh_is_alpha(ch: u8) -> bool {
-    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+fn sh_advance(lx: *ShLexer) -> u8 {
+    let p = (lx.src as u64 + lx.pos) as *u8
+    let c = *p
+    lx.pos += 1
+    if c == 10 {
+        lx.line += 1
+        lx.col = 1
+    } else {
+        lx.col += 1
+    }
+    return c
 }
 
-fn sh_is_digit(ch: u8) -> bool {
-    return ch >= 48 and ch <= 57
+fn sh_set_tok(out: *ShToken, kind: i32, start: *u8, length: u64, line: i32, col: i32) -> i32 {
+    out.kind = kind
+    out.start = start
+    out.length = length
+    out.line = line
+    out.col = col
+    out.int_val = 0
+    out.float_val = 0.0
+    return kind
 }
 
-fn sh_is_alnum(ch: u8) -> bool {
-    return sh_is_alpha(ch) or sh_is_digit(ch)
+fn sh_lookup_keyword(start: *u8, len: u64) -> i32 {
+    if sh_streq_n(start, len, "fn") { return TOK_FN }
+    if sh_streq_n(start, len, "let") { return TOK_LET }
+    if sh_streq_n(start, len, "mut") { return TOK_MUT }
+    if sh_streq_n(start, len, "const") { return TOK_CONST }
+    if sh_streq_n(start, len, "static") { return TOK_STATIC }
+    if sh_streq_n(start, len, "struct") { return TOK_STRUCT }
+    if sh_streq_n(start, len, "union") { return TOK_UNION }
+    if sh_streq_n(start, len, "enum") { return TOK_ENUM }
+    if sh_streq_n(start, len, "type") { return TOK_TYPE }
+    if sh_streq_n(start, len, "if") { return TOK_IF }
+    if sh_streq_n(start, len, "elif") { return TOK_ELIF }
+    if sh_streq_n(start, len, "else") { return TOK_ELSE }
+    if sh_streq_n(start, len, "for") { return TOK_FOR }
+    if sh_streq_n(start, len, "in") { return TOK_IN }
+    if sh_streq_n(start, len, "while") { return TOK_WHILE }
+    if sh_streq_n(start, len, "break") { return TOK_BREAK }
+    if sh_streq_n(start, len, "continue") { return TOK_CONTINUE }
+    if sh_streq_n(start, len, "match") { return TOK_MATCH }
+    if sh_streq_n(start, len, "return") { return TOK_RETURN }
+    if sh_streq_n(start, len, "defer") { return TOK_DEFER }
+    if sh_streq_n(start, len, "asm") { return TOK_ASM }
+    if sh_streq_n(start, len, "extern") { return TOK_EXTERN }
+    if sh_streq_n(start, len, "import") { return TOK_IMPORT }
+    if sh_streq_n(start, len, "pub") { return TOK_PUB }
+    if sh_streq_n(start, len, "and") { return TOK_AND }
+    if sh_streq_n(start, len, "or") { return TOK_OR }
+    if sh_streq_n(start, len, "not") { return TOK_NOT }
+    if sh_streq_n(start, len, "true") { return TOK_TRUE }
+    if sh_streq_n(start, len, "false") { return TOK_FALSE }
+    if sh_streq_n(start, len, "null") { return TOK_NULL }
+    if sh_streq_n(start, len, "as") { return TOK_AS }
+    if sh_streq_n(start, len, "sizeof") { return TOK_SIZEOF }
+    if sh_streq_n(start, len, "alignof") { return TOK_ALIGNOF }
+    if sh_streq_n(start, len, "volatile") { return TOK_VOLATILE }
+    return TOK_IDENT
 }
 
-fn sh_match_kw(src: *u8, start: u64, len: u64, kw: *u8) -> bool {
+fn sh_parse_escape(lx: *ShLexer, out_ch: *u64) -> bool {
+    if lx.pos >= lx.len { return false }
+    let esc = sh_advance(lx)
+    if esc == 110 { *out_ch = 10; return true }   // 'n'
+    if esc == 114 { *out_ch = 13; return true }   // 'r'
+    if esc == 116 { *out_ch = 9; return true }    // 't'
+    if esc == 92 { *out_ch = 92; return true }    // '\\'
+    if esc == 34 { *out_ch = 34; return true }    // '"'
+    if esc == 39 { *out_ch = 39; return true }    // '\''
+    if esc == 48 { *out_ch = 0; return true }     // '0'
+    if esc == 120 {                               // 'x'
+        let h1 = sh_hex_val(sh_peek_at(lx, 0))
+        let h2 = sh_hex_val(sh_peek_at(lx, 1))
+        if h1 < 0 or h2 < 0 { return false }
+        sh_advance(lx)
+        sh_advance(lx)
+        *out_ch = ((h1 << 4) | h2) as u64
+        return true
+    }
+    return false
+}
+
+fn sh_parse_f64(start: *u8, len: u64) -> f64 {
     mut i: u64 = 0
+    mut val: f64 = 0.0
     while i < len {
-        let kp = (kw as u64 + i) as *u8
-        let kc = *kp
-        if kc == 0 { return false }
-        let sp = (src as u64 + start + i) as *u8
-        if *sp != kc { return false }
+        let c = *((start as u64 + i) as *u8)
+        if c == 95 { i += 1; continue }
+        if c == 46 or c == 101 or c == 69 { break }
+        if sh_is_digit(c) {
+            val = val * 10.0 + ((c - 48) as f64)
+        }
         i += 1
     }
-    let endp = (kw as u64 + len) as *u8
-    return *endp == 0
-}
-
-fn sh_ident_kind(src: *u8, start: u64, len: u64) -> i32 {
-    if sh_match_kw(src, start, len, "fn") { return TK_FN }
-    if sh_match_kw(src, start, len, "let") { return TK_LET }
-    if sh_match_kw(src, start, len, "mut") { return TK_MUT }
-    if sh_match_kw(src, start, len, "return") { return TK_RETURN }
-    if sh_match_kw(src, start, len, "if") { return TK_IF }
-    if sh_match_kw(src, start, len, "elif") { return TK_ELIF }
-    if sh_match_kw(src, start, len, "else") { return TK_ELSE }
-    if sh_match_kw(src, start, len, "while") { return TK_WHILE }
-    if sh_match_kw(src, start, len, "for") { return TK_FOR }
-    if sh_match_kw(src, start, len, "in") { return TK_IN }
-    if sh_match_kw(src, start, len, "struct") { return TK_STRUCT }
-    if sh_match_kw(src, start, len, "union") { return TK_UNION }
-    if sh_match_kw(src, start, len, "enum") { return TK_ENUM }
-    if sh_match_kw(src, start, len, "match") { return TK_MATCH }
-    if sh_match_kw(src, start, len, "defer") { return TK_DEFER }
-    if sh_match_kw(src, start, len, "static") { return TK_STATIC }
-    if sh_match_kw(src, start, len, "pub") { return TK_PUB }
-    if sh_match_kw(src, start, len, "import") { return TK_IMPORT }
-    return TK_IDENT
-}
-
-fn sh_skip_ws_and_comments(lx: *ShLexer) {
-    while true {
-        let ch = sh_at(lx, 0)
-        if ch == 32 or ch == 9 or ch == 13 {
-            lx.pos += 1
-        } elif ch == 10 {
-            lx.pos += 1
-            lx.line += 1
-        } elif ch == 47 and sh_at(lx, 1) == 47 { // '//'
-            lx.pos += 2
-            while sh_at(lx, 0) != 0 and sh_at(lx, 0) != 10 {
-                lx.pos += 1
+    if i < len and *((start as u64 + i) as *u8) == 46 {
+        i += 1
+        mut scale: f64 = 0.1
+        while i < len {
+            let c = *((start as u64 + i) as *u8)
+            if c == 95 { i += 1; continue }
+            if c == 101 or c == 69 { break }
+            if sh_is_digit(c) {
+                val = val + ((c - 48) as f64) * scale
+                scale = scale * 0.1
             }
-        } else {
-            break
+            i += 1
         }
     }
+    if i < len and (*((start as u64 + i) as *u8) == 101 or *((start as u64 + i) as *u8) == 69) {
+        i += 1
+        mut neg: bool = false
+        if i < len {
+            let sc = *((start as u64 + i) as *u8)
+            if sc == 45 { neg = true; i += 1 }
+            elif sc == 43 { i += 1 }
+        }
+        mut exp: i32 = 0
+        while i < len {
+            let c = *((start as u64 + i) as *u8)
+            if c == 95 { i += 1; continue }
+            if sh_is_digit(c) {
+                exp = exp * 10 + ((c - 48) as i32)
+            }
+            i += 1
+        }
+        mut k: i32 = 0
+        while k < exp {
+            if neg { val = val * 0.1 } else { val = val * 10.0 }
+            k += 1
+        }
+    }
+    return val
+}
+
+fn sh_lex_ident(lx: *ShLexer, out: *ShToken) -> i32 {
+    let start = (lx.src as u64 + lx.pos) as *u8
+    let start_pos = lx.pos
+    let line = lx.line
+    let col = lx.col
+    while lx.pos < lx.len and sh_is_alnum(sh_peek_at(lx, 0)) {
+        sh_advance(lx)
+    }
+    let length = lx.pos - start_pos
+    let kind = sh_lookup_keyword(start, length)
+    lx.prev_was_newline = false
+    return sh_set_tok(out, kind, start, length, line, col)
+}
+
+fn sh_lex_number(lx: *ShLexer, out: *ShToken) -> i32 {
+    let start = (lx.src as u64 + lx.pos) as *u8
+    let start_pos = lx.pos
+    let line = lx.line
+    let col = lx.col
+
+    let c0 = sh_peek_at(lx, 0)
+    let c1 = sh_peek_at(lx, 1)
+
+    // Hex: 0x...
+    if c0 == 48 and (c1 == 120 or c1 == 88) {
+        sh_advance(lx)
+        sh_advance(lx)
+        mut val: u64 = 0
+        mut has_digits: bool = false
+        while lx.pos < lx.len {
+            let c = sh_peek_at(lx, 0)
+            if c == 95 { sh_advance(lx); continue }
+            if not sh_is_hex_digit(c) { break }
+            has_digits = true
+            let d = sh_hex_val(c) as u64
+            val = (val << 4) | d
+            sh_advance(lx)
+        }
+        let length = lx.pos - start_pos
+        lx.prev_was_newline = false
+        if not has_digits {
+            return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+        }
+        sh_set_tok(out, TOK_INT, start, length, line, col)
+        out.int_val = val
+        return TOK_INT
+    }
+
+    // Binary: 0b...
+    if c0 == 48 and (c1 == 98 or c1 == 66) {
+        sh_advance(lx)
+        sh_advance(lx)
+        mut val: u64 = 0
+        mut has_digits: bool = false
+        while lx.pos < lx.len {
+            let c = sh_peek_at(lx, 0)
+            if c == 95 { sh_advance(lx); continue }
+            if not sh_is_bin_digit(c) { break }
+            has_digits = true
+            val = (val << 1) | ((c - 48) as u64)
+            sh_advance(lx)
+        }
+        let length = lx.pos - start_pos
+        lx.prev_was_newline = false
+        if not has_digits {
+            return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+        }
+        sh_set_tok(out, TOK_INT, start, length, line, col)
+        out.int_val = val
+        return TOK_INT
+    }
+
+    // Decimal veya float
+    mut is_float: bool = false
+    mut int_val: u64 = 0
+    while lx.pos < lx.len {
+        let c = sh_peek_at(lx, 0)
+        if c == 95 { sh_advance(lx); continue }
+        if not sh_is_digit(c) { break }
+        int_val = int_val * 10 + ((c - 48) as u64)
+        sh_advance(lx)
+    }
+
+    // '0..10' aralik operatorunu bolmemek icin '.' sonrasi rakam kontrolu
+    if sh_peek_at(lx, 0) == 46 and sh_is_digit(sh_peek_at(lx, 1)) {
+        is_float = true
+        sh_advance(lx)
+        while lx.pos < lx.len {
+            let c = sh_peek_at(lx, 0)
+            if c == 95 { sh_advance(lx); continue }
+            if not sh_is_digit(c) { break }
+            sh_advance(lx)
+        }
+    }
+
+    let ec = sh_peek_at(lx, 0)
+    if ec == 101 or ec == 69 {
+        let n1 = sh_peek_at(lx, 1)
+        let n2 = sh_peek_at(lx, 2)
+        if sh_is_digit(n1) or ((n1 == 43 or n1 == 45) and sh_is_digit(n2)) {
+            is_float = true
+            sh_advance(lx)
+            let sc = sh_peek_at(lx, 0)
+            if sc == 43 or sc == 45 {
+                sh_advance(lx)
+            }
+            while lx.pos < lx.len {
+                let c = sh_peek_at(lx, 0)
+                if c == 95 { sh_advance(lx); continue }
+                if not sh_is_digit(c) { break }
+                sh_advance(lx)
+            }
+        }
+    }
+
+    let length = lx.pos - start_pos
+    lx.prev_was_newline = false
+    if not is_float {
+        sh_set_tok(out, TOK_INT, start, length, line, col)
+        out.int_val = int_val
+        return TOK_INT
+    }
+    sh_set_tok(out, TOK_FLOAT, start, length, line, col)
+    out.float_val = sh_parse_f64(start, length)
+    return TOK_FLOAT
+}
+
+fn sh_lex_string(lx: *ShLexer, out: *ShToken) -> i32 {
+    let start = (lx.src as u64 + lx.pos) as *u8
+    let start_pos = lx.pos
+    let line = lx.line
+    let col = lx.col
+    sh_advance(lx) // '"'
+    mut ok: bool = true
+    while lx.pos < lx.len {
+        let c = sh_peek_at(lx, 0)
+        if c == 34 {
+            sh_advance(lx)
+            let length = lx.pos - start_pos
+            lx.prev_was_newline = false
+            mut kind: i32 = TOK_STRING
+            if not ok { kind = TOK_ERROR }
+            return sh_set_tok(out, kind, start, length, line, col)
+        }
+        if c == 10 { break }
+        if c == 92 {
+            sh_advance(lx)
+            mut dummy: u64 = 0
+            if not sh_parse_escape(lx, &dummy) {
+                ok = false
+            }
+        } else {
+            sh_advance(lx)
+        }
+    }
+    let length = lx.pos - start_pos
+    lx.prev_was_newline = false
+    return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+}
+
+fn sh_lex_char(lx: *ShLexer, out: *ShToken) -> i32 {
+    let start = (lx.src as u64 + lx.pos) as *u8
+    let start_pos = lx.pos
+    let line = lx.line
+    let col = lx.col
+    sh_advance(lx) // '\''
+    if lx.pos >= lx.len or sh_peek_at(lx, 0) == 39 or sh_peek_at(lx, 0) == 10 {
+        if sh_peek_at(lx, 0) == 39 { sh_advance(lx) }
+        let length = lx.pos - start_pos
+        lx.prev_was_newline = false
+        return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+    }
+    mut ch_val: u64 = 0
+    mut ok: bool = true
+    if sh_peek_at(lx, 0) == 92 {
+        sh_advance(lx)
+        if not sh_parse_escape(lx, &ch_val) {
+            ok = false
+        }
+    } else {
+        ch_val = sh_advance(lx) as u64
+    }
+    if sh_peek_at(lx, 0) != 39 {
+        while lx.pos < lx.len and sh_peek_at(lx, 0) != 39 and sh_peek_at(lx, 0) != 10 {
+            sh_advance(lx)
+        }
+        if sh_peek_at(lx, 0) == 39 { sh_advance(lx) }
+        let length = lx.pos - start_pos
+        lx.prev_was_newline = false
+        return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+    }
+    sh_advance(lx)
+    let length = lx.pos - start_pos
+    lx.prev_was_newline = false
+    if not ok {
+        return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+    }
+    sh_set_tok(out, TOK_CHAR, start, length, line, col)
+    out.int_val = ch_val
+    return TOK_CHAR
 }
 
 pub fn sh_lexer_next(lx: *ShLexer, out: *ShToken) -> i32 {
-    if lx == null or out == null or lx.src == null {
-        return TK_EOF
-    }
-    sh_skip_ws_and_comments(lx)
-    let ch = sh_at(lx, 0)
-    out.start = lx.pos
-    out.line = lx.line
-
-    if ch == 0 {
-        out.kind = TK_EOF
-        out.len = 0
-        return TK_EOF
-    }
-
-    if sh_is_alpha(ch) {
-        while sh_is_alnum(sh_at(lx, 0)) {
-            lx.pos += 1
-        }
-        out.len = lx.pos - out.start
-        out.kind = sh_ident_kind(lx.src, out.start, out.len)
-        return out.kind
-    }
-
-    if sh_is_digit(ch) {
-        while sh_is_alnum(sh_at(lx, 0)) or sh_at(lx, 0) == 95 {
-            lx.pos += 1
-        }
-        out.len = lx.pos - out.start
-        out.kind = TK_INT
-        return TK_INT
-    }
-
-    if ch == 34 { // '"'
-        lx.pos += 1
-        while sh_at(lx, 0) != 0 and sh_at(lx, 0) != 34 {
-            if sh_at(lx, 0) == 92 and sh_at(lx, 1) != 0 {
-                lx.pos += 2
-            } else {
-                lx.pos += 1
+    if lx == null or out == null { return TOK_EOF }
+    while true {
+        while lx.pos < lx.len {
+            let c = sh_peek_at(lx, 0)
+            if c == 32 or c == 9 or c == 13 {
+                sh_advance(lx)
+                continue
             }
+            if c == 47 and sh_peek_at(lx, 1) == 47 { // '//'
+                sh_advance(lx)
+                sh_advance(lx)
+                while lx.pos < lx.len and sh_peek_at(lx, 0) != 10 {
+                    sh_advance(lx)
+                }
+                continue
+            }
+            if c == 47 and sh_peek_at(lx, 1) == 42 { // '/*'
+                let cstart = (lx.src as u64 + lx.pos) as *u8
+                let cstart_pos = lx.pos
+                let cline = lx.line
+                let ccol = lx.col
+                sh_advance(lx)
+                sh_advance(lx)
+                mut closed: bool = false
+                while lx.pos < lx.len {
+                    if sh_peek_at(lx, 0) == 42 and sh_peek_at(lx, 1) == 47 {
+                        sh_advance(lx)
+                        sh_advance(lx)
+                        closed = true
+                        break
+                    }
+                    sh_advance(lx)
+                }
+                if not closed {
+                    let clen = lx.pos - cstart_pos
+                    lx.prev_was_newline = false
+                    return sh_set_tok(out, TOK_ERROR, cstart, clen, cline, ccol)
+                }
+                continue
+            }
+            break
         }
-        if sh_at(lx, 0) == 34 { lx.pos += 1 }
-        out.len = lx.pos - out.start
-        out.kind = TK_STRING
-        return TK_STRING
+
+        if lx.pos >= lx.len {
+            let eof_p = (lx.src as u64 + lx.pos) as *u8
+            return sh_set_tok(out, TOK_EOF, eof_p, 0, lx.line, lx.col)
+        }
+
+        if sh_peek_at(lx, 0) == 10 {
+            let nl_start = (lx.src as u64 + lx.pos) as *u8
+            let nl_line = lx.line
+            let nl_col = lx.col
+            sh_advance(lx)
+            if not lx.prev_was_newline {
+                lx.prev_was_newline = true
+                return sh_set_tok(out, TOK_NEWLINE, nl_start, 1, nl_line, nl_col)
+            }
+            continue
+        }
+        break
     }
 
-    if ch == 45 and sh_at(lx, 1) == 62 { // '->'
-        lx.pos += 2
-        out.len = 2
-        out.kind = TK_ARROW
-        return TK_ARROW
+    let c = sh_peek_at(lx, 0)
+    if sh_is_alpha(c) { return sh_lex_ident(lx, out) }
+    if sh_is_digit(c) { return sh_lex_number(lx, out) }
+    if c == 34 { return sh_lex_string(lx, out) }
+    if c == 39 { return sh_lex_char(lx, out) }
+
+    let start = (lx.src as u64 + lx.pos) as *u8
+    let line = lx.line
+    let col = lx.col
+    sh_advance(lx)
+    lx.prev_was_newline = false
+
+    if c == 64 { return sh_set_tok(out, TOK_AT, start, 1, line, col) }
+    if c == 37 { return sh_set_tok(out, TOK_PERCENT, start, 1, line, col) }
+    if c == 126 { return sh_set_tok(out, TOK_TILDE, start, 1, line, col) }
+    if c == 44 { return sh_set_tok(out, TOK_COMMA, start, 1, line, col) }
+    if c == 59 { return sh_set_tok(out, TOK_SEMI, start, 1, line, col) }
+    if c == 40 { return sh_set_tok(out, TOK_LPAREN, start, 1, line, col) }
+    if c == 41 { return sh_set_tok(out, TOK_RPAREN, start, 1, line, col) }
+    if c == 123 { return sh_set_tok(out, TOK_LBRACE, start, 1, line, col) }
+    if c == 125 { return sh_set_tok(out, TOK_RBRACE, start, 1, line, col) }
+    if c == 91 { return sh_set_tok(out, TOK_LBRACKET, start, 1, line, col) }
+    if c == 93 { return sh_set_tok(out, TOK_RBRACKET, start, 1, line, col) }
+
+    if c == 43 { // '+'
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_PLUS_EQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_PLUS, start, 1, line, col)
     }
-    if ch == 61 and sh_at(lx, 1) == 61 { // '=='
-        lx.pos += 2
-        out.len = 2
-        out.kind = TK_EQEQ
-        return TK_EQEQ
+    if c == 45 { // '-'
+        if sh_peek_at(lx, 0) == 62 { sh_advance(lx); return sh_set_tok(out, TOK_ARROW, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_MINUS_EQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_MINUS, start, 1, line, col)
+    }
+    if c == 42 { // '*'
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_STAR_EQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_STAR, start, 1, line, col)
+    }
+    if c == 47 { // '/'
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_SLASH_EQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_SLASH, start, 1, line, col)
+    }
+    if c == 38 { // '&'
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_AMP_EQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_AMP, start, 1, line, col)
+    }
+    if c == 124 { // '|'
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_PIPE_EQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_PIPE, start, 1, line, col)
+    }
+    if c == 94 { // '^'
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_CARET_EQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_CARET, start, 1, line, col)
+    }
+    if c == 60 { // '<'
+        if sh_peek_at(lx, 0) == 60 { sh_advance(lx); return sh_set_tok(out, TOK_SHL, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_LE, start, 2, line, col) }
+        return sh_set_tok(out, TOK_LT, start, 1, line, col)
+    }
+    if c == 62 { // '>'
+        if sh_peek_at(lx, 0) == 62 { sh_advance(lx); return sh_set_tok(out, TOK_SHR, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_GE, start, 2, line, col) }
+        return sh_set_tok(out, TOK_GT, start, 1, line, col)
+    }
+    if c == 61 { // '='
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_EQEQ, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 62 { sh_advance(lx); return sh_set_tok(out, TOK_FAT_ARROW, start, 2, line, col) }
+        return sh_set_tok(out, TOK_EQ, start, 1, line, col)
+    }
+    if c == 33 { // '!'
+        if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_NEQ, start, 2, line, col) }
+        return sh_set_tok(out, TOK_ERROR, start, 1, line, col)
+    }
+    if c == 46 { // '.'
+        if sh_peek_at(lx, 0) == 46 {
+            sh_advance(lx)
+            if sh_peek_at(lx, 0) == 61 {
+                sh_advance(lx)
+                return sh_set_tok(out, TOK_DOTDOT_EQ, start, 3, line, col)
+            }
+            return sh_set_tok(out, TOK_DOTDOT, start, 2, line, col)
+        }
+        return sh_set_tok(out, TOK_DOT, start, 1, line, col)
+    }
+    if c == 58 { // ':'
+        if sh_peek_at(lx, 0) == 58 { sh_advance(lx); return sh_set_tok(out, TOK_COLONCOLON, start, 2, line, col) }
+        return sh_set_tok(out, TOK_COLON, start, 1, line, col)
     }
 
-    lx.pos += 1
-    out.len = 1
-    if ch == 40 { out.kind = TK_LPAREN; return TK_LPAREN }
-    if ch == 41 { out.kind = TK_RPAREN; return TK_RPAREN }
-    if ch == 123 { out.kind = TK_LBRACE; return TK_LBRACE }
-    if ch == 125 { out.kind = TK_RBRACE; return TK_RBRACE }
-    if ch == 58 { out.kind = TK_COLON; return TK_COLON }
-    if ch == 44 { out.kind = TK_COMMA; return TK_COMMA }
-    if ch == 43 { out.kind = TK_PLUS; return TK_PLUS }
-    if ch == 45 { out.kind = TK_MINUS; return TK_MINUS }
-    if ch == 42 { out.kind = TK_STAR; return TK_STAR }
-    if ch == 47 { out.kind = TK_SLASH; return TK_SLASH }
-    if ch == 61 { out.kind = TK_EQ; return TK_EQ }
-    out.kind = TK_OTHER
-    return TK_OTHER
+    return sh_set_tok(out, TOK_ERROR, start, 1, line, col)
+}
+
+pub fn sh_lexer_tokenize_all(src: *u8, len: u64, out_tokens: *ShToken, max_tokens: u64) -> u64 {
+    mut lx: ShLexer
+    sh_lexer_init(&lx, src, len)
+    mut count: u64 = 0
+    while count < max_tokens {
+        let slot = (out_tokens as u64 + count * sizeof(ShToken)) as *ShToken
+        let kind = sh_lexer_next(&lx, slot)
+        count += 1
+        if kind == TOK_EOF { break }
+    }
+    return count
 }

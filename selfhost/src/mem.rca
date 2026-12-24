@@ -1,0 +1,259 @@
+// Roca Self-Host Derleyici - Bellek, Arena, Buffer ve String Yardimcilari
+// Saf Roca, Zero-Libc, Freestanding uyumlu
+
+pub fn sh_memset(dst: *u8, val: u8, n: u64) {
+    if dst == null { return }
+    mut i: u64 = 0
+    while i < n {
+        let p = (dst as u64 + i) as *u8
+        *p = val
+        i += 1
+    }
+}
+
+pub fn sh_memcpy(dst: *u8, src: *u8, n: u64) {
+    if dst == null or src == null { return }
+    mut i: u64 = 0
+    while i < n {
+        let dp = (dst as u64 + i) as *u8
+        let sp = (src as u64 + i) as *u8
+        *dp = *sp
+        i += 1
+    }
+}
+
+pub fn sh_memcmp(a: *u8, b: *u8, n: u64) -> i32 {
+    mut i: u64 = 0
+    while i < n {
+        let ap = (a as u64 + i) as *u8
+        let bp = (b as u64 + i) as *u8
+        if *ap != *bp {
+            return (*ap as i32) - (*bp as i32)
+        }
+        i += 1
+    }
+    return 0
+}
+
+pub fn sh_strlen(s: *u8) -> u64 {
+    if s == null { return 0 }
+    mut n: u64 = 0
+    while true {
+        let p = (s as u64 + n) as *u8
+        if *p == 0 { return n }
+        n += 1
+    }
+    return n
+}
+
+pub fn sh_streq(a: *u8, b: *u8) -> bool {
+    if a == null or b == null { return a == b }
+    mut i: u64 = 0
+    while true {
+        let ap = (a as u64 + i) as *u8
+        let bp = (b as u64 + i) as *u8
+        let ac = *ap
+        let bc = *bp
+        if ac != bc { return false }
+        if ac == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn sh_streq_n(a: *u8, alen: u64, b: *u8) -> bool {
+    if a == null or b == null { return false }
+    mut i: u64 = 0
+    while i < alen {
+        let bp = (b as u64 + i) as *u8
+        let bc = *bp
+        if bc == 0 { return false }
+        let ap = (a as u64 + i) as *u8
+        if *ap != bc { return false }
+        i += 1
+    }
+    let endp = (b as u64 + alen) as *u8
+    return *endp == 0
+}
+
+pub fn sh_streq_nn(a: *u8, alen: u64, b: *u8, blen: u64) -> bool {
+    if alen != blen { return false }
+    if a == null or b == null { return alen == 0 }
+    return sh_memcmp(a, b, alen) == 0
+}
+
+pub fn sh_strhash_n(s: *u8, len: u64) -> u64 {
+    // FNV-1a 64-bit
+    mut h: u64 = 0xcbf29ce484222325
+    mut i: u64 = 0
+    while i < len {
+        let p = (s as u64 + i) as *u8
+        h = h ^ (*p as u64)
+        h = h * 0x100000001b3
+        i += 1
+    }
+    return h
+}
+
+// ============================================================
+// Bump Arena Allocator
+// ============================================================
+pub struct ShArena {
+    pub base: *u8
+    pub cap: u64
+    pub off: u64
+}
+
+pub fn sh_arena_init(a: *ShArena, base: *u8, cap: u64) {
+    a.base = base
+    a.cap = cap
+    a.off = 0
+}
+
+pub fn sh_arena_reset(a: *ShArena) {
+    a.off = 0
+}
+
+pub fn sh_arena_alloc_aligned(a: *ShArena, size: u64, align: u64) -> *u8 {
+    mut al: u64 = align
+    if al == 0 { al = 8 }
+    let mask = al - 1
+    let aligned = (a.off + mask) & (~mask)
+    if aligned + size > a.cap {
+        return null
+    }
+    let ptr = (a.base as u64 + aligned) as *u8
+    sh_memset(ptr, 0, size)
+    a.off = aligned + size
+    return ptr
+}
+
+pub fn sh_arena_alloc(a: *ShArena, size: u64) -> *u8 {
+    return sh_arena_alloc_aligned(a, size, 8)
+}
+
+pub fn sh_arena_strdup_n(a: *ShArena, s: *u8, len: u64) -> *u8 {
+    let dst = sh_arena_alloc_aligned(a, len + 1, 1)
+    if dst == null { return null }
+    if s != null and len > 0 {
+        sh_memcpy(dst, s, len)
+    }
+    let endp = (dst as u64 + len) as *u8
+    *endp = 0
+    return dst
+}
+
+pub fn sh_arena_strdup(a: *ShArena, s: *u8) -> *u8 {
+    if s == null { return null }
+    return sh_arena_strdup_n(a, s, sh_strlen(s))
+}
+
+// ============================================================
+// Sabit/Genisletilebilir Bayt Buffer (Makine kodu & IR icin)
+// ============================================================
+pub struct ShBuf {
+    pub data: *u8
+    pub len: u64
+    pub cap: u64
+    pub overflow: bool
+}
+
+pub fn sh_buf_init(b: *ShBuf, data: *u8, cap: u64) {
+    b.data = data
+    b.len = 0
+    b.cap = cap
+    b.overflow = false
+}
+
+pub fn sh_buf_reset(b: *ShBuf) {
+    b.len = 0
+    b.overflow = false
+}
+
+pub fn sh_buf_push_u8(b: *ShBuf, v: u8) {
+    if b.len + 1 > b.cap {
+        b.overflow = true
+        return
+    }
+    let p = (b.data as u64 + b.len) as *u8
+    *p = v
+    b.len += 1
+}
+
+pub fn sh_buf_push_u16(b: *ShBuf, v: u16) {
+    sh_buf_push_u8(b, (v & 0xFF) as u8)
+    sh_buf_push_u8(b, ((v >> 8) & 0xFF) as u8)
+}
+
+pub fn sh_buf_push_u32(b: *ShBuf, v: u32) {
+    sh_buf_push_u8(b, (v & 0xFF) as u8)
+    sh_buf_push_u8(b, ((v >> 8) & 0xFF) as u8)
+    sh_buf_push_u8(b, ((v >> 16) & 0xFF) as u8)
+    sh_buf_push_u8(b, ((v >> 24) & 0xFF) as u8)
+}
+
+pub fn sh_buf_push_i32(b: *ShBuf, v: i32) {
+    sh_buf_push_u32(b, v as u32)
+}
+
+pub fn sh_buf_push_u64(b: *ShBuf, v: u64) {
+    sh_buf_push_u32(b, (v & 0xFFFFFFFF) as u32)
+    sh_buf_push_u32(b, ((v >> 32) & 0xFFFFFFFF) as u32)
+}
+
+pub fn sh_buf_push_bytes(b: *ShBuf, src: *u8, n: u64) {
+    if src == null or n == 0 { return }
+    if b.len + n > b.cap {
+        b.overflow = true
+        return
+    }
+    let dst = (b.data as u64 + b.len) as *u8
+    sh_memcpy(dst, src, n)
+    b.len += n
+}
+
+pub fn sh_buf_push_zeros(b: *ShBuf, n: u64) {
+    if n == 0 { return }
+    if b.len + n > b.cap {
+        b.overflow = true
+        return
+    }
+    let dst = (b.data as u64 + b.len) as *u8
+    sh_memset(dst, 0, n)
+    b.len += n
+}
+
+pub fn sh_buf_push_cstr(b: *ShBuf, s: *u8) {
+    if s == null { return }
+    sh_buf_push_bytes(b, s, sh_strlen(s))
+}
+
+pub fn sh_buf_patch_u32(b: *ShBuf, off: u64, v: u32) {
+    if off + 4 > b.len { return }
+    let p0 = (b.data as u64 + off) as *u8
+    let p1 = (b.data as u64 + off + 1) as *u8
+    let p2 = (b.data as u64 + off + 2) as *u8
+    let p3 = (b.data as u64 + off + 3) as *u8
+    *p0 = (v & 0xFF) as u8
+    *p1 = ((v >> 8) & 0xFF) as u8
+    *p2 = ((v >> 16) & 0xFF) as u8
+    *p3 = ((v >> 24) & 0xFF) as u8
+}
+
+pub fn sh_buf_patch_i32(b: *ShBuf, off: u64, v: i32) {
+    sh_buf_patch_u32(b, off, v as u32)
+}
+
+pub fn sh_buf_patch_u64(b: *ShBuf, off: u64, v: u64) {
+    if off + 8 > b.len { return }
+    sh_buf_patch_u32(b, off, (v & 0xFFFFFFFF) as u32)
+    sh_buf_patch_u32(b, off + 4, ((v >> 32) & 0xFFFFFFFF) as u32)
+}
+
+pub fn sh_buf_align(b: *ShBuf, align: u64) {
+    if align <= 1 { return }
+    let rem = b.len % align
+    if rem != 0 {
+        sh_buf_push_zeros(b, align - rem)
+    }
+}

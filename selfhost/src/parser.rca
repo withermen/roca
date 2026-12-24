@@ -1,197 +1,1350 @@
-// Roca Self-Host Derleyici - Parser (Saf Roca, Zero-Libc, Freestanding)
+// Roca Self-Host Derleyici - Tam Parser (src/parser.c 1:1 karsiligi)
+// Saf Roca, Zero-Libc, Freestanding uyumlu (ShArena tabanli)
+import mem
 import token
 import lexer
-
-pub struct ShFuncSummary {
-    pub name_start: u64
-    pub name_len: u64
-    pub param_count: i32
-    pub has_ret_int: bool
-    pub ret_int_val: i64
-}
+import ast
 
 pub struct ShParser {
-    pub lx: ShLexer
+    pub lex: *ShLexer
+    pub arena: *ShArena
     pub cur: ShToken
+    pub peek: ShToken
+    pub has_peek: bool
     pub had_error: bool
-    pub error_count: i32
-    pub fn_count: i32
-    pub stmt_count: i32
-    pub expr_count: i32
-    pub struct_count: i32
-    pub last_fn: ShFuncSummary
+    pub panic_mode: bool
+    pub allow_struct_lit: bool
+    pub err_count: i32
+    pub first_err_line: i32
+    pub first_err_msg: *u8
 }
 
-pub fn sh_parser_init(p: *ShParser, src: *u8) {
-    if p == null { return }
-    sh_lexer_init(&p.lx, src)
+pub fn sh_parser_init(p: *ShParser, lex: *ShLexer, arena: *ShArena) {
+    p.lex = lex
+    p.arena = arena
+    p.has_peek = false
     p.had_error = false
-    p.error_count = 0
-    p.fn_count = 0
-    p.stmt_count = 0
-    p.expr_count = 0
-    p.struct_count = 0
-    p.last_fn.name_start = 0
-    p.last_fn.name_len = 0
-    p.last_fn.param_count = 0
-    p.last_fn.has_ret_int = false
-    p.last_fn.ret_int_val = 0
-    sh_lexer_next(&p.lx, &p.cur)
+    p.panic_mode = false
+    p.allow_struct_lit = true
+    p.err_count = 0
+    p.first_err_line = 0
+    p.first_err_msg = null
+    sh_p_advance(p)
 }
 
-fn sh_advance(p: *ShParser) {
-    sh_lexer_next(&p.lx, &p.cur)
+fn sh_p_tok_str(p: *ShParser, t: *ShToken) -> *u8 {
+    return sh_arena_strdup_n(p.arena, t.start, t.length)
 }
 
-fn sh_error(p: *ShParser) {
+fn sh_p_tok_eq(t: *ShToken, s: *u8) -> bool {
+    return sh_streq_n(t.start, t.length, s)
+}
+
+fn sh_p_error_at(p: *ShParser, t: *ShToken, msg: *u8) {
+    if p.panic_mode { return }
     p.had_error = true
-    p.error_count += 1
+    p.panic_mode = true
+    if p.err_count == 0 {
+        p.first_err_line = t.line
+        p.first_err_msg = msg
+    }
+    p.err_count += 1
 }
 
-fn sh_expect(p: *ShParser, kind: i32) -> bool {
+fn sh_p_error_cur(p: *ShParser, msg: *u8) {
+    sh_p_error_at(p, &p.cur, msg)
+}
+
+fn sh_p_advance(p: *ShParser) {
+    if p.has_peek {
+        sh_tok_copy(&p.cur, &p.peek)
+        p.has_peek = false
+    } else {
+        sh_lexer_next(p.lex, &p.cur)
+    }
+    if p.cur.kind == TOK_ERROR and not p.panic_mode {
+        sh_p_error_cur(p, "Gecersiz token")
+    }
+}
+
+fn sh_p_peek(p: *ShParser) -> *ShToken {
+    if not p.has_peek {
+        sh_lexer_next(p.lex, &p.peek)
+        p.has_peek = true
+    }
+    return &p.peek
+}
+
+fn sh_p_match(p: *ShParser, kind: i32) -> bool {
     if p.cur.kind == kind {
-        sh_advance(p)
+        sh_p_advance(p)
         return true
     }
-    sh_error(p)
     return false
 }
 
-fn sh_parse_int_val(src: *u8, start: u64, len: u64) -> i64 {
-    mut val: i64 = 0
+fn sh_p_expect(p: *ShParser, kind: i32, msg: *u8) -> bool {
+    if p.cur.kind == kind {
+        sh_p_advance(p)
+        return true
+    }
+    sh_p_error_cur(p, msg)
+    return false
+}
+
+fn sh_p_skip_newlines(p: *ShParser) {
+    while p.cur.kind == TOK_NEWLINE {
+        sh_p_advance(p)
+    }
+}
+
+fn sh_p_skip_seps(p: *ShParser) {
+    while p.cur.kind == TOK_NEWLINE or p.cur.kind == TOK_SEMI {
+        sh_p_advance(p)
+    }
+}
+
+fn sh_p_sync_stmt(p: *ShParser) {
+    p.panic_mode = false
+    while p.cur.kind != TOK_EOF {
+        if p.cur.kind == TOK_NEWLINE or p.cur.kind == TOK_SEMI {
+            sh_p_advance(p)
+            return
+        }
+        let k = p.cur.kind
+        if k == TOK_RBRACE or k == TOK_LET or k == TOK_MUT or k == TOK_IF or k == TOK_MATCH {
+            return
+        }
+        if k == TOK_WHILE or k == TOK_FOR or k == TOK_RETURN or k == TOK_BREAK or k == TOK_CONTINUE {
+            return
+        }
+        if k == TOK_DEFER or k == TOK_ASM or k == TOK_FN or k == TOK_STRUCT or k == TOK_UNION {
+            return
+        }
+        if k == TOK_ENUM or k == TOK_TYPE or k == TOK_CONST or k == TOK_IMPORT {
+            return
+        }
+        sh_p_advance(p)
+    }
+}
+
+fn sh_p_expect_stmt_end(p: *ShParser) {
+    let k = p.cur.kind
+    if k == TOK_NEWLINE or k == TOK_SEMI {
+        sh_p_skip_seps(p)
+    } elif k == TOK_RBRACE or k == TOK_EOF {
+        return
+    } else {
+        sh_p_error_cur(p, "Deyim sonunda yeni satir veya ';' bekleniyordu")
+    }
+}
+
+fn sh_p_hex_digit(c: u8) -> i32 {
+    if c >= 48 and c <= 57 { return (c - 48) as i32 }
+    if c >= 97 and c <= 102 { return (c - 97 + 10) as i32 }
+    if c >= 65 and c <= 70 { return (c - 65 + 10) as i32 }
+    return -1
+}
+
+fn sh_p_decode_string(p: *ShParser, t: *ShToken, out_len: *u64) -> *u8 {
+    if t.length < 2 {
+        *out_len = 0
+        return sh_arena_strdup_n(p.arena, "", 0)
+    }
+    let src = (t.start as u64 + 1) as *u8
+    let raw_len = t.length - 2
+    let buf = sh_arena_alloc_aligned(p.arena, raw_len + 1, 1)
+    if buf == null {
+        *out_len = 0
+        return null
+    }
     mut i: u64 = 0
-    while i < len {
-        let ch = *((src as u64 + start + i) as *u8)
-        if ch >= 48 and ch <= 57 {
-            val = val * 10 + (ch - 48) as i64
+    mut j: u64 = 0
+    while i < raw_len {
+        let c = *((src as u64 + i) as *u8)
+        if c == 92 and i + 1 < raw_len { // '\\'
+            i += 1
+            let e = *((src as u64 + i) as *u8)
+            mut outc: u8 = e
+            if e == 110 { outc = 10 }       // '\n'
+            elif e == 114 { outc = 13 }     // '\r'
+            elif e == 116 { outc = 9 }      // '\t'
+            elif e == 92 { outc = 92 }      // '\\'
+            elif e == 34 { outc = 34 }      // '\"'
+            elif e == 39 { outc = 39 }      // '\''
+            elif e == 48 { outc = 0 }       // '\0'
+            elif e == 120 and i + 2 < raw_len { // '\xHH'
+                let h1 = sh_p_hex_digit(*((src as u64 + i + 1) as *u8))
+                let h2 = sh_p_hex_digit(*((src as u64 + i + 2) as *u8))
+                if h1 >= 0 and h2 >= 0 {
+                    outc = ((h1 << 4) | h2) as u8
+                    i += 2
+                }
+            }
+            *((buf as u64 + j) as *u8) = outc
+            j += 1
+        } else {
+            *((buf as u64 + j) as *u8) = c
+            j += 1
         }
         i += 1
     }
-    return val
+    *((buf as u64 + j) as *u8) = 0
+    *out_len = j
+    return buf
 }
 
-fn sh_parse_expr(p: *ShParser) {
-    p.expr_count += 1
-    if p.cur.kind == TK_INT or p.cur.kind == TK_IDENT or p.cur.kind == TK_STRING {
-        sh_advance(p)
-    } elif p.cur.kind == TK_LPAREN {
-        sh_advance(p)
-        sh_parse_expr(p)
-        sh_expect(p, TK_RPAREN)
-    } else {
-        sh_advance(p)
+// ============================================================
+// Tip Cozucu (ShTypeNode)
+// ============================================================
+fn sh_p_prim_kind(t: *ShToken) -> i32 {
+    if sh_p_tok_eq(t, "i8") { return TYPE_I8 }
+    if sh_p_tok_eq(t, "i16") { return TYPE_I16 }
+    if sh_p_tok_eq(t, "i32") { return TYPE_I32 }
+    if sh_p_tok_eq(t, "i64") { return TYPE_I64 }
+    if sh_p_tok_eq(t, "u8") { return TYPE_U8 }
+    if sh_p_tok_eq(t, "u16") { return TYPE_U16 }
+    if sh_p_tok_eq(t, "u32") { return TYPE_U32 }
+    if sh_p_tok_eq(t, "u64") { return TYPE_U64 }
+    if sh_p_tok_eq(t, "f32") { return TYPE_F32 }
+    if sh_p_tok_eq(t, "f64") { return TYPE_F64 }
+    if sh_p_tok_eq(t, "bool") { return TYPE_BOOL }
+    if sh_p_tok_eq(t, "usize") { return TYPE_USIZE }
+    if sh_p_tok_eq(t, "void") { return TYPE_VOID }
+    return -1
+}
+
+fn sh_parse_type(p: *ShParser) -> *ShTypeNode {
+    let line = p.cur.line
+    let col = p.cur.col
+
+    if sh_p_match(p, TOK_STAR) {
+        let is_vol = sh_p_match(p, TOK_VOLATILE)
+        let elem = sh_parse_type(p)
+        return sh_ast_type_ptr(p.arena, elem, is_vol, line, col)
     }
-    while p.cur.kind == TK_PLUS or p.cur.kind == TK_MINUS or p.cur.kind == TK_STAR or p.cur.kind == TK_SLASH or p.cur.kind == TK_EQEQ {
-        sh_advance(p)
-        p.expr_count += 1
-        if p.cur.kind == TK_INT or p.cur.kind == TK_IDENT or p.cur.kind == TK_STRING {
-            sh_advance(p)
+
+    if sh_p_match(p, TOK_LBRACKET) {
+        if sh_p_match(p, TOK_RBRACKET) {
+            let elem = sh_parse_type(p)
+            return sh_ast_type_slice(p.arena, elem, line, col)
+        }
+        let sz = sh_parse_expr(p)
+        sh_p_expect(p, TOK_RBRACKET, "Dizi tipi boyutundan sonra ']' bekleniyordu")
+        let elem = sh_parse_type(p)
+        return sh_ast_type_array(p.arena, elem, sz, line, col)
+    }
+
+    if sh_p_match(p, TOK_FN) {
+        sh_p_expect(p, TOK_LPAREN, "'fn' tipi sonrasinda '(' bekleniyordu")
+        mut tmp: [32]*ShTypeNode
+        mut pcount: u64 = 0
+        if p.cur.kind != TOK_RPAREN {
+            while true {
+                if p.cur.kind == TOK_IDENT and sh_p_peek(p).kind == TOK_COLON {
+                    sh_p_advance(p)
+                    sh_p_advance(p)
+                }
+                let pt = sh_parse_type(p)
+                if pcount < 32 {
+                    tmp[pcount] = pt
+                    pcount += 1
+                }
+                if not sh_p_match(p, TOK_COMMA) { break }
+            }
+        }
+        sh_p_expect(p, TOK_RPAREN, "'fn' parametre tiplerinden sonra ')' bekleniyordu")
+        mut ret_t: *ShTypeNode = null
+        if sh_p_match(p, TOK_ARROW) {
+            ret_t = sh_parse_type(p)
+        }
+        mut params: **ShTypeNode = null
+        if pcount > 0 {
+            params = sh_arena_alloc(p.arena, pcount * sizeof(*ShTypeNode)) as **ShTypeNode
+            if params != null {
+                sh_memcpy(params as *u8, (&tmp[0]) as *u8, pcount * sizeof(*ShTypeNode))
+            }
+        }
+        return sh_ast_type_fn(p.arena, params, pcount, ret_t, line, col)
+    }
+
+    if p.cur.kind == TOK_IDENT {
+        mut t: ShToken
+        sh_tok_copy(&t, &p.cur)
+        sh_p_advance(p)
+        let pk = sh_p_prim_kind(&t)
+        if pk >= 0 {
+            return sh_ast_type(p.arena, pk, line, col)
+        }
+        return sh_ast_type_named(p.arena, sh_p_tok_str(p, &t), line, col)
+    }
+
+    sh_p_error_cur(p, "Tip adi bekleniyordu")
+    return sh_ast_type(p.arena, TYPE_VOID, line, col)
+}
+
+// ============================================================
+// Dekorator Cozucu (ShAttrs)
+// ============================================================
+fn sh_parse_attrs(p: *ShParser, out: *ShAttrs) {
+    out.flags = ATTR_NONE
+    out.align = 0
+    out.section_name = null
+
+    while p.cur.kind == TOK_AT {
+        sh_p_advance(p)
+        if p.cur.kind != TOK_IDENT and p.cur.kind != TOK_VOLATILE {
+            sh_p_error_cur(p, "'@' sonrasinda dekorator adi bekleniyordu")
+            break
+        }
+        mut nt: ShToken
+        sh_tok_copy(&nt, &p.cur)
+        sh_p_advance(p)
+        if sh_p_tok_eq(&nt, "packed") {
+            out.flags = out.flags | ATTR_PACKED
+        } elif sh_p_tok_eq(&nt, "inline") {
+            out.flags = out.flags | ATTR_INLINE
+        } elif sh_p_tok_eq(&nt, "volatile") {
+            out.flags = out.flags | ATTR_VOLATILE
+        } elif sh_p_tok_eq(&nt, "export") {
+            out.flags = out.flags | ATTR_EXPORT
+        } elif sh_p_tok_eq(&nt, "likely") {
+            out.flags = out.flags | ATTR_LIKELY
+        } elif sh_p_tok_eq(&nt, "unlikely") {
+            out.flags = out.flags | ATTR_UNLIKELY
+        } elif sh_p_tok_eq(&nt, "align") {
+            sh_p_expect(p, TOK_LPAREN, "@align sonrasinda '(' bekleniyordu")
+            if p.cur.kind == TOK_INT {
+                out.align = p.cur.int_val as u32
+                sh_p_advance(p)
+            } else {
+                sh_p_error_cur(p, "@align icinde tamsayi bekleniyordu")
+            }
+            sh_p_expect(p, TOK_RPAREN, "@align sonrasinda ')' bekleniyordu")
+        } elif sh_p_tok_eq(&nt, "section") {
+            sh_p_expect(p, TOK_LPAREN, "@section sonrasinda '(' bekleniyordu")
+            if p.cur.kind == TOK_STRING {
+                mut slen: u64 = 0
+                out.section_name = sh_p_decode_string(p, &p.cur, &slen)
+                sh_p_advance(p)
+            } else {
+                sh_p_error_cur(p, "@section icinde string literal bekleniyordu")
+            }
+            sh_p_expect(p, TOK_RPAREN, "@section sonrasinda ')' bekleniyordu")
         } else {
-            sh_error(p)
+            sh_p_error_at(p, &nt, "Bilinmeyen dekorator")
+        }
+        sh_p_skip_newlines(p)
+    }
+}
+
+// ============================================================
+// Ifade Cozucu (Precedence Climbing)
+// ============================================================
+fn sh_parse_struct_lit(p: *ShParser, name_tok: *ShToken) -> *ShExpr {
+    let type_name = sh_p_tok_str(p, name_tok)
+    sh_p_advance(p) // '{'
+    mut tmp: [64]ShFieldInit
+    mut count: u64 = 0
+
+    sh_p_skip_newlines(p)
+    while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
+        if p.cur.kind != TOK_IDENT {
+            sh_p_error_cur(p, "Struct literal alan adi bekleniyordu")
+            break
+        }
+        mut ft: ShToken
+        sh_tok_copy(&ft, &p.cur)
+        sh_p_advance(p)
+        sh_p_expect(p, TOK_COLON, "Struct literal alan adindan sonra ':' bekleniyordu")
+        sh_p_skip_newlines(p)
+        let prev = p.allow_struct_lit
+        p.allow_struct_lit = true
+        let val = sh_parse_expr(p)
+        p.allow_struct_lit = prev
+        if count < 64 {
+            tmp[count].name = sh_p_tok_str(p, &ft)
+            tmp[count].value = val
+            count += 1
+        }
+        sh_p_skip_newlines(p)
+        if not sh_p_match(p, TOK_COMMA) {
+            sh_p_skip_newlines(p)
+            break
+        }
+        sh_p_skip_newlines(p)
+    }
+    sh_p_expect(p, TOK_RBRACE, "Struct literal sonunda '}' bekleniyordu")
+
+    let e = sh_ast_expr(p.arena, EXPR_STRUCT_LIT, name_tok.line, name_tok.col)
+    e.name = type_name
+    e.field_count = count
+    if count > 0 {
+        let arr = sh_arena_alloc(p.arena, count * sizeof(ShFieldInit)) as *ShFieldInit
+        if arr != null {
+            sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(ShFieldInit))
+        }
+        e.fields = arr
+    }
+    return e
+}
+
+fn sh_parse_array_lit(p: *ShParser, line: i32, col: i32) -> *ShExpr {
+    mut tmp: [128]*ShExpr
+    mut count: u64 = 0
+    sh_p_skip_newlines(p)
+    while p.cur.kind != TOK_RBRACKET and p.cur.kind != TOK_EOF {
+        let prev = p.allow_struct_lit
+        p.allow_struct_lit = true
+        let el = sh_parse_expr(p)
+        p.allow_struct_lit = prev
+        if count < 128 {
+            tmp[count] = el
+            count += 1
+        }
+        sh_p_skip_newlines(p)
+        if not sh_p_match(p, TOK_COMMA) {
+            sh_p_skip_newlines(p)
+            break
+        }
+        sh_p_skip_newlines(p)
+    }
+    sh_p_expect(p, TOK_RBRACKET, "Dizi literal sonunda ']' bekleniyordu")
+    let e = sh_ast_expr(p.arena, EXPR_ARRAY_LIT, line, col)
+    e.arg_count = count
+    if count > 0 {
+        let arr = sh_arena_alloc(p.arena, count * sizeof(*ShExpr)) as **ShExpr
+        if arr != null {
+            sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(*ShExpr))
+        }
+        e.args = arr
+    }
+    return e
+}
+
+fn sh_parse_primary(p: *ShParser) -> *ShExpr {
+    mut t: ShToken
+    sh_tok_copy(&t, &p.cur)
+    let k = t.kind
+
+    if k == TOK_INT {
+        sh_p_advance(p)
+        return sh_ast_expr_int(p.arena, t.int_val, t.line, t.col)
+    }
+    if k == TOK_FLOAT {
+        sh_p_advance(p)
+        return sh_ast_expr_float(p.arena, t.float_val, t.line, t.col)
+    }
+    if k == TOK_STRING {
+        mut slen: u64 = 0
+        let s = sh_p_decode_string(p, &t, &slen)
+        sh_p_advance(p)
+        return sh_ast_expr_string(p.arena, s, slen, t.line, t.col)
+    }
+    if k == TOK_CHAR {
+        sh_p_advance(p)
+        return sh_ast_expr_char(p.arena, t.int_val, t.line, t.col)
+    }
+    if k == TOK_TRUE {
+        sh_p_advance(p)
+        return sh_ast_expr_bool(p.arena, true, t.line, t.col)
+    }
+    if k == TOK_FALSE {
+        sh_p_advance(p)
+        return sh_ast_expr_bool(p.arena, false, t.line, t.col)
+    }
+    if k == TOK_NULL {
+        sh_p_advance(p)
+        return sh_ast_expr(p.arena, EXPR_NULL, t.line, t.col)
+    }
+    if k == TOK_IDENT {
+        sh_p_advance(p)
+        if p.allow_struct_lit and p.cur.kind == TOK_LBRACE {
+            return sh_parse_struct_lit(p, &t)
+        }
+        return sh_ast_expr_ident(p.arena, sh_p_tok_str(p, &t), t.line, t.col)
+    }
+    if k == TOK_LPAREN {
+        sh_p_advance(p)
+        sh_p_skip_newlines(p)
+        let prev = p.allow_struct_lit
+        p.allow_struct_lit = true
+        let inner = sh_parse_expr(p)
+        p.allow_struct_lit = prev
+        sh_p_skip_newlines(p)
+        sh_p_expect(p, TOK_RPAREN, "Parantez ifadesi sonunda ')' bekleniyordu")
+        return inner
+    }
+    if k == TOK_LBRACKET {
+        sh_p_advance(p)
+        return sh_parse_array_lit(p, t.line, t.col)
+    }
+    if k == TOK_SIZEOF {
+        sh_p_advance(p)
+        sh_p_expect(p, TOK_LPAREN, "sizeof sonrasinda '(' bekleniyordu")
+        let tn = sh_parse_type(p)
+        sh_p_expect(p, TOK_RPAREN, "sizeof sonrasinda ')' bekleniyordu")
+        let e = sh_ast_expr(p.arena, EXPR_SIZEOF, t.line, t.col)
+        e.type_node = tn
+        return e
+    }
+    if k == TOK_ALIGNOF {
+        sh_p_advance(p)
+        sh_p_expect(p, TOK_LPAREN, "alignof sonrasinda '(' bekleniyordu")
+        let tn = sh_parse_type(p)
+        sh_p_expect(p, TOK_RPAREN, "alignof sonrasinda ')' bekleniyordu")
+        let e = sh_ast_expr(p.arena, EXPR_ALIGNOF, t.line, t.col)
+        e.type_node = tn
+        return e
+    }
+    if k == TOK_IF or k == TOK_ELIF {
+        sh_p_advance(p)
+        let prev = p.allow_struct_lit
+        p.allow_struct_lit = false
+        let cond = sh_parse_expr(p)
+        p.allow_struct_lit = prev
+        sh_p_expect(p, TOK_LBRACE, "if ifadesinde '{' bekleniyordu")
+        sh_p_skip_newlines(p)
+        p.allow_struct_lit = true
+        let then_e = sh_parse_expr(p)
+        p.allow_struct_lit = prev
+        sh_p_skip_newlines(p)
+        sh_p_expect(p, TOK_RBRACE, "if ifadesinde '}' bekleniyordu")
+        sh_p_skip_newlines(p)
+        mut else_e: *ShExpr = null
+        if p.cur.kind == TOK_ELIF {
+            else_e = sh_parse_primary(p)
+        } else {
+            sh_p_expect(p, TOK_ELSE, "if ifadesinde 'else' zorunludur")
+            sh_p_expect(p, TOK_LBRACE, "else ifadesinde '{' bekleniyordu")
+            sh_p_skip_newlines(p)
+            p.allow_struct_lit = true
+            else_e = sh_parse_expr(p)
+            p.allow_struct_lit = prev
+            sh_p_skip_newlines(p)
+            sh_p_expect(p, TOK_RBRACE, "else ifadesinde '}' bekleniyordu")
+        }
+        return sh_ast_expr_if(p.arena, cond, then_e, else_e, t.line, t.col)
+    }
+
+    sh_p_error_cur(p, "Ifade bekleniyordu")
+    sh_p_advance(p)
+    return sh_ast_expr_int(p.arena, 0, t.line, t.col)
+}
+
+fn sh_parse_postfix(p: *ShParser) -> *ShExpr {
+    mut expr = sh_parse_primary(p)
+    while true {
+        if sh_p_match(p, TOK_LPAREN) {
+            let line = expr.line
+            let col = expr.col
+            mut tmp: [32]*ShExpr
+            mut argc: u64 = 0
+            sh_p_skip_newlines(p)
+            while p.cur.kind != TOK_RPAREN and p.cur.kind != TOK_EOF {
+                let prev = p.allow_struct_lit
+                p.allow_struct_lit = true
+                let arg = sh_parse_expr(p)
+                p.allow_struct_lit = prev
+                if argc < 32 {
+                    tmp[argc] = arg
+                    argc += 1
+                }
+                sh_p_skip_newlines(p)
+                if not sh_p_match(p, TOK_COMMA) {
+                    sh_p_skip_newlines(p)
+                    break
+                }
+                sh_p_skip_newlines(p)
+            }
+            sh_p_expect(p, TOK_RPAREN, "Fonksiyon cagrisinda ')' bekleniyordu")
+            mut args: **ShExpr = null
+            if argc > 0 {
+                args = sh_arena_alloc(p.arena, argc * sizeof(*ShExpr)) as **ShExpr
+                if args != null {
+                    sh_memcpy(args as *u8, (&tmp[0]) as *u8, argc * sizeof(*ShExpr))
+                }
+            }
+            expr = sh_ast_expr_call(p.arena, expr, args, argc, line, col)
+        } elif sh_p_match(p, TOK_LBRACKET) {
+            let line = expr.line
+            let col = expr.col
+            let prev = p.allow_struct_lit
+            p.allow_struct_lit = true
+            let idx = sh_parse_expr(p)
+            p.allow_struct_lit = prev
+            sh_p_expect(p, TOK_RBRACKET, "Indeks ifadesinden sonra ']' bekleniyordu")
+            expr = sh_ast_expr_index(p.arena, expr, idx, line, col)
+        } elif sh_p_match(p, TOK_DOT) {
+            let line = expr.line
+            let col = expr.col
+            if p.cur.kind != TOK_IDENT {
+                sh_p_error_cur(p, "'.' sonrasinda alan adi bekleniyordu")
+                break
+            }
+            let fname = sh_p_tok_str(p, &p.cur)
+            sh_p_advance(p)
+            expr = sh_ast_expr_field(p.arena, expr, fname, line, col)
+        } else {
             break
         }
     }
+    return expr
 }
 
-fn sh_parse_block(p: *ShParser) {
-    if not sh_expect(p, TK_LBRACE) { return }
-    while p.cur.kind != TK_RBRACE and p.cur.kind != TK_EOF {
-        p.stmt_count += 1
-        if p.cur.kind == TK_RETURN {
-            sh_advance(p)
-            if p.cur.kind == TK_INT {
-                p.last_fn.has_ret_int = true
-                p.last_fn.ret_int_val = sh_parse_int_val(p.lx.src, p.cur.start, p.cur.len)
-            }
-            if p.cur.kind != TK_RBRACE and p.cur.kind != TK_EOF {
-                sh_parse_expr(p)
-            }
-        } elif p.cur.kind == TK_LET or p.cur.kind == TK_MUT or p.cur.kind == TK_STATIC {
-            sh_advance(p)
-            if p.cur.kind == TK_MUT { sh_advance(p) }
-            if p.cur.kind == TK_IDENT { sh_advance(p) }
-            if p.cur.kind == TK_COLON {
-                sh_advance(p)
-                if p.cur.kind == TK_IDENT { sh_advance(p) }
-            }
-            if p.cur.kind == TK_EQ {
-                sh_advance(p)
-                sh_parse_expr(p)
-            }
-        } elif p.cur.kind == TK_IF or p.cur.kind == TK_WHILE {
-            sh_advance(p)
-            sh_parse_expr(p)
-            sh_parse_block(p)
-            if p.cur.kind == TK_ELSE {
-                sh_advance(p)
-                sh_parse_block(p)
-            }
+fn sh_parse_unary(p: *ShParser) -> *ShExpr {
+    mut t: ShToken
+    sh_tok_copy(&t, &p.cur)
+    if sh_p_match(p, TOK_MINUS) { return sh_ast_expr_unary(p.arena, UN_NEG, sh_parse_unary(p), t.line, t.col) }
+    if sh_p_match(p, TOK_NOT) { return sh_ast_expr_unary(p.arena, UN_NOT, sh_parse_unary(p), t.line, t.col) }
+    if sh_p_match(p, TOK_TILDE) { return sh_ast_expr_unary(p.arena, UN_BIT_NOT, sh_parse_unary(p), t.line, t.col) }
+    if sh_p_match(p, TOK_STAR) { return sh_ast_expr_unary(p.arena, UN_DEREF, sh_parse_unary(p), t.line, t.col) }
+    if sh_p_match(p, TOK_AMP) { return sh_ast_expr_unary(p.arena, UN_ADDR, sh_parse_unary(p), t.line, t.col) }
+    return sh_parse_postfix(p)
+}
+
+fn sh_parse_cast(p: *ShParser) -> *ShExpr {
+    mut expr = sh_parse_unary(p)
+    while p.cur.kind == TOK_AS {
+        mut t: ShToken
+        sh_tok_copy(&t, &p.cur)
+        sh_p_advance(p)
+        let target = sh_parse_type(p)
+        expr = sh_ast_expr_cast(p.arena, expr, target, t.line, t.col)
+    }
+    return expr
+}
+
+fn sh_get_bin_prec(kind: i32, out_op: *i32) -> i32 {
+    if kind == TOK_OR { *out_op = BIN_OR; return 1 }
+    if kind == TOK_AND { *out_op = BIN_AND; return 2 }
+    if kind == TOK_EQEQ { *out_op = BIN_EQ; return 3 }
+    if kind == TOK_NEQ { *out_op = BIN_NEQ; return 3 }
+    if kind == TOK_LT { *out_op = BIN_LT; return 4 }
+    if kind == TOK_LE { *out_op = BIN_LE; return 4 }
+    if kind == TOK_GT { *out_op = BIN_GT; return 4 }
+    if kind == TOK_GE { *out_op = BIN_GE; return 4 }
+    if kind == TOK_PIPE { *out_op = BIN_BIT_OR; return 5 }
+    if kind == TOK_CARET { *out_op = BIN_BIT_XOR; return 6 }
+    if kind == TOK_AMP { *out_op = BIN_BIT_AND; return 7 }
+    if kind == TOK_SHL { *out_op = BIN_SHL; return 8 }
+    if kind == TOK_SHR { *out_op = BIN_SHR; return 8 }
+    if kind == TOK_PLUS { *out_op = BIN_ADD; return 9 }
+    if kind == TOK_MINUS { *out_op = BIN_SUB; return 9 }
+    if kind == TOK_STAR { *out_op = BIN_MUL; return 10 }
+    if kind == TOK_SLASH { *out_op = BIN_DIV; return 10 }
+    if kind == TOK_PERCENT { *out_op = BIN_MOD; return 10 }
+    return 0
+}
+
+fn sh_parse_bin_rhs(p: *ShParser, min_prec: i32, lhs_in: *ShExpr) -> *ShExpr {
+    mut lhs = lhs_in
+    while true {
+        mut op: i32 = 0
+        let prec = sh_get_bin_prec(p.cur.kind, &op)
+        if prec < min_prec { return lhs }
+        mut op_tok: ShToken
+        sh_tok_copy(&op_tok, &p.cur)
+        sh_p_advance(p)
+        mut rhs = sh_parse_cast(p)
+        mut next_op: i32 = 0
+        let next_prec = sh_get_bin_prec(p.cur.kind, &next_op)
+        if prec < next_prec {
+            rhs = sh_parse_bin_rhs(p, prec + 1, rhs)
+        }
+        lhs = sh_ast_expr_binary(p.arena, op, lhs, rhs, op_tok.line, op_tok.col)
+    }
+    return lhs
+}
+
+fn sh_parse_expr(p: *ShParser) -> *ShExpr {
+    let lhs = sh_parse_cast(p)
+    return sh_parse_bin_rhs(p, 1, lhs)
+}
+
+// ============================================================
+// Deyim Cozucu (ShStmt)
+// ============================================================
+fn sh_is_valid_lvalue(e: *ShExpr) -> bool {
+    if e == null { return false }
+    if e.kind == EXPR_IDENT or e.kind == EXPR_INDEX or e.kind == EXPR_FIELD {
+        return true
+    }
+    if e.kind == EXPR_UNARY and e.op == UN_DEREF {
+        return true
+    }
+    return false
+}
+
+fn sh_tok_to_assign_op(kind: i32, out_op: *i32) -> bool {
+    if kind == TOK_EQ { *out_op = ASSIGN_EQ; return true }
+    if kind == TOK_PLUS_EQ { *out_op = ASSIGN_ADD_EQ; return true }
+    if kind == TOK_MINUS_EQ { *out_op = ASSIGN_SUB_EQ; return true }
+    if kind == TOK_STAR_EQ { *out_op = ASSIGN_MUL_EQ; return true }
+    if kind == TOK_SLASH_EQ { *out_op = ASSIGN_DIV_EQ; return true }
+    if kind == TOK_AMP_EQ { *out_op = ASSIGN_AND_EQ; return true }
+    if kind == TOK_PIPE_EQ { *out_op = ASSIGN_OR_EQ; return true }
+    if kind == TOK_CARET_EQ { *out_op = ASSIGN_XOR_EQ; return true }
+    return false
+}
+
+fn sh_parse_block(p: *ShParser) -> *ShStmt {
+    let line = p.cur.line
+    let col = p.cur.col
+    sh_p_expect(p, TOK_LBRACE, "Blok baslangicinda '{' bekleniyordu")
+    mut tmp: [256]*ShStmt
+    mut count: u64 = 0
+    sh_p_skip_seps(p)
+    while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
+        let st = sh_parse_stmt(p)
+        if st != null and count < 256 {
+            tmp[count] = st
+            count += 1
+        }
+        if p.panic_mode { sh_p_sync_stmt(p) }
+        sh_p_skip_seps(p)
+    }
+    sh_p_expect(p, TOK_RBRACE, "Blok sonunda '}' bekleniyordu")
+    let b = sh_ast_stmt(p.arena, STMT_BLOCK, line, col)
+    b.stmt_count = count
+    if count > 0 {
+        let arr = sh_arena_alloc(p.arena, count * sizeof(*ShStmt)) as **ShStmt
+        if arr != null {
+            sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(*ShStmt))
+        }
+        b.stmts = arr
+    }
+    return b
+}
+
+fn sh_parse_let_stmt(p: *ShParser, is_mut: bool, line: i32, col: i32) -> *ShStmt {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Degisken adi bekleniyordu")
+        return null
+    }
+    let name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    mut ty: *ShTypeNode = null
+    if sh_p_match(p, TOK_COLON) {
+        ty = sh_parse_type(p)
+    }
+    mut init_e: *ShExpr = null
+    if sh_p_match(p, TOK_EQ) {
+        init_e = sh_parse_expr(p)
+    }
+    sh_p_expect_stmt_end(p)
+    let s = sh_ast_stmt(p.arena, STMT_LET, line, col)
+    s.is_mut = is_mut
+    s.name = name
+    s.type_node = ty
+    s.expr1 = init_e
+    return s
+}
+
+fn sh_parse_if_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
+    let prev = p.allow_struct_lit
+    p.allow_struct_lit = false
+    let cond = sh_parse_expr(p)
+    p.allow_struct_lit = prev
+    let then_blk = sh_parse_block(p)
+
+    mut elif_tmp: [32]ShElifBranch
+    mut elif_count: u64 = 0
+    sh_p_skip_newlines(p)
+    while sh_p_match(p, TOK_ELIF) {
+        p.allow_struct_lit = false
+        let ec = sh_parse_expr(p)
+        p.allow_struct_lit = prev
+        let eb = sh_parse_block(p)
+        if elif_count < 32 {
+            elif_tmp[elif_count].cond = ec
+            elif_tmp[elif_count].block = eb
+            elif_count += 1
+        }
+        sh_p_skip_newlines(p)
+    }
+    mut else_blk: *ShStmt = null
+    if sh_p_match(p, TOK_ELSE) {
+        else_blk = sh_parse_block(p)
+    }
+    let s = sh_ast_stmt(p.arena, STMT_IF, line, col)
+    s.expr1 = cond
+    s.body1 = then_blk
+    s.body2 = else_blk
+    s.elif_count = elif_count
+    if elif_count > 0 {
+        let arr = sh_arena_alloc(p.arena, elif_count * sizeof(ShElifBranch)) as *ShElifBranch
+        if arr != null {
+            sh_memcpy(arr as *u8, (&elif_tmp[0]) as *u8, elif_count * sizeof(ShElifBranch))
+        }
+        s.elifs = arr
+    }
+    return s
+}
+
+fn sh_parse_match_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
+    let prev = p.allow_struct_lit
+    p.allow_struct_lit = false
+    let expr = sh_parse_expr(p)
+    p.allow_struct_lit = prev
+    sh_p_expect(p, TOK_LBRACE, "match ifadesinden sonra '{' bekleniyordu")
+    mut tmp: [64]ShMatchArm
+    mut count: u64 = 0
+    while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
+        while p.cur.kind == TOK_NEWLINE or p.cur.kind == TOK_SEMI or p.cur.kind == TOK_COMMA {
+            sh_p_advance(p)
+        }
+        if p.cur.kind == TOK_RBRACE or p.cur.kind == TOK_EOF { break }
+        mut pat: *ShExpr = null
+        if sh_p_match(p, TOK_ELSE) {
+            pat = null
+        } elif p.cur.kind == TOK_IDENT and sh_p_tok_eq(&p.cur, "_") {
+            sh_p_advance(p)
+            pat = null
         } else {
-            sh_advance(p)
+            pat = sh_parse_expr(p)
+        }
+        sh_p_expect(p, TOK_FAT_ARROW, "match kolunda '=>' bekleniyordu")
+        sh_p_skip_newlines(p)
+        let body = sh_parse_stmt(p)
+        if count < 64 {
+            tmp[count].pattern = pat
+            tmp[count].body = body
+            count += 1
         }
     }
-    sh_expect(p, TK_RBRACE)
+    sh_p_expect(p, TOK_RBRACE, "match blogu sonunda '}' bekleniyordu")
+    let s = sh_ast_stmt(p.arena, STMT_MATCH, line, col)
+    s.expr1 = expr
+    s.arm_count = count
+    if count > 0 {
+        let arr = sh_arena_alloc(p.arena, count * sizeof(ShMatchArm)) as *ShMatchArm
+        if arr != null {
+            sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(ShMatchArm))
+        }
+        s.arms = arr
+    }
+    return s
 }
 
-fn sh_parse_fn(p: *ShParser) {
-    sh_advance(p) // 'fn'
-    if p.cur.kind != TK_IDENT {
-        sh_error(p)
-        return
-    }
-    p.last_fn.name_start = p.cur.start
-    p.last_fn.name_len = p.cur.len
-    p.last_fn.param_count = 0
-    p.last_fn.has_ret_int = false
-    p.last_fn.ret_int_val = 0
-    sh_advance(p)
-
-    if not sh_expect(p, TK_LPAREN) { return }
-    while p.cur.kind != TK_RPAREN and p.cur.kind != TK_EOF {
-        if p.cur.kind == TK_IDENT {
-            p.last_fn.param_count += 1
-            sh_advance(p)
-        }
-        if p.cur.kind == TK_COLON {
-            sh_advance(p)
-            if p.cur.kind == TK_IDENT { sh_advance(p) }
-        }
-        if p.cur.kind == TK_COMMA {
-            sh_advance(p)
-        }
-    }
-    sh_expect(p, TK_RPAREN)
-    if p.cur.kind == TK_ARROW {
-        sh_advance(p)
-        if p.cur.kind == TK_IDENT { sh_advance(p) }
-    }
-    if p.cur.kind == TK_LBRACE {
-        sh_parse_block(p)
-    }
-    p.fn_count += 1
+fn sh_parse_while_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
+    let prev = p.allow_struct_lit
+    p.allow_struct_lit = false
+    let cond = sh_parse_expr(p)
+    p.allow_struct_lit = prev
+    let body = sh_parse_block(p)
+    let s = sh_ast_stmt(p.arena, STMT_WHILE, line, col)
+    s.expr1 = cond
+    s.body1 = body
+    return s
 }
 
-pub fn sh_parse_program(p: *ShParser) -> bool {
-    if p == null { return false }
-    while p.cur.kind != TK_EOF {
-        if p.cur.kind == TK_PUB {
-            sh_advance(p)
-        } elif p.cur.kind == TK_FN {
-            sh_parse_fn(p)
-        } elif p.cur.kind == TK_STRUCT or p.cur.kind == TK_UNION {
-            sh_advance(p)
-            if p.cur.kind == TK_IDENT { sh_advance(p) }
-            if p.cur.kind == TK_LBRACE {
-                sh_advance(p)
-                while p.cur.kind != TK_RBRACE and p.cur.kind != TK_EOF {
-                    sh_advance(p)
-                }
-                sh_expect(p, TK_RBRACE)
+fn sh_parse_for_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Dongu degiskeni adi bekleniyordu")
+        return null
+    }
+    let var_name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    sh_p_expect(p, TOK_IN, "for degiskeninden sonra 'in' bekleniyordu")
+    let prev = p.allow_struct_lit
+    p.allow_struct_lit = false
+    let start_e = sh_parse_expr(p)
+    mut inc: bool = false
+    if sh_p_match(p, TOK_DOTDOT_EQ) {
+        inc = true
+    } elif sh_p_match(p, TOK_DOTDOT) {
+        inc = false
+    } else {
+        sh_p_error_cur(p, "for araliginda '..' veya '..=' bekleniyordu")
+    }
+    let end_e = sh_parse_expr(p)
+    p.allow_struct_lit = prev
+    let body = sh_parse_block(p)
+    let s = sh_ast_stmt(p.arena, STMT_FOR_RANGE, line, col)
+    s.name = var_name
+    s.expr1 = start_e
+    s.expr2 = end_e
+    s.inclusive = inc
+    s.body1 = body
+    return s
+}
+
+fn sh_parse_asm_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
+    mut line_tmp: [64]*u8
+    mut lcount: u64 = 0
+    mut arg_tmp: [16]*ShExpr
+    mut acount: u64 = 0
+    if sh_p_match(p, TOK_LBRACE) {
+        sh_p_skip_seps(p)
+        while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
+            if p.cur.kind == TOK_STRING {
+                mut slen: u64 = 0
+                let s = sh_p_decode_string(p, &p.cur, &slen)
+                sh_p_advance(p)
+                if lcount < 64 { line_tmp[lcount] = s; lcount += 1 }
+            } else {
+                sh_p_error_cur(p, "asm { ... } icinde string literal bekleniyordu")
+                sh_p_advance(p)
             }
-            p.struct_count += 1
-        } else {
-            sh_advance(p)
+            sh_p_skip_seps(p)
         }
+        sh_p_expect(p, TOK_RBRACE, "asm blogu sonunda '}' bekleniyordu")
+    } elif sh_p_match(p, TOK_LPAREN) {
+        sh_p_skip_newlines(p)
+        if p.cur.kind == TOK_STRING {
+            mut slen: u64 = 0
+            let s = sh_p_decode_string(p, &p.cur, &slen)
+            sh_p_advance(p)
+            line_tmp[0] = s
+            lcount = 1
+        } else {
+            sh_p_error_cur(p, "asm(...) ilk argumani string olmalidir")
+        }
+        sh_p_skip_newlines(p)
+        while sh_p_match(p, TOK_COMMA) {
+            sh_p_skip_newlines(p)
+            let arg = sh_parse_expr(p)
+            if acount < 16 { arg_tmp[acount] = arg; acount += 1 }
+            sh_p_skip_newlines(p)
+        }
+        sh_p_expect(p, TOK_RPAREN, "asm(...) sonunda ')' bekleniyordu")
+        sh_p_expect_stmt_end(p)
+    } else {
+        sh_p_error_cur(p, "asm sonrasinda '{' veya '(' bekleniyordu")
     }
-    return not p.had_error
+    let s = sh_ast_stmt(p.arena, STMT_ASM, line, col)
+    s.asm_line_count = lcount
+    if lcount > 0 {
+        let la = sh_arena_alloc(p.arena, lcount * sizeof(*u8)) as **u8
+        if la != null { sh_memcpy(la as *u8, (&line_tmp[0]) as *u8, lcount * sizeof(*u8)) }
+        s.asm_lines = la
+    }
+    s.asm_arg_count = acount
+    if acount > 0 {
+        let aa = sh_arena_alloc(p.arena, acount * sizeof(*ShExpr)) as **ShExpr
+        if aa != null { sh_memcpy(aa as *u8, (&arg_tmp[0]) as *u8, acount * sizeof(*ShExpr)) }
+        s.asm_args = aa
+    }
+    return s
+}
+
+fn sh_parse_stmt(p: *ShParser) -> *ShStmt {
+    mut t: ShToken
+    sh_tok_copy(&t, &p.cur)
+    let k = t.kind
+    if k == TOK_LBRACE { return sh_parse_block(p) }
+    if sh_p_match(p, TOK_STATIC) {
+        mut is_mut: bool = false
+        if sh_p_match(p, TOK_LET) {
+            is_mut = sh_p_match(p, TOK_MUT)
+        } else {
+            is_mut = sh_p_match(p, TOK_MUT)
+        }
+        let s = sh_parse_let_stmt(p, is_mut, t.line, t.col)
+        if s != null { s.is_static = true }
+        return s
+    }
+    if sh_p_match(p, TOK_LET) {
+        let is_mut = sh_p_match(p, TOK_MUT)
+        return sh_parse_let_stmt(p, is_mut, t.line, t.col)
+    }
+    if sh_p_match(p, TOK_MUT) {
+        return sh_parse_let_stmt(p, true, t.line, t.col)
+    }
+    if sh_p_match(p, TOK_IF) { return sh_parse_if_stmt(p, t.line, t.col) }
+    if sh_p_match(p, TOK_MATCH) { return sh_parse_match_stmt(p, t.line, t.col) }
+    if sh_p_match(p, TOK_WHILE) { return sh_parse_while_stmt(p, t.line, t.col) }
+    if sh_p_match(p, TOK_FOR) { return sh_parse_for_stmt(p, t.line, t.col) }
+    if sh_p_match(p, TOK_RETURN) {
+        mut val: *ShExpr = null
+        let ck = p.cur.kind
+        if ck != TOK_NEWLINE and ck != TOK_SEMI and ck != TOK_RBRACE and ck != TOK_EOF {
+            val = sh_parse_expr(p)
+        }
+        sh_p_expect_stmt_end(p)
+        let s = sh_ast_stmt(p.arena, STMT_RETURN, t.line, t.col)
+        s.expr1 = val
+        return s
+    }
+    if sh_p_match(p, TOK_BREAK) {
+        sh_p_expect_stmt_end(p)
+        return sh_ast_stmt(p.arena, STMT_BREAK, t.line, t.col)
+    }
+    if sh_p_match(p, TOK_CONTINUE) {
+        sh_p_expect_stmt_end(p)
+        return sh_ast_stmt(p.arena, STMT_CONTINUE, t.line, t.col)
+    }
+    if sh_p_match(p, TOK_DEFER) {
+        let inner = sh_parse_stmt(p)
+        let s = sh_ast_stmt(p.arena, STMT_DEFER, t.line, t.col)
+        s.body1 = inner
+        return s
+    }
+    if sh_p_match(p, TOK_ASM) {
+        return sh_parse_asm_stmt(p, t.line, t.col)
+    }
+
+    let lhs = sh_parse_expr(p)
+    mut aop: i32 = 0
+    if sh_tok_to_assign_op(p.cur.kind, &aop) {
+        mut op_tok: ShToken
+        sh_tok_copy(&op_tok, &p.cur)
+        sh_p_advance(p)
+        if not sh_is_valid_lvalue(lhs) {
+            sh_p_error_at(p, &op_tok, "Gecersiz atama hedefi")
+        }
+        let rhs = sh_parse_expr(p)
+        sh_p_expect_stmt_end(p)
+        let s = sh_ast_stmt(p.arena, STMT_ASSIGN, t.line, t.col)
+        s.op = aop
+        s.expr1 = lhs
+        s.expr2 = rhs
+        return s
+    }
+    sh_p_expect_stmt_end(p)
+    let s = sh_ast_stmt(p.arena, STMT_EXPR, t.line, t.col)
+    s.expr1 = lhs
+    return s
+}
+
+// ============================================================
+// Ust Duzey Bildirimler (ShDecl)
+// ============================================================
+fn sh_parse_fn_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_extern: bool, abi: *u8, line: i32, col: i32) -> *ShDecl {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Fonksiyon adi bekleniyordu")
+        return null
+    }
+    let name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    sh_p_expect(p, TOK_LPAREN, "Fonksiyon adindan sonra '(' bekleniyordu")
+
+    mut ptmp: [32]ShParam
+    mut pcount: u64 = 0
+    sh_p_skip_newlines(p)
+    while p.cur.kind != TOK_RPAREN and p.cur.kind != TOK_EOF {
+        if p.cur.kind != TOK_IDENT {
+            sh_p_error_cur(p, "Parametre adi bekleniyordu")
+            break
+        }
+        mut pt: ShToken
+        sh_tok_copy(&pt, &p.cur)
+        sh_p_advance(p)
+        sh_p_expect(p, TOK_COLON, "Parametre adindan sonra ':' bekleniyordu")
+        let ty = sh_parse_type(p)
+        if pcount < 32 {
+            ptmp[pcount].name = sh_p_tok_str(p, &pt)
+            ptmp[pcount].type_node = ty
+            pcount += 1
+        }
+        sh_p_skip_newlines(p)
+        if not sh_p_match(p, TOK_COMMA) {
+            sh_p_skip_newlines(p)
+            break
+        }
+        sh_p_skip_newlines(p)
+    }
+    sh_p_expect(p, TOK_RPAREN, "Parametre listesinden sonra ')' bekleniyordu")
+    mut ret_t: *ShTypeNode = null
+    if sh_p_match(p, TOK_ARROW) {
+        ret_t = sh_parse_type(p)
+    }
+    mut body: *ShStmt = null
+    if is_extern {
+        if p.cur.kind == TOK_LBRACE {
+            body = sh_parse_block(p)
+        } else {
+            sh_p_expect_stmt_end(p)
+        }
+    } else {
+        body = sh_parse_block(p)
+    }
+    let d = sh_ast_decl(p.arena, DECL_FN, line, col)
+    d.is_pub = is_pub
+    sh_attrs_copy(&d.attrs, attrs)
+    d.is_extern = is_extern
+    d.extern_abi = abi
+    d.name = name
+    d.param_count = pcount
+    if pcount > 0 {
+        let pa = sh_arena_alloc(p.arena, pcount * sizeof(ShParam)) as *ShParam
+        if pa != null { sh_memcpy(pa as *u8, (&ptmp[0]) as *u8, pcount * sizeof(ShParam)) }
+        d.params = pa
+    }
+    d.type_node = ret_t
+    d.body = body
+    return d
+}
+
+fn sh_parse_struct_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_union: bool, line: i32, col: i32) -> *ShDecl {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Struct/Union adi bekleniyordu")
+        return null
+    }
+    let name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    sh_p_expect(p, TOK_LBRACE, "Struct/Union adindan sonra '{' bekleniyordu")
+    mut ftmp: [64]ShStructField
+    mut fcount: u64 = 0
+    mut mtmp: [32]*ShDecl
+    mut mcount: u64 = 0
+    sh_p_skip_seps(p)
+    while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
+        mut mattrs: ShAttrs
+        sh_parse_attrs(p, &mattrs)
+        let mpub = sh_p_match(p, TOK_PUB)
+        if sh_p_match(p, TOK_FN) {
+            let m = sh_parse_fn_decl(p, mpub, &mattrs, false, null, p.cur.line, p.cur.col)
+            if m != null and mcount < 32 {
+                mtmp[mcount] = m
+                mcount += 1
+            }
+        } elif p.cur.kind == TOK_IDENT {
+            mut ft: ShToken
+            sh_tok_copy(&ft, &p.cur)
+            sh_p_advance(p)
+            sh_p_expect(p, TOK_COLON, "Struct alan adindan sonra ':' bekleniyordu")
+            let fty = sh_parse_type(p)
+            if fcount < 64 {
+                ftmp[fcount].name = sh_p_tok_str(p, &ft)
+                ftmp[fcount].type_node = fty
+                ftmp[fcount].is_pub = mpub
+                fcount += 1
+            }
+            sh_p_match(p, TOK_COMMA)
+        } else {
+            sh_p_error_cur(p, "Struct icinde alan veya metot bekleniyordu")
+            sh_p_advance(p)
+        }
+        sh_p_skip_seps(p)
+    }
+    sh_p_expect(p, TOK_RBRACE, "Struct/Union sonunda '}' bekleniyordu")
+    mut kind: i32 = DECL_STRUCT
+    if is_union { kind = DECL_UNION }
+    let d = sh_ast_decl(p.arena, kind, line, col)
+    d.is_pub = is_pub
+    sh_attrs_copy(&d.attrs, attrs)
+    d.name = name
+    d.field_count = fcount
+    if fcount > 0 {
+        let fa = sh_arena_alloc(p.arena, fcount * sizeof(ShStructField)) as *ShStructField
+        if fa != null { sh_memcpy(fa as *u8, (&ftmp[0]) as *u8, fcount * sizeof(ShStructField)) }
+        d.fields = fa
+    }
+    d.method_count = mcount
+    if mcount > 0 {
+        let ma = sh_arena_alloc(p.arena, mcount * sizeof(*ShDecl)) as **ShDecl
+        if ma != null { sh_memcpy(ma as *u8, (&mtmp[0]) as *u8, mcount * sizeof(*ShDecl)) }
+        d.methods = ma
+    }
+    return d
+}
+
+fn sh_parse_enum_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, line: i32, col: i32) -> *ShDecl {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Enum adi bekleniyordu")
+        return null
+    }
+    let name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    sh_p_expect(p, TOK_LBRACE, "Enum adindan sonra '{' bekleniyordu")
+    mut vtmp: [64]ShEnumVariant
+    mut vcount: u64 = 0
+    sh_p_skip_seps(p)
+    while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
+        if p.cur.kind != TOK_IDENT {
+            sh_p_error_cur(p, "Enum varyant adi bekleniyordu")
+            sh_p_advance(p)
+            sh_p_skip_seps(p)
+            continue
+        }
+        mut vt: ShToken
+        sh_tok_copy(&vt, &p.cur)
+        sh_p_advance(p)
+        mut val: *ShExpr = null
+        if sh_p_match(p, TOK_EQ) {
+            val = sh_parse_expr(p)
+        }
+        if vcount < 64 {
+            vtmp[vcount].name = sh_p_tok_str(p, &vt)
+            vtmp[vcount].value = val
+            vcount += 1
+        }
+        sh_p_match(p, TOK_COMMA)
+        sh_p_skip_seps(p)
+    }
+    sh_p_expect(p, TOK_RBRACE, "Enum sonunda '}' bekleniyordu")
+    let d = sh_ast_decl(p.arena, DECL_ENUM, line, col)
+    d.is_pub = is_pub
+    sh_attrs_copy(&d.attrs, attrs)
+    d.name = name
+    d.variant_count = vcount
+    if vcount > 0 {
+        let va = sh_arena_alloc(p.arena, vcount * sizeof(ShEnumVariant)) as *ShEnumVariant
+        if va != null { sh_memcpy(va as *u8, (&vtmp[0]) as *u8, vcount * sizeof(ShEnumVariant)) }
+        d.variants = va
+    }
+    return d
+}
+
+fn sh_parse_type_alias(p: *ShParser, is_pub: bool, attrs: *ShAttrs, line: i32, col: i32) -> *ShDecl {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Tip takma adi bekleniyordu")
+        return null
+    }
+    let name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    sh_p_expect(p, TOK_EQ, "Tip takma adindan sonra '=' bekleniyordu")
+    let target = sh_parse_type(p)
+    sh_p_match(p, TOK_SEMI)
+    let d = sh_ast_decl(p.arena, DECL_TYPE_ALIAS, line, col)
+    d.is_pub = is_pub
+    sh_attrs_copy(&d.attrs, attrs)
+    d.name = name
+    d.type_node = target
+    return d
+}
+
+fn sh_parse_const_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, line: i32, col: i32) -> *ShDecl {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Sabit adi bekleniyordu")
+        return null
+    }
+    let name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    mut ty: *ShTypeNode = null
+    if sh_p_match(p, TOK_COLON) { ty = sh_parse_type(p) }
+    sh_p_expect(p, TOK_EQ, "const bildiriminde '=' bekleniyordu")
+    let val = sh_parse_expr(p)
+    sh_p_expect_stmt_end(p)
+    let d = sh_ast_decl(p.arena, DECL_CONST, line, col)
+    d.is_pub = is_pub
+    sh_attrs_copy(&d.attrs, attrs)
+    d.name = name
+    d.type_node = ty
+    d.expr = val
+    return d
+}
+
+fn sh_parse_global_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_mut: bool, line: i32, col: i32) -> *ShDecl {
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "Global degisken adi bekleniyordu")
+        return null
+    }
+    let name = sh_p_tok_str(p, &p.cur)
+    sh_p_advance(p)
+    mut ty: *ShTypeNode = null
+    if sh_p_match(p, TOK_COLON) { ty = sh_parse_type(p) }
+    mut init_e: *ShExpr = null
+    if sh_p_match(p, TOK_EQ) { init_e = sh_parse_expr(p) }
+    sh_p_expect_stmt_end(p)
+    let d = sh_ast_decl(p.arena, DECL_GLOBAL, line, col)
+    d.is_pub = is_pub
+    d.is_mut = is_mut
+    sh_attrs_copy(&d.attrs, attrs)
+    d.name = name
+    d.type_node = ty
+    d.expr = init_e
+    return d
+}
+
+fn sh_parse_import_decl(p: *ShParser, line: i32, col: i32) -> *ShDecl {
+    mut ptmp: [16]*u8
+    mut pcount: u64 = 0
+    if p.cur.kind != TOK_IDENT {
+        sh_p_error_cur(p, "import sonrasinda modul adi bekleniyordu")
+        return null
+    }
+    ptmp[0] = sh_p_tok_str(p, &p.cur)
+    pcount = 1
+    sh_p_advance(p)
+    while sh_p_match(p, TOK_DOT) {
+        if p.cur.kind != TOK_IDENT {
+            sh_p_error_cur(p, "'.' sonrasinda modul adi bekleniyordu")
+            break
+        }
+        if pcount < 16 {
+            ptmp[pcount] = sh_p_tok_str(p, &p.cur)
+            pcount += 1
+        }
+        sh_p_advance(p)
+    }
+    sh_p_expect_stmt_end(p)
+    let d = sh_ast_decl(p.arena, DECL_IMPORT, line, col)
+    d.import_count = pcount
+    let pa = sh_arena_alloc(p.arena, pcount * sizeof(*u8)) as **u8
+    if pa != null { sh_memcpy(pa as *u8, (&ptmp[0]) as *u8, pcount * sizeof(*u8)) }
+    d.import_parts = pa
+    return d
+}
+
+fn sh_parse_decl(p: *ShParser) -> *ShDecl {
+    let line = p.cur.line
+    let col = p.cur.col
+    mut attrs: ShAttrs
+    sh_parse_attrs(p, &attrs)
+    let is_pub = sh_p_match(p, TOK_PUB)
+
+    if sh_p_match(p, TOK_IMPORT) { return sh_parse_import_decl(p, line, col) }
+    if sh_p_match(p, TOK_EXTERN) {
+        mut abi: *u8 = null
+        if p.cur.kind == TOK_STRING {
+            mut slen: u64 = 0
+            abi = sh_p_decode_string(p, &p.cur, &slen)
+            sh_p_advance(p)
+        }
+        sh_p_expect(p, TOK_FN, "extern sonrasinda 'fn' bekleniyordu")
+        return sh_parse_fn_decl(p, is_pub, &attrs, true, abi, line, col)
+    }
+    if sh_p_match(p, TOK_FN) { return sh_parse_fn_decl(p, is_pub, &attrs, false, null, line, col) }
+    if sh_p_match(p, TOK_STRUCT) { return sh_parse_struct_decl(p, is_pub, &attrs, false, line, col) }
+    if sh_p_match(p, TOK_UNION) { return sh_parse_struct_decl(p, is_pub, &attrs, true, line, col) }
+    if sh_p_match(p, TOK_ENUM) { return sh_parse_enum_decl(p, is_pub, &attrs, line, col) }
+    if sh_p_match(p, TOK_TYPE) { return sh_parse_type_alias(p, is_pub, &attrs, line, col) }
+    if sh_p_match(p, TOK_CONST) { return sh_parse_const_decl(p, is_pub, &attrs, line, col) }
+    if sh_p_match(p, TOK_STATIC) {
+        mut is_mut: bool = false
+        if sh_p_match(p, TOK_LET) { is_mut = sh_p_match(p, TOK_MUT) }
+        else { is_mut = sh_p_match(p, TOK_MUT) }
+        let gd = sh_parse_global_decl(p, is_pub, &attrs, is_mut, line, col)
+        if gd != null { gd.is_static = true }
+        return gd
+    }
+    if sh_p_match(p, TOK_LET) {
+        let is_mut = sh_p_match(p, TOK_MUT)
+        return sh_parse_global_decl(p, is_pub, &attrs, is_mut, line, col)
+    }
+    if sh_p_match(p, TOK_MUT) {
+        return sh_parse_global_decl(p, is_pub, &attrs, true, line, col)
+    }
+
+    sh_p_error_cur(p, "Ust duzey bildirim bekleniyordu")
+    sh_p_advance(p)
+    return null
+}
+
+pub fn sh_parse_program(p: *ShParser, out: *ShProgram) {
+    mut tmp: [512]*ShDecl
+    mut count: u64 = 0
+    sh_p_skip_seps(p)
+    while p.cur.kind != TOK_EOF {
+        let d = sh_parse_decl(p)
+        if d != null and count < 512 {
+            tmp[count] = d
+            count += 1
+        }
+        if p.panic_mode { sh_p_sync_stmt(p) }
+        sh_p_skip_seps(p)
+    }
+    out.count = count
+    if count > 0 {
+        let arr = sh_arena_alloc(p.arena, count * sizeof(*ShDecl)) as **ShDecl
+        if arr != null {
+            sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(*ShDecl))
+        }
+        out.decls = arr
+    } else {
+        out.decls = null
+    }
 }
