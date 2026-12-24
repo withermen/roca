@@ -714,7 +714,9 @@ static int a64_pool_add_float(A64FloatPool *pool, McObject *obj, double val, boo
 typedef struct {
     size_t *local_fp_off;
     size_t *temp_fp_off;
+    int    *local_reg;        /* -1 veya A64_X19..A64_X28 */
     size_t  body_size;
+    int     used_callee_pairs; /* 0..5 ((x19,x20)..(x27,x28)) */
 } A64Frame;
 
 typedef enum {
@@ -761,7 +763,11 @@ static void a64_load_op(McObject *obj, const IROperand *op, A64Reg rd,
         case OP_LOCAL: {
             int id = op->as.local_id;
             IRType lt = (id >= 0 && (size_t)id < f->local_count) ? f->local_types[id] : op->type;
-            emit_ldr_fp_neg(b, rd, fr->local_fp_off[id], lt);
+            if (fr->local_reg && id >= 0 && (size_t)id < f->local_count && fr->local_reg[id] >= 0) {
+                emit_extend_x(b, rd, (A64Reg)fr->local_reg[id], lt);
+            } else {
+                emit_ldr_fp_neg(b, rd, fr->local_fp_off[id], lt);
+            }
             break;
         }
         case OP_GLOBAL:
@@ -790,11 +796,15 @@ static void a64_store_op(McObject *obj, const IROperand *dst, A64Reg rs,
         emit_str_fp_neg(b, rs, fr->temp_fp_off[dst->as.temp_id], 8);
     } else if (dst->kind == OP_LOCAL) {
         int id = dst->as.local_id;
-        size_t sz = (id >= 0 && (size_t)id < f->local_count && f->local_sizes[id] > 0)
-                    ? f->local_sizes[id]
-                    : a64_type_size(dst->type);
-        if (sz > 8) sz = 8;
-        emit_str_fp_neg(b, rs, fr->local_fp_off[id], sz);
+        if (fr->local_reg && id >= 0 && (size_t)id < f->local_count && fr->local_reg[id] >= 0) {
+            emit_mov_rr64(b, (A64Reg)fr->local_reg[id], rs);
+        } else {
+            size_t sz = (id >= 0 && (size_t)id < f->local_count && f->local_sizes[id] > 0)
+                        ? f->local_sizes[id]
+                        : a64_type_size(dst->type);
+            if (sz > 8) sz = 8;
+            emit_str_fp_neg(b, rs, fr->local_fp_off[id], sz);
+        }
     } else if (dst->kind == OP_GLOBAL) {
         emit_load_sym_addr(obj, A64_X11, dst->as.global_name);
         emit_str_uimm12(b, rs, A64_X11, 0, a64_type_size(dst->type));
@@ -864,8 +874,112 @@ static void a64_emit_epilogue(McBuf *b, const A64Frame *fr) {
     if (fr->body_size > 0) {
         emit_mov_sp64(b, A64_SP, A64_FP);
     }
+    for (int p = fr->used_callee_pairs - 1; p >= 0; p--) {
+        A64Reg r1 = (A64Reg)(A64_X19 + p * 2);
+        A64Reg r2 = (A64Reg)(A64_X19 + p * 2 + 1);
+        emit_ldp_post64(b, r1, r2, A64_SP, 16);
+    }
     emit_ldp_post64(b, A64_FP, A64_LR, A64_SP, 16);
     emit_ret(b);
+}
+
+typedef struct {
+    int id;
+    int score;
+} A64RegCand;
+
+static int a64_cmp_cand_desc(const void *a, const void *b) {
+    const A64RegCand *ca = (const A64RegCand *)a;
+    const A64RegCand *cb = (const A64RegCand *)b;
+    if (cb->score != ca->score) return cb->score - ca->score;
+    return ca->id - cb->id;
+}
+
+static void a64_alloc_regs(const IRFunc *f, A64Frame *fr) {
+    size_t n = f->local_count;
+    if (n == 0 || !fr->local_reg) return;
+    for (size_t i = 0; i < n; i++) fr->local_reg[i] = -1;
+
+    bool *excl = (bool *)calloc(n, sizeof(bool));
+    int  *score = (int *)calloc(n, sizeof(int));
+    if (!excl || !score) {
+        free(excl);
+        free(score);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t sz = f->local_sizes[i] > 0 ? f->local_sizes[i] : 8;
+        if (sz > 8 || a64_is_float(f->local_types[i])) excl[i] = true;
+    }
+    int max_lbl = f->next_label_id > 0 ? f->next_label_id : 1;
+    int *lbl_pos = (int *)malloc((size_t)max_lbl * sizeof(int));
+    int *depth = (int *)calloc(f->instr_count > 0 ? f->instr_count : 1, sizeof(int));
+    if (lbl_pos && depth) {
+        for (int i = 0; i < max_lbl; i++) lbl_pos[i] = -1;
+        for (size_t i = 0; i < f->instr_count; i++) {
+            const IRInstr *in = &f->instrs[i];
+            if (in->dead) continue;
+            if (in->op == IR_LABEL && in->dst.kind == OP_LABEL &&
+                in->dst.as.label_id >= 0 && in->dst.as.label_id < max_lbl) {
+                lbl_pos[in->dst.as.label_id] = (int)i;
+            }
+        }
+        for (size_t i = 0; i < f->instr_count; i++) {
+            const IRInstr *in = &f->instrs[i];
+            if (in->dead) continue;
+            if ((in->op == IR_JMP || in->op == IR_JZ || in->op == IR_JNZ) &&
+                in->dst.kind == OP_LABEL && in->dst.as.label_id >= 0 &&
+                in->dst.as.label_id < max_lbl) {
+                int lp = lbl_pos[in->dst.as.label_id];
+                if (lp >= 0 && (size_t)lp < i) {
+                    for (size_t k = (size_t)lp; k <= i; k++) depth[k]++;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < f->instr_count; i++) {
+        const IRInstr *in = &f->instrs[i];
+        if (in->dead) continue;
+        int w = 1;
+        if (depth) {
+            int d = depth[i];
+            if (d >= 2) w = 16;
+            else if (d == 1) w = 4;
+        }
+        if (in->op == IR_ADDR_OF && in->src1.kind == OP_LOCAL && (size_t)in->src1.as.local_id < n) {
+            excl[in->src1.as.local_id] = true;
+        }
+        if (in->dst.kind == OP_LOCAL && (size_t)in->dst.as.local_id < n) score[in->dst.as.local_id] += w;
+        if (in->src1.kind == OP_LOCAL && (size_t)in->src1.as.local_id < n) score[in->src1.as.local_id] += w;
+        if (in->src2.kind == OP_LOCAL && (size_t)in->src2.as.local_id < n) score[in->src2.as.local_id] += w;
+        for (size_t k = 0; k < in->arg_count; k++) {
+            if (in->args[k].kind == OP_LOCAL && (size_t)in->args[k].as.local_id < n) {
+                score[in->args[k].as.local_id] += w;
+            }
+        }
+    }
+    A64RegCand *cands = (A64RegCand *)malloc(n * sizeof(A64RegCand));
+    size_t cc = 0;
+    if (cands) {
+        for (size_t i = 0; i < n; i++) {
+            if (!excl[i] && score[i] > 0) {
+                cands[cc].id = (int)i;
+                cands[cc].score = score[i];
+                cc++;
+            }
+        }
+        if (cc > 1) qsort(cands, cc, sizeof(A64RegCand), a64_cmp_cand_desc);
+        size_t take = cc < 10 ? cc : 10; /* x19..x28 */
+        for (size_t i = 0; i < take; i++) {
+            fr->local_reg[cands[i].id] = (int)(A64_X19 + i);
+        }
+        fr->used_callee_pairs = (int)((take + 1) / 2);
+    }
+    free(cands);
+    free(lbl_pos);
+    free(depth);
+    free(excl);
+    free(score);
 }
 
 static A64Cond a64_cmp_cond(IROp op, bool unsig) {
@@ -1069,9 +1183,13 @@ bool mc_arm64_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObj
         memset(&fr, 0, sizeof(fr));
         fr.local_fp_off = f->local_count ? (size_t *)calloc(f->local_count, sizeof(size_t)) : NULL;
         fr.temp_fp_off = f->next_temp_id > 0 ? (size_t *)calloc((size_t)f->next_temp_id, sizeof(size_t)) : NULL;
+        fr.local_reg = f->local_count ? (int *)malloc(f->local_count * sizeof(int)) : NULL;
+        fr.used_callee_pairs = 0;
+        a64_alloc_regs(f, &fr);
 
         size_t locals_size = 0;
         for (size_t li = 0; li < f->local_count; li++) {
+            if (fr.local_reg && fr.local_reg[li] >= 0) continue;
             size_t sz = f->local_sizes[li] > 0 ? f->local_sizes[li] : 8;
             size_t al = (sz >= 8) ? 8 : (sz >= 4 ? 4 : (sz >= 2 ? 2 : 1));
             locals_size = a64_align_up(locals_size, al);
@@ -1115,14 +1233,20 @@ bool mc_arm64_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObj
 
         /* AAPCS64 Prologue */
         emit_stp_pre64(b, A64_FP, A64_LR, A64_SP, -16);
+        for (int p = 0; p < fr.used_callee_pairs; p++) {
+            A64Reg r1 = (A64Reg)(A64_X19 + p * 2);
+            A64Reg r2 = (A64Reg)(A64_X19 + p * 2 + 1);
+            emit_stp_pre64(b, r1, r2, A64_SP, -16);
+        }
         emit_mov_sp64(b, A64_FP, A64_SP);
         if (fr.body_size > 0) {
             emit_sub_sp_imm(b, fr.body_size);
         }
 
-        /* Parametreleri stack yuvalarina kaydet */
+        /* Parametreleri register veya stack yuvalarina kaydet */
         {
             size_t int_idx = 0, flt_idx = 0, stack_idx = 0;
+            uint32_t saved_bytes = (uint32_t)(16 + fr.used_callee_pairs * 16);
             for (size_t pi = 0; pi < f->param_count && pi < f->local_count; pi++) {
                 IRType pt = f->local_types[pi];
                 size_t sz = f->local_sizes[pi] > 0 ? f->local_sizes[pi] : 8;
@@ -1132,19 +1256,25 @@ bool mc_arm64_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObj
                         emit_str_fp_flt(b, (uint8_t)flt_idx, fr.local_fp_off[pi], pt == IR_F32);
                         flt_idx++;
                     } else {
-                        uint32_t caller_off = (uint32_t)(16 + stack_idx * 8);
+                        uint32_t caller_off = (uint32_t)(saved_bytes + stack_idx * 8);
                         emit_ldr_fp_pos(b, A64_X9, caller_off, IR_U64);
                         emit_str_fp_neg(b, A64_X9, fr.local_fp_off[pi], sz);
                         stack_idx++;
                     }
                 } else {
+                    int dst_r = (fr.local_reg && fr.local_reg[pi] >= 0) ? fr.local_reg[pi] : -1;
                     if (int_idx < 8) {
-                        emit_str_fp_neg(b, (A64Reg)int_idx, fr.local_fp_off[pi], sz);
+                        if (dst_r >= 0) emit_mov_rr64(b, (A64Reg)dst_r, (A64Reg)int_idx);
+                        else emit_str_fp_neg(b, (A64Reg)int_idx, fr.local_fp_off[pi], sz);
                         int_idx++;
                     } else {
-                        uint32_t caller_off = (uint32_t)(16 + stack_idx * 8);
-                        emit_ldr_fp_pos(b, A64_X9, caller_off, IR_U64);
-                        emit_str_fp_neg(b, A64_X9, fr.local_fp_off[pi], sz);
+                        uint32_t caller_off = (uint32_t)(saved_bytes + stack_idx * 8);
+                        if (dst_r >= 0) {
+                            emit_ldr_fp_pos(b, (A64Reg)dst_r, caller_off, IR_U64);
+                        } else {
+                            emit_ldr_fp_pos(b, A64_X9, caller_off, IR_U64);
+                            emit_str_fp_neg(b, A64_X9, fr.local_fp_off[pi], sz);
+                        }
                         stack_idx++;
                     }
                 }
@@ -1588,6 +1718,7 @@ bool mc_arm64_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObj
         free(label_offsets);
         free(fr.local_fp_off);
         free(fr.temp_fp_off);
+        free(fr.local_reg);
 
         if (!ok) {
             free(pool.items);
