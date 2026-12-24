@@ -1,0 +1,114 @@
+// Roca Self-Host Derleyici - IR Optimizasyon Motoru (src/opt.c karsiligi)
+// Saf Roca, Zero-Libc, Freestanding uyumlu
+import mem
+import ir
+
+fn sh_opt_is_pow2(v: i64, out_shift: *i64) -> bool {
+    if v <= 0 { return false }
+    let u = v as u64
+    if (u & (u - 1)) != 0 { return false }
+    mut s: i64 = 0
+    mut t = u
+    while t > 1 { t = t >> 1; s += 1 }
+    *out_shift = s
+    return true
+}
+
+fn sh_opt_fold_bin(op: i32, a: i64, b: i64, out: *i64) -> bool {
+    if op == IR_ADD { *out = a + b; return true }
+    if op == IR_SUB { *out = a - b; return true }
+    if op == IR_MUL { *out = a * b; return true }
+    if op == IR_DIV {
+        if b == 0 { return false }
+        *out = a / b
+        return true
+    }
+    if op == IR_MOD {
+        if b == 0 { return false }
+        *out = a % b
+        return true
+    }
+    if op == IR_AND { *out = a & b; return true }
+    if op == IR_OR { *out = a | b; return true }
+    if op == IR_XOR { *out = a ^ b; return true }
+    if op == IR_SHL { *out = a << b; return true }
+    if op == IR_SHR { *out = a >> b; return true }
+    if op == IR_CMP_EQ { if a == b { *out = 1 } else { *out = 0 }; return true }
+    if op == IR_CMP_NE { if a != b { *out = 1 } else { *out = 0 }; return true }
+    if op == IR_CMP_LT { if a < b { *out = 1 } else { *out = 0 }; return true }
+    if op == IR_CMP_LE { if a <= b { *out = 1 } else { *out = 0 }; return true }
+    if op == IR_CMP_GT { if a > b { *out = 1 } else { *out = 0 }; return true }
+    if op == IR_CMP_GE { if a >= b { *out = 1 } else { *out = 0 }; return true }
+    return false
+}
+
+fn sh_opt_func(f: *ShIRFunc, opt_level: i32) -> i64 {
+    mut changed: i64 = 0
+    mut i: u64 = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead { i += 1; continue }
+
+        // Sabit katlama (Constant Folding)
+        if ins.src1.kind == OP_IMM_INT and ins.src2.kind == OP_IMM_INT {
+            mut folded: i64 = 0
+            if sh_opt_fold_bin(ins.op, ins.src1.imm_int, ins.src2.imm_int, &folded) {
+                ins.op = IR_MOV
+                ins.src1.kind = OP_IMM_INT
+                ins.src1.imm_int = folded
+                ins.src2.kind = OP_NONE
+                changed += 1
+            }
+        }
+
+        // Guc azaltma (Strength Reduction): x * 2^k -> x << k, x % 2 -> x & 1
+        if opt_level >= 1 and ins.op == IR_MUL and ins.src2.kind == OP_IMM_INT {
+            mut sh: i64 = 0
+            if ins.src2.imm_int == 0 {
+                ins.op = IR_MOV
+                ins.src1.kind = OP_IMM_INT
+                ins.src1.imm_int = 0
+                ins.src2.kind = OP_NONE
+                changed += 1
+            } elif ins.src2.imm_int == 1 {
+                ins.op = IR_MOV
+                ins.src2.kind = OP_NONE
+                changed += 1
+            } elif sh_opt_is_pow2(ins.src2.imm_int, &sh) {
+                ins.op = IR_SHL
+                ins.src2.imm_int = sh
+                changed += 1
+            }
+        }
+        if opt_level >= 1 and ins.op == IR_MOD and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 2 {
+            ins.op = IR_AND
+            ins.src2.imm_int = 1
+            changed += 1
+        }
+        if opt_level >= 1 and (ins.op == IR_ADD or ins.op == IR_SUB) and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 0 {
+            ins.op = IR_MOV
+            ins.src2.kind = OP_NONE
+            changed += 1
+        }
+        i += 1
+    }
+    return changed
+}
+
+pub fn sh_opt_module(mod_p: *ShIRModule, opt_level: i32) -> i64 {
+    if opt_level <= 0 or mod_p == null { return 0 }
+    mut total: i64 = 0
+    mut fi: u64 = 0
+    while fi < mod_p.func_count {
+        let f = (mod_p.funcs as u64 + fi * sizeof(ShIRFunc)) as *ShIRFunc
+        mut pass: i32 = 0
+        while pass < 3 {
+            let c = sh_opt_func(f, opt_level)
+            total += c
+            if c == 0 { break }
+            pass += 1
+        }
+        fi += 1
+    }
+    return total
+}

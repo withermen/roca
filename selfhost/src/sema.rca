@@ -1,29 +1,877 @@
-// Roca Self-Host Derleyici - Semantik Analiz (Saf Roca, Zero-Libc, Freestanding)
-import parser
+// Roca Self-Host Derleyici - Tam Semantik Analiz (include/sema.h & src/sema.c 1:1 karsiligi)
+// Saf Roca, Zero-Libc, Freestanding uyumlu (ShArena tabanli)
+import mem
+import ast
 
-pub struct ShSemaReport {
-    pub fn_count: i32
-    pub has_main: bool
-    pub ok: bool
+pub const STYPE_VOID: i32          = 0
+pub const STYPE_I8: i32            = 1
+pub const STYPE_I16: i32           = 2
+pub const STYPE_I32: i32           = 3
+pub const STYPE_I64: i32           = 4
+pub const STYPE_U8: i32            = 5
+pub const STYPE_U16: i32           = 6
+pub const STYPE_U32: i32           = 7
+pub const STYPE_U64: i32           = 8
+pub const STYPE_F32: i32           = 9
+pub const STYPE_F64: i32           = 10
+pub const STYPE_BOOL: i32          = 11
+pub const STYPE_USIZE: i32         = 12
+pub const STYPE_PTR: i32           = 13
+pub const STYPE_ARRAY: i32         = 14
+pub const STYPE_SLICE: i32         = 15
+pub const STYPE_STRUCT: i32        = 16
+pub const STYPE_ENUM: i32          = 17
+pub const STYPE_FN: i32            = 18
+pub const STYPE_UNTYPED_INT: i32   = 19
+pub const STYPE_UNTYPED_FLOAT: i32 = 20
+
+pub const SYM_VAR: i32        = 0
+pub const SYM_PARAM: i32      = 1
+pub const SYM_CONST: i32      = 2
+pub const SYM_FN: i32         = 3
+pub const SYM_STRUCT: i32     = 4
+pub const SYM_ENUM: i32       = 5
+pub const SYM_TYPE_ALIAS: i32 = 6
+
+pub struct ShSemaField {
+    pub name: *u8
+    pub type_info: *ShSemaType
+    pub offset: u64
+    pub is_pub: bool
 }
 
-fn sh_bytes_eq(src: *u8, start: u64, len: u64, target: *u8) -> bool {
+pub struct ShSemaStruct {
+    pub name: *u8
+    pub fields: *ShSemaField
+    pub field_count: u64
+    pub size: u64
+    pub align: u64
+    pub is_packed: bool
+    pub is_union: bool
+    pub decl: *ShDecl
+}
+
+pub struct ShSemaEnumVariant {
+    pub name: *u8
+    pub value: i64
+}
+
+pub struct ShSemaEnum {
+    pub name: *u8
+    pub variants: *ShSemaEnumVariant
+    pub variant_count: u64
+    pub decl: *ShDecl
+}
+
+pub struct ShSemaType {
+    pub kind: i32
+    pub size: u64
+    pub align: u64
+    pub is_volatile: bool
+    pub is_extern: bool
+    pub elem: *ShSemaType
+    pub array_len: u64
+    pub struct_info: *ShSemaStruct
+    pub enum_info: *ShSemaEnum
+    pub param_types: **ShSemaType
+    pub param_count: u64
+    pub return_type: *ShSemaType
+}
+
+pub struct ShSemaSymbol {
+    pub kind: i32
+    pub name: *u8
+    pub type_info: *ShSemaType
+    pub is_mut: bool
+    pub is_global: bool
+    pub has_const_val: bool
+    pub const_int_val: i64
+    pub decl: *ShDecl
+    pub line: i32
+    pub col: i32
+    pub next: *ShSemaSymbol
+}
+
+pub struct ShSemaScope {
+    pub symbols: *ShSemaSymbol
+    pub parent: *ShSemaScope
+}
+
+pub struct ShExprTypeEntry {
+    pub key: *ShExpr
+    pub val: *ShSemaType
+}
+
+pub struct ShSemaContext {
+    pub arena: *ShArena
+    pub global_scope: *ShSemaScope
+    pub current_scope: *ShSemaScope
+    pub current_ret_type: *ShSemaType
+    pub loop_depth: i32
+    pub had_error: bool
+    pub error_count: i32
+    pub first_err_line: i32
+    pub first_err_msg: *u8
+
+    // Builtin primitive types
+    pub t_void: *ShSemaType
+    pub t_i8: *ShSemaType
+    pub t_i16: *ShSemaType
+    pub t_i32: *ShSemaType
+    pub t_i64: *ShSemaType
+    pub t_u8: *ShSemaType
+    pub t_u16: *ShSemaType
+    pub t_u32: *ShSemaType
+    pub t_u64: *ShSemaType
+    pub t_f32: *ShSemaType
+    pub t_f64: *ShSemaType
+    pub t_bool: *ShSemaType
+    pub t_usize: *ShSemaType
+    pub t_untyped_int: *ShSemaType
+    pub t_untyped_float: *ShSemaType
+
+    // Kayitli struct/enum listeleri
+    pub structs: **ShSemaStruct
+    pub struct_count: u64
+    pub struct_cap: u64
+
+    pub enums: **ShSemaEnum
+    pub enum_count: u64
+    pub enum_cap: u64
+
+    // Expr -> SemaType hash tablosu
+    pub expr_types: *ShExprTypeEntry
+    pub expr_type_cap: u64
+}
+
+fn sh_sema_make_prim(arena: *ShArena, kind: i32, sz: u64, al: u64) -> *ShSemaType {
+    let t = sh_arena_alloc(arena, sizeof(ShSemaType)) as *ShSemaType
+    t.kind = kind
+    t.size = sz
+    t.align = al
+    return t
+}
+
+fn sh_sema_new_scope(ctx: *ShSemaContext, parent: *ShSemaScope) -> *ShSemaScope {
+    let sc = sh_arena_alloc(ctx.arena, sizeof(ShSemaScope)) as *ShSemaScope
+    sc.parent = parent
+    sc.symbols = null
+    return sc
+}
+
+pub fn sh_sema_init(ctx: *ShSemaContext, arena: *ShArena) {
+    sh_memset(ctx as *u8, 0, sizeof(ShSemaContext))
+    ctx.arena = arena
+    ctx.global_scope = sh_sema_new_scope(ctx, null)
+    ctx.current_scope = ctx.global_scope
+
+    ctx.t_void = sh_sema_make_prim(arena, STYPE_VOID, 0, 1)
+    ctx.t_i8 = sh_sema_make_prim(arena, STYPE_I8, 1, 1)
+    ctx.t_i16 = sh_sema_make_prim(arena, STYPE_I16, 2, 2)
+    ctx.t_i32 = sh_sema_make_prim(arena, STYPE_I32, 4, 4)
+    ctx.t_i64 = sh_sema_make_prim(arena, STYPE_I64, 8, 8)
+    ctx.t_u8 = sh_sema_make_prim(arena, STYPE_U8, 1, 1)
+    ctx.t_u16 = sh_sema_make_prim(arena, STYPE_U16, 2, 2)
+    ctx.t_u32 = sh_sema_make_prim(arena, STYPE_U32, 4, 4)
+    ctx.t_u64 = sh_sema_make_prim(arena, STYPE_U64, 8, 8)
+    ctx.t_f32 = sh_sema_make_prim(arena, STYPE_F32, 4, 4)
+    ctx.t_f64 = sh_sema_make_prim(arena, STYPE_F64, 8, 8)
+    ctx.t_bool = sh_sema_make_prim(arena, STYPE_BOOL, 1, 1)
+    ctx.t_usize = sh_sema_make_prim(arena, STYPE_USIZE, 8, 8)
+    ctx.t_untyped_int = sh_sema_make_prim(arena, STYPE_UNTYPED_INT, 8, 8)
+    ctx.t_untyped_float = sh_sema_make_prim(arena, STYPE_UNTYPED_FLOAT, 8, 8)
+
+    ctx.struct_cap = 128
+    ctx.structs = sh_arena_alloc(arena, ctx.struct_cap * sizeof(*ShSemaStruct)) as **ShSemaStruct
+    ctx.enum_cap = 128
+    ctx.enums = sh_arena_alloc(arena, ctx.enum_cap * sizeof(*ShSemaEnum)) as **ShSemaEnum
+
+    ctx.expr_type_cap = 4096
+    ctx.expr_types = sh_arena_alloc(arena, ctx.expr_type_cap * sizeof(ShExprTypeEntry)) as *ShExprTypeEntry
+}
+
+fn sh_sema_error(ctx: *ShSemaContext, line: i32, msg: *u8) {
+    ctx.had_error = true
+    if ctx.error_count == 0 {
+        ctx.first_err_line = line
+        ctx.first_err_msg = msg
+    }
+    ctx.error_count += 1
+}
+
+fn sh_align_up(val: u64, align: u64) -> u64 {
+    if align <= 1 { return val }
+    let mask = align - 1
+    return (val + mask) & (~mask)
+}
+
+pub fn sh_sema_is_int(t: *ShSemaType) -> bool {
+    if t == null { return false }
+    let k = t.kind
+    return (k >= STYPE_I8 and k <= STYPE_U64) or k == STYPE_USIZE or k == STYPE_UNTYPED_INT or k == STYPE_ENUM
+}
+
+pub fn sh_sema_is_float(t: *ShSemaType) -> bool {
+    if t == null { return false }
+    let k = t.kind
+    return k == STYPE_F32 or k == STYPE_F64 or k == STYPE_UNTYPED_FLOAT
+}
+
+pub fn sh_sema_is_numeric(t: *ShSemaType) -> bool {
+    return sh_sema_is_int(t) or sh_sema_is_float(t)
+}
+
+pub fn sh_sema_is_signed(t: *ShSemaType) -> bool {
+    if t == null { return false }
+    let k = t.kind
+    return (k >= STYPE_I8 and k <= STYPE_I64) or k == STYPE_UNTYPED_INT
+}
+
+fn sh_sema_set_expr_type(ctx: *ShSemaContext, e: *ShExpr, t: *ShSemaType) {
+    if e == null or t == null or ctx.expr_types == null { return }
+    let h = ((e as u64) >> 3) % ctx.expr_type_cap
     mut i: u64 = 0
-    while i < len {
-        let tc = *((target as u64 + i) as *u8)
-        if tc == 0 { return false }
-        let sc = *((src as u64 + start + i) as *u8)
-        if sc != tc { return false }
+    while i < ctx.expr_type_cap {
+        let idx = (h + i) % ctx.expr_type_cap
+        let slot = (ctx.expr_types as u64 + idx * sizeof(ShExprTypeEntry)) as *ShExprTypeEntry
+        if slot.key == null or slot.key == e {
+            slot.key = e
+            slot.val = t
+            return
+        }
         i += 1
     }
-    let tend = *((target as u64 + len) as *u8)
-    return tend == 0
 }
 
-pub fn sh_sema_check(p: *ShParser, out: *ShSemaReport) -> bool {
-    if p == null or out == null { return false }
-    out.fn_count = p.fn_count
-    out.has_main = sh_bytes_eq(p.lx.src, p.last_fn.name_start, p.last_fn.name_len, "main")
-    out.ok = (not p.had_error) and p.fn_count > 0
-    return out.ok
+pub fn sh_sema_get_expr_type(ctx: *ShSemaContext, e: *ShExpr) -> *ShSemaType {
+    if e == null or ctx.expr_types == null { return null }
+    let h = ((e as u64) >> 3) % ctx.expr_type_cap
+    mut i: u64 = 0
+    while i < ctx.expr_type_cap {
+        let idx = (h + i) % ctx.expr_type_cap
+        let slot = (ctx.expr_types as u64 + idx * sizeof(ShExprTypeEntry)) as *ShExprTypeEntry
+        if slot.key == e { return slot.val }
+        if slot.key == null { return null }
+        i += 1
+    }
+    return null
+}
+
+fn sh_sema_lookup_in(sc: *ShSemaScope, name: *u8) -> *ShSemaSymbol {
+    mut cur = sc.symbols
+    while cur != null {
+        if sh_streq(cur.name, name) { return cur }
+        cur = cur.next
+    }
+    return null
+}
+
+pub fn sh_sema_lookup(ctx: *ShSemaContext, name: *u8) -> *ShSemaSymbol {
+    mut sc = ctx.current_scope
+    while sc != null {
+        let sym = sh_sema_lookup_in(sc, name)
+        if sym != null { return sym }
+        sc = sc.parent
+    }
+    return null
+}
+
+pub fn sh_sema_lookup_global(ctx: *ShSemaContext, name: *u8) -> *ShSemaSymbol {
+    return sh_sema_lookup_in(ctx.global_scope, name)
+}
+
+fn sh_sema_define(ctx: *ShSemaContext, sc: *ShSemaScope, kind: i32, name: *u8, ty: *ShSemaType, is_mut: bool, line: i32, col: i32) -> *ShSemaSymbol {
+    let sym = sh_arena_alloc(ctx.arena, sizeof(ShSemaSymbol)) as *ShSemaSymbol
+    sym.kind = kind
+    sym.name = name
+    sym.type_info = ty
+    sym.is_mut = is_mut
+    sym.is_global = (sc == ctx.global_scope)
+    sym.line = line
+    sym.col = col
+    sym.next = sc.symbols
+    sc.symbols = sym
+    return sym
+}
+
+pub fn sh_sema_find_struct(ctx: *ShSemaContext, name: *u8) -> *ShSemaStruct {
+    mut i: u64 = 0
+    while i < ctx.struct_count {
+        let sp = *((ctx.structs as u64 + i * sizeof(*ShSemaStruct)) as **ShSemaStruct)
+        if sh_streq(sp.name, name) { return sp }
+        i += 1
+    }
+    return null
+}
+
+pub fn sh_sema_find_enum(ctx: *ShSemaContext, name: *u8) -> *ShSemaEnum {
+    mut i: u64 = 0
+    while i < ctx.enum_count {
+        let ep = *((ctx.enums as u64 + i * sizeof(*ShSemaEnum)) as **ShSemaEnum)
+        if sh_streq(ep.name, name) { return ep }
+        i += 1
+    }
+    return null
+}
+
+pub fn sh_sema_find_field(st: *ShSemaStruct, name: *u8) -> *ShSemaField {
+    if st == null { return null }
+    mut i: u64 = 0
+    while i < st.field_count {
+        let fp = (st.fields as u64 + i * sizeof(ShSemaField)) as *ShSemaField
+        if sh_streq(fp.name, name) { return fp }
+        i += 1
+    }
+    return null
+}
+
+pub fn sh_sema_eval_const_int(ctx: *ShSemaContext, e: *ShExpr, out_val: *i64) -> bool {
+    if e == null { return false }
+    if e.kind == EXPR_INT or e.kind == EXPR_CHAR {
+        *out_val = e.int_val as i64
+        return true
+    }
+    if e.kind == EXPR_BOOL {
+        if e.bool_val { *out_val = 1 } else { *out_val = 0 }
+        return true
+    }
+    if e.kind == EXPR_IDENT {
+        let sym = sh_sema_lookup(ctx, e.name)
+        if sym != null and sym.has_const_val {
+            *out_val = sym.const_int_val
+            return true
+        }
+        return false
+    }
+    if e.kind == EXPR_UNARY {
+        mut v: i64 = 0
+        if not sh_sema_eval_const_int(ctx, e.left, &v) { return false }
+        if e.op == UN_NEG { *out_val = -v; return true }
+        if e.op == UN_BIT_NOT { *out_val = ~v; return true }
+        if e.op == UN_NOT {
+            if v == 0 { *out_val = 1 } else { *out_val = 0 }
+            return true
+        }
+        return false
+    }
+    if e.kind == EXPR_BINARY {
+        mut lv: i64 = 0
+        mut rv: i64 = 0
+        if not sh_sema_eval_const_int(ctx, e.left, &lv) { return false }
+        if not sh_sema_eval_const_int(ctx, e.right, &rv) { return false }
+        if e.op == BIN_ADD { *out_val = lv + rv; return true }
+        if e.op == BIN_SUB { *out_val = lv - rv; return true }
+        if e.op == BIN_MUL { *out_val = lv * rv; return true }
+        if e.op == BIN_DIV {
+            if rv == 0 { return false }
+            *out_val = lv / rv
+            return true
+        }
+        if e.op == BIN_MOD {
+            if rv == 0 { return false }
+            *out_val = lv % rv
+            return true
+        }
+        if e.op == BIN_BIT_AND { *out_val = lv & rv; return true }
+        if e.op == BIN_BIT_OR { *out_val = lv | rv; return true }
+        if e.op == BIN_BIT_XOR { *out_val = lv ^ rv; return true }
+        if e.op == BIN_SHL { *out_val = lv << rv; return true }
+        if e.op == BIN_SHR { *out_val = lv >> rv; return true }
+        return false
+    }
+    return false
+}
+
+pub fn sh_sema_resolve_type(ctx: *ShSemaContext, tn: *ShTypeNode) -> *ShSemaType {
+    if tn == null { return ctx.t_void }
+    let k = tn.kind
+    if k == TYPE_I8 { return ctx.t_i8 }
+    if k == TYPE_I16 { return ctx.t_i16 }
+    if k == TYPE_I32 { return ctx.t_i32 }
+    if k == TYPE_I64 { return ctx.t_i64 }
+    if k == TYPE_U8 { return ctx.t_u8 }
+    if k == TYPE_U16 { return ctx.t_u16 }
+    if k == TYPE_U32 { return ctx.t_u32 }
+    if k == TYPE_U64 { return ctx.t_u64 }
+    if k == TYPE_F32 { return ctx.t_f32 }
+    if k == TYPE_F64 { return ctx.t_f64 }
+    if k == TYPE_BOOL { return ctx.t_bool }
+    if k == TYPE_USIZE { return ctx.t_usize }
+    if k == TYPE_VOID { return ctx.t_void }
+    if k == TYPE_PTR {
+        let t = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+        t.kind = STYPE_PTR
+        t.size = 8
+        t.align = 8
+        t.is_volatile = tn.is_volatile
+        t.elem = sh_sema_resolve_type(ctx, tn.elem)
+        return t
+    }
+    if k == TYPE_ARRAY {
+        let elem = sh_sema_resolve_type(ctx, tn.elem)
+        mut alen: i64 = 0
+        if not sh_sema_eval_const_int(ctx, tn.array_size, &alen) or alen < 0 {
+            sh_sema_error(ctx, tn.line, "Dizi boyutu sabit tamsayi olmali")
+            alen = 0
+        }
+        let t = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+        t.kind = STYPE_ARRAY
+        t.elem = elem
+        t.array_len = alen as u64
+        t.align = elem.align
+        t.size = elem.size * (alen as u64)
+        return t
+    }
+    if k == TYPE_SLICE {
+        let t = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+        t.kind = STYPE_SLICE
+        t.elem = sh_sema_resolve_type(ctx, tn.elem)
+        t.size = 16
+        t.align = 8
+        return t
+    }
+    if k == TYPE_FN {
+        let t = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+        t.kind = STYPE_FN
+        t.size = 8
+        t.align = 8
+        t.param_count = tn.param_count
+        if tn.param_count > 0 {
+            let pts = sh_arena_alloc(ctx.arena, tn.param_count * sizeof(*ShSemaType)) as **ShSemaType
+            mut i: u64 = 0
+            while i < tn.param_count {
+                let ptn = *((tn.param_types as u64 + i * sizeof(*ShTypeNode)) as **ShTypeNode)
+                let pt = sh_sema_resolve_type(ctx, ptn)
+                *((pts as u64 + i * sizeof(*ShSemaType)) as **ShSemaType) = pt
+                i += 1
+            }
+            t.param_types = pts
+        }
+        t.return_type = sh_sema_resolve_type(ctx, tn.ret_type)
+        return t
+    }
+    if k == TYPE_NAMED {
+        let sym = sh_sema_lookup_global(ctx, tn.name)
+        if sym != null and (sym.kind == SYM_STRUCT or sym.kind == SYM_ENUM or sym.kind == SYM_TYPE_ALIAS) {
+            return sym.type_info
+        }
+        sh_sema_error(ctx, tn.line, "Tanimsiz tip")
+        return ctx.t_void
+    }
+    return ctx.t_void
+}
+
+fn sh_sema_is_builtin_fn(ctx: *ShSemaContext, name: *u8, out_ret: **ShSemaType) -> bool {
+    if sh_streq(name, "inb") { *out_ret = ctx.t_u8; return true }
+    if sh_streq(name, "inw") { *out_ret = ctx.t_u16; return true }
+    if sh_streq(name, "inl") { *out_ret = ctx.t_u32; return true }
+    if sh_streq(name, "outb") or sh_streq(name, "outw") or sh_streq(name, "outl") { *out_ret = ctx.t_void; return true }
+    if sh_streq(name, "rdtsc") { *out_ret = ctx.t_u64; return true }
+    if sh_streq(name, "read_cr0") or sh_streq(name, "read_cr2") or sh_streq(name, "read_cr3") or sh_streq(name, "read_cr4") { *out_ret = ctx.t_u64; return true }
+    if sh_streq(name, "write_cr0") or sh_streq(name, "write_cr3") or sh_streq(name, "write_cr4") { *out_ret = ctx.t_void; return true }
+    if sh_streq(name, "invlpg") or sh_streq(name, "lgdt") or sh_streq(name, "lidt") or sh_streq(name, "ltr") or sh_streq(name, "sgdt") or sh_streq(name, "sidt") { *out_ret = ctx.t_void; return true }
+    if sh_streq(name, "swapgs") or sh_streq(name, "fxsave") or sh_streq(name, "fxrstor") { *out_ret = ctx.t_void; return true }
+    if sh_streq(name, "rdfsbase") or sh_streq(name, "irq_save") or sh_streq(name, "rdmsr") or sh_streq(name, "xgetbv") { *out_ret = ctx.t_u64; return true }
+    if sh_streq(name, "wrfsbase") or sh_streq(name, "irq_restore") or sh_streq(name, "wrmsr") or sh_streq(name, "xsetbv") { *out_ret = ctx.t_void; return true }
+    if sh_streq(name, "cpuid_eax") or sh_streq(name, "cpuid_ebx") or sh_streq(name, "cpuid_ecx") or sh_streq(name, "cpuid_edx") { *out_ret = ctx.t_u32; return true }
+    if sh_streq(name, "atomic_load_u32") or sh_streq(name, "atomic_add_u32") or sh_streq(name, "atomic_sub_u32") or sh_streq(name, "atomic_cas_u32") { *out_ret = ctx.t_u32; return true }
+    if sh_streq(name, "atomic_load_u64") or sh_streq(name, "atomic_add_u64") or sh_streq(name, "atomic_sub_u64") or sh_streq(name, "atomic_cas_u64") { *out_ret = ctx.t_u64; return true }
+    if sh_streq(name, "atomic_store_u32") or sh_streq(name, "atomic_store_u64") { *out_ret = ctx.t_void; return true }
+    return false
+}
+
+fn sh_sema_check_expr(ctx: *ShSemaContext, e: *ShExpr) -> *ShSemaType {
+    if e == null { return ctx.t_void }
+    mut res: *ShSemaType = ctx.t_void
+    let k = e.kind
+
+    if k == EXPR_INT { res = ctx.t_untyped_int }
+    elif k == EXPR_FLOAT { res = ctx.t_untyped_float }
+    elif k == EXPR_CHAR { res = ctx.t_u8 }
+    elif k == EXPR_BOOL { res = ctx.t_bool }
+    elif k == EXPR_NULL {
+        let pt = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+        pt.kind = STYPE_PTR
+        pt.elem = ctx.t_void
+        pt.size = 8
+        pt.align = 8
+        res = pt
+    } elif k == EXPR_STRING {
+        let pt = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+        pt.kind = STYPE_PTR
+        pt.elem = ctx.t_u8
+        pt.size = 8
+        pt.align = 8
+        res = pt
+    } elif k == EXPR_IDENT {
+        let sym = sh_sema_lookup(ctx, e.name)
+        if sym == null {
+            sh_sema_error(ctx, e.line, "Tanimsiz degisken veya sembol")
+            res = ctx.t_void
+        } else {
+            res = sym.type_info
+        }
+    } elif k == EXPR_SIZEOF or k == EXPR_ALIGNOF {
+        sh_sema_resolve_type(ctx, e.type_node)
+        res = ctx.t_usize
+    } elif k == EXPR_CAST {
+        sh_sema_check_expr(ctx, e.left)
+        res = sh_sema_resolve_type(ctx, e.type_node)
+    } elif k == EXPR_UNARY {
+        let op_t = sh_sema_check_expr(ctx, e.left)
+        if e.op == UN_NEG { res = op_t }
+        elif e.op == UN_NOT { res = ctx.t_bool }
+        elif e.op == UN_BIT_NOT { res = op_t }
+        elif e.op == UN_DEREF {
+            if op_t.kind == STYPE_PTR { res = op_t.elem }
+            else { sh_sema_error(ctx, e.line, "Yalnizca pointer deref edilebilir"); res = ctx.t_void }
+        } elif e.op == UN_ADDR {
+            let pt = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+            pt.kind = STYPE_PTR
+            pt.elem = op_t
+            pt.size = 8
+            pt.align = 8
+            res = pt
+        }
+    } elif k == EXPR_BINARY {
+        let lt = sh_sema_check_expr(ctx, e.left)
+        let rt = sh_sema_check_expr(ctx, e.right)
+        let op = e.op
+        if op >= BIN_EQ and op <= BIN_OR {
+            res = ctx.t_bool
+        } elif lt.kind == STYPE_UNTYPED_INT and rt.kind != STYPE_UNTYPED_INT {
+            res = rt
+        } else {
+            res = lt
+        }
+    } elif k == EXPR_CALL {
+        mut ret_t: *ShSemaType = ctx.t_void
+        if e.left != null and e.left.kind == EXPR_IDENT and sh_sema_is_builtin_fn(ctx, e.left.name, &ret_t) {
+            mut i: u64 = 0
+            while i < e.arg_count {
+                let arg = *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
+                sh_sema_check_expr(ctx, arg)
+                i += 1
+            }
+            res = ret_t
+        } else {
+            let ct = sh_sema_check_expr(ctx, e.left)
+            mut i: u64 = 0
+            while i < e.arg_count {
+                let arg = *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
+                sh_sema_check_expr(ctx, arg)
+                i += 1
+            }
+            if ct.kind == STYPE_FN { res = ct.return_type }
+            else { sh_sema_error(ctx, e.line, "Cagrilabilir olmayan ifade"); res = ctx.t_void }
+        }
+    } elif k == EXPR_INDEX {
+        let tt = sh_sema_check_expr(ctx, e.left)
+        sh_sema_check_expr(ctx, e.right)
+        if tt.kind == STYPE_ARRAY or tt.kind == STYPE_SLICE or tt.kind == STYPE_PTR {
+            res = tt.elem
+        } else {
+            sh_sema_error(ctx, e.line, "Indekslenebilir olmayan tip")
+            res = ctx.t_void
+        }
+    } elif k == EXPR_FIELD {
+        let tt = sh_sema_check_expr(ctx, e.left)
+        mut base_t = tt
+        if base_t.kind == STYPE_PTR { base_t = base_t.elem }
+        if base_t.kind == STYPE_STRUCT {
+            let f = sh_sema_find_field(base_t.struct_info, e.name)
+            if f != null { res = f.type_info }
+            else { sh_sema_error(ctx, e.line, "Struct alani bulunamadi"); res = ctx.t_void }
+        } elif base_t.kind == STYPE_SLICE {
+            if sh_streq(e.name, "ptr") {
+                let pt = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+                pt.kind = STYPE_PTR; pt.elem = base_t.elem; pt.size = 8; pt.align = 8
+                res = pt
+            } elif sh_streq(e.name, "len") { res = ctx.t_usize }
+            else { sh_sema_error(ctx, e.line, "Slice alani gecersiz"); res = ctx.t_void }
+        } else {
+            sh_sema_error(ctx, e.line, "Alan erisimi gecersiz tip")
+            res = ctx.t_void
+        }
+    } elif k == EXPR_STRUCT_LIT {
+        let st = sh_sema_find_struct(ctx, e.name)
+        mut i: u64 = 0
+        while i < e.field_count {
+            let fi = (e.fields as u64 + i * sizeof(ShFieldInit)) as *ShFieldInit
+            sh_sema_check_expr(ctx, fi.value)
+            i += 1
+        }
+        if st != null {
+            let ty = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+            ty.kind = STYPE_STRUCT; ty.struct_info = st; ty.size = st.size; ty.align = st.align
+            res = ty
+        } else {
+            sh_sema_error(ctx, e.line, "Tanimsiz struct literal")
+            res = ctx.t_void
+        }
+    } elif k == EXPR_ARRAY_LIT {
+        mut et: *ShSemaType = ctx.t_i64
+        mut i: u64 = 0
+        while i < e.arg_count {
+            let el = *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
+            let t = sh_sema_check_expr(ctx, el)
+            if i == 0 { et = t }
+            i += 1
+        }
+        let ty = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+        ty.kind = STYPE_ARRAY; ty.elem = et; ty.array_len = e.arg_count; ty.align = et.align; ty.size = et.size * e.arg_count
+        res = ty
+    } elif k == EXPR_IF {
+        sh_sema_check_expr(ctx, e.left)
+        let tt = sh_sema_check_expr(ctx, e.right)
+        sh_sema_check_expr(ctx, e.extra)
+        res = tt
+    }
+
+    sh_sema_set_expr_type(ctx, e, res)
+    return res
+}
+
+fn sh_sema_check_stmt(ctx: *ShSemaContext, s: *ShStmt) {
+    if s == null { return }
+    let k = s.kind
+    if k == STMT_BLOCK {
+        let prev = ctx.current_scope
+        ctx.current_scope = sh_sema_new_scope(ctx, prev)
+        mut i: u64 = 0
+        while i < s.stmt_count {
+            let st = *((s.stmts as u64 + i * sizeof(*ShStmt)) as **ShStmt)
+            sh_sema_check_stmt(ctx, st)
+            i += 1
+        }
+        ctx.current_scope = prev
+    } elif k == STMT_LET {
+        mut vtype: *ShSemaType = null
+        if s.type_node != null { vtype = sh_sema_resolve_type(ctx, s.type_node) }
+        if s.expr1 != null {
+            let it = sh_sema_check_expr(ctx, s.expr1)
+            if vtype == null {
+                if it.kind == STYPE_UNTYPED_INT { vtype = ctx.t_i64 }
+                elif it.kind == STYPE_UNTYPED_FLOAT { vtype = ctx.t_f64 }
+                else { vtype = it }
+            }
+        }
+        if vtype == null { vtype = ctx.t_i64 }
+        sh_sema_define(ctx, ctx.current_scope, SYM_VAR, s.name, vtype, s.is_mut, s.line, s.col)
+    } elif k == STMT_ASSIGN {
+        sh_sema_check_expr(ctx, s.expr1)
+        sh_sema_check_expr(ctx, s.expr2)
+    } elif k == STMT_IF {
+        sh_sema_check_expr(ctx, s.expr1)
+        sh_sema_check_stmt(ctx, s.body1)
+        mut i: u64 = 0
+        while i < s.elif_count {
+            let br = (s.elifs as u64 + i * sizeof(ShElifBranch)) as *ShElifBranch
+            sh_sema_check_expr(ctx, br.cond)
+            sh_sema_check_stmt(ctx, br.block)
+            i += 1
+        }
+        if s.body2 != null { sh_sema_check_stmt(ctx, s.body2) }
+    } elif k == STMT_MATCH {
+        sh_sema_check_expr(ctx, s.expr1)
+        mut i: u64 = 0
+        while i < s.arm_count {
+            let arm = (s.arms as u64 + i * sizeof(ShMatchArm)) as *ShMatchArm
+            if arm.pattern != null { sh_sema_check_expr(ctx, arm.pattern) }
+            sh_sema_check_stmt(ctx, arm.body)
+            i += 1
+        }
+    } elif k == STMT_WHILE {
+        sh_sema_check_expr(ctx, s.expr1)
+        ctx.loop_depth += 1
+        sh_sema_check_stmt(ctx, s.body1)
+        ctx.loop_depth -= 1
+    } elif k == STMT_FOR_RANGE {
+        sh_sema_check_expr(ctx, s.expr1)
+        sh_sema_check_expr(ctx, s.expr2)
+        let prev = ctx.current_scope
+        ctx.current_scope = sh_sema_new_scope(ctx, prev)
+        sh_sema_define(ctx, ctx.current_scope, SYM_VAR, s.name, ctx.t_i64, false, s.line, s.col)
+        ctx.loop_depth += 1
+        sh_sema_check_stmt(ctx, s.body1)
+        ctx.loop_depth -= 1
+        ctx.current_scope = prev
+    } elif k == STMT_RETURN {
+        if s.expr1 != null { sh_sema_check_expr(ctx, s.expr1) }
+    } elif k == STMT_BREAK or k == STMT_CONTINUE {
+        if ctx.loop_depth <= 0 {
+            sh_sema_error(ctx, s.line, "break/continue sadece dongu icinde kullanilabilir")
+        }
+    } elif k == STMT_DEFER {
+        sh_sema_check_stmt(ctx, s.body1)
+    } elif k == STMT_ASM {
+        mut i: u64 = 0
+        while i < s.asm_arg_count {
+            let a = *((s.asm_args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
+            sh_sema_check_expr(ctx, a)
+            i += 1
+        }
+    } elif k == STMT_EXPR {
+        sh_sema_check_expr(ctx, s.expr1)
+    }
+}
+
+pub fn sh_sema_analyze(prog: *ShProgram, ctx: *ShSemaContext) -> bool {
+    // Pass 1: Struct, Union, Enum, Type Alias kaydi
+    mut i: u64 = 0
+    while i < prog.count {
+        let d = *((prog.decls as u64 + i * sizeof(*ShDecl)) as **ShDecl)
+        if d.kind == DECL_STRUCT or d.kind == DECL_UNION {
+            let st = sh_arena_alloc(ctx.arena, sizeof(ShSemaStruct)) as *ShSemaStruct
+            st.name = d.name
+            st.is_packed = (d.attrs.flags & ATTR_PACKED) != 0
+            st.is_union = (d.kind == DECL_UNION)
+            st.decl = d
+            if ctx.struct_count < ctx.struct_cap {
+                *((ctx.structs as u64 + ctx.struct_count * sizeof(*ShSemaStruct)) as **ShSemaStruct) = st
+                ctx.struct_count += 1
+            }
+            let ty = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+            ty.kind = STYPE_STRUCT
+            ty.struct_info = st
+            sh_sema_define(ctx, ctx.global_scope, SYM_STRUCT, d.name, ty, false, d.line, d.col)
+        } elif d.kind == DECL_ENUM {
+            let en = sh_arena_alloc(ctx.arena, sizeof(ShSemaEnum)) as *ShSemaEnum
+            en.name = d.name
+            en.decl = d
+            en.variant_count = d.variant_count
+            if ctx.enum_count < ctx.enum_cap {
+                *((ctx.enums as u64 + ctx.enum_count * sizeof(*ShSemaEnum)) as **ShSemaEnum) = en
+                ctx.enum_count += 1
+            }
+            let ty = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+            ty.kind = STYPE_ENUM
+            ty.size = 4
+            ty.align = 4
+            ty.enum_info = en
+            sh_sema_define(ctx, ctx.global_scope, SYM_ENUM, d.name, ty, false, d.line, d.col)
+        }
+        i += 1
+    }
+
+    // Pass 1b: Type alias, const, global, fn imzalari
+    i = 0
+    while i < prog.count {
+        let d = *((prog.decls as u64 + i * sizeof(*ShDecl)) as **ShDecl)
+        if d.kind == DECL_TYPE_ALIAS {
+            let ty = sh_sema_resolve_type(ctx, d.type_node)
+            sh_sema_define(ctx, ctx.global_scope, SYM_TYPE_ALIAS, d.name, ty, false, d.line, d.col)
+        }
+        i += 1
+    }
+
+    // Struct/Union layout hesaplama
+    i = 0
+    while i < ctx.struct_count {
+        let st = *((ctx.structs as u64 + i * sizeof(*ShSemaStruct)) as **ShSemaStruct)
+        let d = st.decl
+        st.field_count = d.field_count
+        if d.field_count > 0 {
+            st.fields = sh_arena_alloc(ctx.arena, d.field_count * sizeof(ShSemaField)) as *ShSemaField
+        }
+        mut off: u64 = 0
+        mut max_al: u64 = 1
+        mut fi: u64 = 0
+        while fi < d.field_count {
+            let df = (d.fields as u64 + fi * sizeof(ShStructField)) as *ShStructField
+            let fty = sh_sema_resolve_type(ctx, df.type_node)
+            mut fal: u64 = fty.align
+            if st.is_packed or fal == 0 { fal = 1 }
+            if fal > max_al { max_al = fal }
+            mut foff: u64 = 0
+            if not st.is_union {
+                off = sh_align_up(off, fal)
+                foff = off
+                off += fty.size
+            } else {
+                foff = 0
+                if fty.size > off { off = fty.size }
+            }
+            let sf = (st.fields as u64 + fi * sizeof(ShSemaField)) as *ShSemaField
+            sf.name = df.name
+            sf.type_info = fty
+            sf.offset = foff
+            sf.is_pub = df.is_pub
+            fi += 1
+        }
+        if d.attrs.align > max_al as u32 { max_al = d.attrs.align as u64 }
+        st.align = max_al
+        st.size = sh_align_up(off, max_al)
+        let sym = sh_sema_lookup_global(ctx, st.name)
+        if sym != null and sym.type_info != null {
+            sym.type_info.size = st.size
+            sym.type_info.align = st.align
+        }
+        i += 1
+    }
+
+    // Const, Global ve Fn imzalari
+    i = 0
+    while i < prog.count {
+        let d = *((prog.decls as u64 + i * sizeof(*ShDecl)) as **ShDecl)
+        if d.kind == DECL_CONST {
+            mut cty: *ShSemaType = ctx.t_i64
+            if d.type_node != null { cty = sh_sema_resolve_type(ctx, d.type_node) }
+            let sym = sh_sema_define(ctx, ctx.global_scope, SYM_CONST, d.name, cty, false, d.line, d.col)
+            mut cv: i64 = 0
+            if sh_sema_eval_const_int(ctx, d.expr, &cv) {
+                sym.has_const_val = true
+                sym.const_int_val = cv
+            }
+        } elif d.kind == DECL_GLOBAL {
+            mut gty: *ShSemaType = ctx.t_i64
+            if d.type_node != null { gty = sh_sema_resolve_type(ctx, d.type_node) }
+            let sym = sh_sema_define(ctx, ctx.global_scope, SYM_VAR, d.name, gty, d.is_mut, d.line, d.col)
+            sym.is_global = true
+        } elif d.kind == DECL_FN {
+            let fty = sh_arena_alloc(ctx.arena, sizeof(ShSemaType)) as *ShSemaType
+            fty.kind = STYPE_FN
+            fty.size = 8
+            fty.align = 8
+            fty.is_extern = d.is_extern
+            fty.param_count = d.param_count
+            if d.param_count > 0 {
+                let pts = sh_arena_alloc(ctx.arena, d.param_count * sizeof(*ShSemaType)) as **ShSemaType
+                mut pi: u64 = 0
+                while pi < d.param_count {
+                    let dp = (d.params as u64 + pi * sizeof(ShParam)) as *ShParam
+                    *((pts as u64 + pi * sizeof(*ShSemaType)) as **ShSemaType) = sh_sema_resolve_type(ctx, dp.type_node)
+                    pi += 1
+                }
+                fty.param_types = pts
+            }
+            fty.return_type = sh_sema_resolve_type(ctx, d.type_node)
+            let sym = sh_sema_define(ctx, ctx.global_scope, SYM_FN, d.name, fty, false, d.line, d.col)
+            sym.decl = d
+        }
+        i += 1
+    }
+
+    // Pass 2: Fonksiyon govdelerini kontrol et
+    i = 0
+    while i < prog.count {
+        let d = *((prog.decls as u64 + i * sizeof(*ShDecl)) as **ShDecl)
+        if d.kind == DECL_FN and d.body != null {
+            let prev = ctx.current_scope
+            ctx.current_scope = sh_sema_new_scope(ctx, ctx.global_scope)
+            ctx.current_ret_type = sh_sema_resolve_type(ctx, d.type_node)
+            mut pi: u64 = 0
+            while pi < d.param_count {
+                let dp = (d.params as u64 + pi * sizeof(ShParam)) as *ShParam
+                let pty = sh_sema_resolve_type(ctx, dp.type_node)
+                sh_sema_define(ctx, ctx.current_scope, SYM_PARAM, dp.name, pty, false, d.line, d.col)
+                pi += 1
+            }
+            sh_sema_check_stmt(ctx, d.body)
+            ctx.current_scope = prev
+        }
+        i += 1
+    }
+
+    return not ctx.had_error
 }

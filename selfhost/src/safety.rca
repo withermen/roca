@@ -1,0 +1,273 @@
+// Roca Self-Host Derleyici - Derleme Zamani Guvenlik Analizi (src/safety.c karsiligi)
+// Saf Roca, Zero-Libc, Freestanding uyumlu
+import mem
+import ast
+import sema
+
+pub const VSTATE_UNINIT: i32 = 0
+pub const VSTATE_INIT: i32   = 1
+pub const VSTATE_FREED: i32  = 2
+pub const VSTATE_NULL: i32   = 3
+
+pub struct ShSafetyReport {
+    pub error_count: i32
+    pub warning_count: i32
+    pub had_error: bool
+    pub first_err_line: i32
+    pub first_err_msg: *u8
+}
+
+struct ShVarTrack {
+    name: *u8
+    state: i32
+    is_local: bool
+    is_alloc: bool
+    is_ptr: bool
+    arr_len: u64
+}
+
+struct ShSafetyCtx {
+    sema: *ShSemaContext
+    rep: *ShSafetyReport
+    vars: [256]ShVarTrack
+    var_count: u64
+}
+
+fn sh_saf_err(ctx: *ShSafetyCtx, line: i32, msg: *u8) {
+    ctx.rep.had_error = true
+    if ctx.rep.error_count == 0 {
+        ctx.rep.first_err_line = line
+        ctx.rep.first_err_msg = msg
+    }
+    ctx.rep.error_count += 1
+}
+
+fn sh_saf_warn(ctx: *ShSafetyCtx) {
+    ctx.rep.warning_count += 1
+}
+
+fn sh_saf_find(ctx: *ShSafetyCtx, name: *u8) -> *ShVarTrack {
+    mut i: u64 = ctx.var_count
+    while i > 0 {
+        i -= 1
+        if sh_streq(ctx.vars[i].name, name) {
+            return &ctx.vars[i]
+        }
+    }
+    return null
+}
+
+fn sh_saf_add(ctx: *ShSafetyCtx, name: *u8, state: i32, is_local: bool, is_ptr: bool, arr_len: u64) -> *ShVarTrack {
+    if ctx.var_count >= 256 { return null }
+    let v = &ctx.vars[ctx.var_count]
+    v.name = name
+    v.state = state
+    v.is_local = is_local
+    v.is_alloc = false
+    v.is_ptr = is_ptr
+    v.arr_len = arr_len
+    ctx.var_count += 1
+    return v
+}
+
+fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr) {
+    if e == null { return }
+    let k = e.kind
+    if k == EXPR_IDENT {
+        let v = sh_saf_find(ctx, e.name)
+        if v != null {
+            if v.state == VSTATE_UNINIT {
+                sh_saf_err(ctx, e.line, "Baslatilmamis degisken kullanimi")
+            } elif v.state == VSTATE_FREED {
+                sh_saf_err(ctx, e.line, "Use-after-free hatasi")
+            }
+        }
+    } elif k == EXPR_BINARY {
+        sh_saf_check_expr(ctx, e.left)
+        sh_saf_check_expr(ctx, e.right)
+        if e.op == BIN_DIV or e.op == BIN_MOD {
+            mut rv: i64 = 0
+            if sh_sema_eval_const_int(ctx.sema, e.right, &rv) and rv == 0 {
+                sh_saf_err(ctx, e.line, "Sabit sifira bolme/mod hatasi")
+            }
+        }
+    } elif k == EXPR_UNARY {
+        if e.op == UN_DEREF {
+            if e.left != null and e.left.kind == EXPR_NULL {
+                sh_saf_err(ctx, e.line, "Null pointer deref hatasi")
+            } elif e.left != null and e.left.kind == EXPR_IDENT {
+                let v = sh_saf_find(ctx, e.left.name)
+                if v != null and v.state == VSTATE_NULL {
+                    sh_saf_err(ctx, e.line, "Null pointer deref hatasi")
+                } elif v != null and v.state == VSTATE_FREED {
+                    sh_saf_err(ctx, e.line, "Serbest birakilmis pointer deref (UAF)")
+                }
+            }
+        }
+        sh_saf_check_expr(ctx, e.left)
+    } elif k == EXPR_INDEX {
+        sh_saf_check_expr(ctx, e.left)
+        sh_saf_check_expr(ctx, e.right)
+        if e.left != null and e.left.kind == EXPR_IDENT {
+            let v = sh_saf_find(ctx, e.left.name)
+            mut idx: i64 = 0
+            if v != null and v.arr_len > 0 and sh_sema_eval_const_int(ctx.sema, e.right, &idx) {
+                if idx < 0 or (idx as u64) >= v.arr_len {
+                    sh_saf_err(ctx, e.line, "Sabit dizi sinir disi erisim (OOB)")
+                }
+            }
+        }
+    } elif k == EXPR_CALL {
+        mut i: u64 = 0
+        while i < e.arg_count {
+            let arg = *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
+            sh_saf_check_expr(ctx, arg)
+            i += 1
+        }
+        if e.left != null and e.left.kind == EXPR_IDENT and sh_streq(e.left.name, "free") and e.arg_count >= 1 {
+            let a0 = *((e.args as u64) as **ShExpr)
+            if a0 != null and a0.kind == EXPR_IDENT {
+                let v = sh_saf_find(ctx, a0.name)
+                if v != null {
+                    if v.state == VSTATE_FREED {
+                        sh_saf_err(ctx, e.line, "Double-free hatasi")
+                    }
+                    v.state = VSTATE_FREED
+                }
+            }
+        }
+    } elif k == EXPR_FIELD or k == EXPR_CAST {
+        sh_saf_check_expr(ctx, e.left)
+    } elif k == EXPR_IF {
+        sh_saf_check_expr(ctx, e.left)
+        sh_saf_check_expr(ctx, e.right)
+        sh_saf_check_expr(ctx, e.extra)
+    }
+}
+
+fn sh_saf_check_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
+    if s == null { return }
+    let k = s.kind
+    if k == STMT_BLOCK {
+        let saved = ctx.var_count
+        mut i: u64 = 0
+        while i < s.stmt_count {
+            let st = *((s.stmts as u64 + i * sizeof(*ShStmt)) as **ShStmt)
+            sh_saf_check_stmt(ctx, st)
+            i += 1
+        }
+        ctx.var_count = saved
+    } elif k == STMT_LET {
+        mut st: i32 = VSTATE_UNINIT
+        if s.expr1 != null {
+            sh_saf_check_expr(ctx, s.expr1)
+            if s.expr1.kind == EXPR_NULL { st = VSTATE_NULL }
+            else { st = VSTATE_INIT }
+        }
+        mut alen: u64 = 0
+        mut is_ptr: bool = false
+        if s.type_node != null {
+            if s.type_node.kind == TYPE_PTR { is_ptr = true }
+            if s.type_node.kind == TYPE_ARRAY {
+                mut n: i64 = 0
+                if sh_sema_eval_const_int(ctx.sema, s.type_node.array_size, &n) and n > 0 {
+                    alen = n as u64
+                }
+                // Aggregate tipler alan/indeks bazli doldurulabilir
+                st = VSTATE_INIT
+            }
+            if s.type_node.kind == TYPE_NAMED {
+                st = VSTATE_INIT
+            }
+        }
+        let vt = sh_saf_add(ctx, s.name, st, true, is_ptr, alen)
+        if vt != null and s.expr1 != null and s.expr1.kind == EXPR_CALL and s.expr1.left != null {
+            if s.expr1.left.kind == EXPR_IDENT and sh_streq(s.expr1.left.name, "malloc") {
+                vt.is_alloc = true
+            }
+        }
+    } elif k == STMT_ASSIGN {
+        sh_saf_check_expr(ctx, s.expr2)
+        if s.expr1 != null and s.expr1.kind == EXPR_IDENT {
+            let v = sh_saf_find(ctx, s.expr1.name)
+            if v != null {
+                if s.expr2 != null and s.expr2.kind == EXPR_NULL { v.state = VSTATE_NULL }
+                else { v.state = VSTATE_INIT }
+            }
+        } else {
+            sh_saf_check_expr(ctx, s.expr1)
+        }
+    } elif k == STMT_IF {
+        sh_saf_check_expr(ctx, s.expr1)
+        sh_saf_check_stmt(ctx, s.body1)
+        mut i: u64 = 0
+        while i < s.elif_count {
+            let br = (s.elifs as u64 + i * sizeof(ShElifBranch)) as *ShElifBranch
+            sh_saf_check_expr(ctx, br.cond)
+            sh_saf_check_stmt(ctx, br.block)
+            i += 1
+        }
+        if s.body2 != null { sh_saf_check_stmt(ctx, s.body2) }
+    } elif k == STMT_WHILE {
+        sh_saf_check_expr(ctx, s.expr1)
+        sh_saf_check_stmt(ctx, s.body1)
+    } elif k == STMT_FOR_RANGE {
+        sh_saf_check_expr(ctx, s.expr1)
+        sh_saf_check_expr(ctx, s.expr2)
+        let saved = ctx.var_count
+        sh_saf_add(ctx, s.name, VSTATE_INIT, true, false, 0)
+        sh_saf_check_stmt(ctx, s.body1)
+        ctx.var_count = saved
+    } elif k == STMT_RETURN {
+        if s.expr1 != null {
+            // Dangling &local return kontrolu
+            if s.expr1.kind == EXPR_UNARY and s.expr1.op == UN_ADDR and s.expr1.left != null {
+                if s.expr1.left.kind == EXPR_IDENT {
+                    let v = sh_saf_find(ctx, s.expr1.left.name)
+                    if v != null and v.is_local {
+                        sh_saf_err(ctx, s.line, "Yerel degisken adresi dondurulemez (dangling pointer)")
+                    }
+                }
+            }
+            sh_saf_check_expr(ctx, s.expr1)
+        }
+    } elif k == STMT_EXPR {
+        sh_saf_check_expr(ctx, s.expr1)
+    } elif k == STMT_DEFER {
+        sh_saf_check_stmt(ctx, s.body1)
+    }
+}
+
+pub fn sh_safety_analyze(prog: *ShProgram, sema_ctx: *ShSemaContext, rep: *ShSafetyReport) -> bool {
+    sh_memset(rep as *u8, 0, sizeof(ShSafetyReport))
+    mut ctx: ShSafetyCtx
+    ctx.sema = sema_ctx
+    ctx.rep = rep
+    ctx.var_count = 0
+
+    mut i: u64 = 0
+    while i < prog.count {
+        let d = *((prog.decls as u64 + i * sizeof(*ShDecl)) as **ShDecl)
+        if d.kind == DECL_FN and d.body != null {
+            ctx.var_count = 0
+            mut pi: u64 = 0
+            while pi < d.param_count {
+                let dp = (d.params as u64 + pi * sizeof(ShParam)) as *ShParam
+                let is_p = (dp.type_node != null and dp.type_node.kind == TYPE_PTR)
+                sh_saf_add(&ctx, dp.name, VSTATE_INIT, false, is_p, 0)
+                pi += 1
+            }
+            sh_saf_check_stmt(&ctx, d.body)
+            // Bellek sizintisi uyarisi
+            mut vi: u64 = 0
+            while vi < ctx.var_count {
+                if ctx.vars[vi].is_alloc and ctx.vars[vi].state == VSTATE_INIT {
+                    sh_saf_warn(&ctx)
+                }
+                vi += 1
+            }
+        }
+        i += 1
+    }
+    return not rep.had_error
+}
