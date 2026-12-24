@@ -199,12 +199,19 @@ fn sh_saf_check_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
         }
     } elif k == STMT_IF {
         sh_saf_check_expr(ctx, s.expr1)
+        mut saved_states: [256]i32
+        mut si: u64 = 0
+        while si < ctx.var_count { saved_states[si] = ctx.vars[si].state; si += 1 }
         sh_saf_check_stmt(ctx, s.body1)
+        si = 0
+        while si < ctx.var_count { ctx.vars[si].state = saved_states[si]; si += 1 }
         mut i: u64 = 0
         while i < s.elif_count {
             let br = (s.elifs as u64 + i * sizeof(ShElifBranch)) as *ShElifBranch
             sh_saf_check_expr(ctx, br.cond)
             sh_saf_check_stmt(ctx, br.block)
+            si = 0
+            while si < ctx.var_count { ctx.vars[si].state = saved_states[si]; si += 1 }
             i += 1
         }
         if s.body2 != null { sh_saf_check_stmt(ctx, s.body2) }

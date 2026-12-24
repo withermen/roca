@@ -132,6 +132,14 @@ fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
         let loc_off = caller.local_count as i32
         let temp_off = caller.next_temp_id
         let lbl_off = caller.next_label_id
+        mut lk: u64 = 0
+        while lk < callee.local_count {
+            let cs = *((callee.local_sizes as u64 + lk * sizeof(u64)) as *u64)
+            let ct = *((callee.local_types as u64 + lk * sizeof(i32)) as *i32)
+            *((caller.local_sizes as u64 + ((loc_off as u64) + lk) * sizeof(u64)) as *u64) = cs
+            *((caller.local_types as u64 + ((loc_off as u64) + lk) * sizeof(i32)) as *i32) = ct
+            lk += 1
+        }
         caller.local_count += callee.local_count
         caller.next_temp_id += callee.next_temp_id + 1
         caller.next_label_id += callee.next_label_id + 1

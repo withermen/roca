@@ -1325,12 +1325,12 @@ fn sh_parse_decl(p: *ShParser) -> *ShDecl {
 }
 
 pub fn sh_parse_program(p: *ShParser, out: *ShProgram) {
-    mut tmp: [512]*ShDecl
+    mut tmp: [1024]*ShDecl
     mut count: u64 = 0
     sh_p_skip_seps(p)
     while p.cur.kind != TOK_EOF {
         let d = sh_parse_decl(p)
-        if d != null and count < 512 {
+        if d != null and count < 1024 {
             tmp[count] = d
             count += 1
         }

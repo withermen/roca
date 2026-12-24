@@ -11,6 +11,9 @@ pub const A64_LR: u32 = 30
 pub struct ShA64Sym {
     pub name: *u8
     pub off: u64
+    pub size: u64
+    pub sec_idx: u16
+    pub is_func: bool
     pub is_defined: bool
 }
 
@@ -28,34 +31,49 @@ pub struct ShA64Reloc {
 
 pub struct ShA64Ctx {
     pub text: ShBuf
-    pub syms: [512]ShA64Sym
+    pub rodata: ShBuf
+    pub data: ShBuf
+    pub bss_size: u64
+    pub syms: [1024]ShA64Sym
     pub sym_count: u64
     pub labels: [512]u64
     pub patches: [512]ShA64Patch
     pub patch_count: u64
-    pub relocs: [512]ShA64Reloc
+    pub relocs: [2048]ShA64Reloc
     pub reloc_count: u64
 }
 
-fn sh_a64_find_or_add_sym(ctx: *ShA64Ctx, name: *u8, defined: bool, off: u64) -> u32 {
+fn sh_a64_find_or_add_sym_sec(ctx: *ShA64Ctx, name: *u8, defined: bool, off: u64, size: u64, sec_idx: u16, is_func: bool) -> u32 {
     mut i: u64 = 0
     while i < ctx.sym_count {
         if sh_streq(ctx.syms[i].name, name) {
             if defined {
                 ctx.syms[i].off = off
+                ctx.syms[i].size = size
+                ctx.syms[i].sec_idx = sec_idx
+                ctx.syms[i].is_func = is_func
                 ctx.syms[i].is_defined = true
             }
             return i as u32
         }
         i += 1
     }
-    if ctx.sym_count >= 512 { return 0 }
+    if ctx.sym_count >= 1024 { return 0 }
     let idx = ctx.sym_count
     ctx.syms[idx].name = name
     ctx.syms[idx].off = off
+    ctx.syms[idx].size = size
+    ctx.syms[idx].sec_idx = sec_idx
+    ctx.syms[idx].is_func = is_func
     ctx.syms[idx].is_defined = defined
     ctx.sym_count += 1
     return idx as u32
+}
+
+fn sh_a64_find_or_add_sym(ctx: *ShA64Ctx, name: *u8, defined: bool, off: u64) -> u32 {
+    mut sec: u16 = 0
+    if defined { sec = 1 }
+    return sh_a64_find_or_add_sym_sec(ctx, name, defined, off, 0, sec, true)
 }
 
 pub fn sh_a64_emit(b: *ShBuf, insn: u32) { sh_buf_push_u32(b, insn) }
@@ -382,20 +400,47 @@ fn sh_a64_emit_func(ctx: *ShA64Ctx, f: *ShIRFunc) {
     sh_a64_ret(&ctx.text)
 }
 
+mut g_a64_ctx: ShA64Ctx
+mut g_a64_rodata: [32768]u8
+mut g_a64_data: [32768]u8
+
 fn sh_a64_compile_ctx(ctx: *ShA64Ctx, mod_p: *ShIRModule, code_buf: *u8, code_cap: u64) {
     sh_memset(ctx as *u8, 0, sizeof(ShA64Ctx))
     sh_buf_init(&ctx.text, code_buf, code_cap)
+    sh_buf_init(&ctx.rodata, &g_a64_rodata[0], 32768)
+    sh_buf_init(&ctx.data, &g_a64_data[0], 32768)
+    mut gi: u64 = 0
+    while gi < mod_p.global_count {
+        let g = (mod_p.globals as u64 + gi * sizeof(ShIRGlobal)) as *ShIRGlobal
+        mut al = g.align
+        if al < 8 { al = 8 }
+        mut sz = g.size
+        if sz == 0 { sz = 8 }
+        if g.has_init {
+            sh_buf_align(&ctx.data, al)
+            let off = ctx.data.len
+            sh_buf_push_u64(&ctx.data, g.init_int as u64)
+            if sz > 8 { sh_buf_push_zeros(&ctx.data, sz - 8) }
+            sh_a64_find_or_add_sym_sec(ctx, g.name, true, off, sz, 3, false)
+        } else {
+            let rem = ctx.bss_size % al
+            if rem != 0 { ctx.bss_size += al - rem }
+            let off = ctx.bss_size
+            ctx.bss_size += sz
+            sh_a64_find_or_add_sym_sec(ctx, g.name, true, off, sz, 4, false)
+        }
+        gi += 1
+    }
     mut fi: u64 = 0
     while fi < mod_p.func_count {
         let f = (mod_p.funcs as u64 + fi * sizeof(ShIRFunc)) as *ShIRFunc
         sh_a64_emit_func(ctx, f)
         fi += 1
     }
-    // Ic BL cagrilarini yamala
     mut ri: u64 = 0
     while ri < ctx.reloc_count {
         let sidx = ctx.relocs[ri].sym_idx as u64
-        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined {
+        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined and ctx.syms[sidx].sec_idx == 1 {
             let diff_words = ((ctx.syms[sidx].off as i64) - (ctx.relocs[ri].off as i64)) / 4
             let imm26 = (diff_words & 0x03FFFFFF) as u32
             sh_buf_patch_u32(&ctx.text, ctx.relocs[ri].off, 0x94000000 | imm26)
@@ -405,15 +450,14 @@ fn sh_a64_compile_ctx(ctx: *ShA64Ctx, mod_p: *ShIRModule, code_buf: *u8, code_ca
 }
 
 pub fn sh_mc_arm64_compile_bin(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64) -> u64 {
-    mut ctx: ShA64Ctx
-    sh_a64_compile_ctx(&ctx, mod_p, out_buf, out_cap)
-    return ctx.text.len
+    sh_a64_compile_ctx(&g_a64_ctx, mod_p, out_buf, out_cap)
+    return g_a64_ctx.text.len
 }
 
-// Tam ELF64 ET_REL (AArch64, EM_AARCH64=183) - .text, .symtab, .strtab, .rela.text, .shstrtab
+// Tam ELF64 ET_REL (AArch64, EM_AARCH64=183) - .text, .rodata, .data, .bss, .symtab, .strtab, .rela.text, .shstrtab
 pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, code_scratch: *u8, code_cap: u64) -> u64 {
-    mut ctx: ShA64Ctx
-    sh_a64_compile_ctx(&ctx, mod_p, code_scratch, code_cap)
+    let ctx = &g_a64_ctx
+    sh_a64_compile_ctx(ctx, mod_p, code_scratch, code_cap)
     let text_len = ctx.text.len
 
     mut out: ShBuf
@@ -422,31 +466,39 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     sh_buf_push_u8(&out, 0x7F); sh_buf_push_u8(&out, 69); sh_buf_push_u8(&out, 76); sh_buf_push_u8(&out, 70)
     sh_buf_push_u8(&out, 2); sh_buf_push_u8(&out, 1); sh_buf_push_u8(&out, 1)
     sh_buf_push_zeros(&out, 9)
-    sh_buf_push_u16(&out, 1)   // ET_REL
-    sh_buf_push_u16(&out, 183) // EM_AARCH64
-    sh_buf_push_u32(&out, 1)
+    sh_buf_push_u16(&out, 1); sh_buf_push_u16(&out, 183); sh_buf_push_u32(&out, 1)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, 0)
     let shoff_pos = out.len
     sh_buf_push_u64(&out, 0)
     sh_buf_push_u32(&out, 0)
+    sh_buf_push_u16(&out, 64); sh_buf_push_u16(&out, 0); sh_buf_push_u16(&out, 0)
     sh_buf_push_u16(&out, 64)
-    sh_buf_push_u16(&out, 0); sh_buf_push_u16(&out, 0)
-    sh_buf_push_u16(&out, 64)
-    sh_buf_push_u16(&out, 6)
-    sh_buf_push_u16(&out, 5)
+    sh_buf_push_u16(&out, 9) // NULL, .text, .rodata, .data, .bss, .symtab, .strtab, .rela.text, .shstrtab
+    sh_buf_push_u16(&out, 8)
 
     let text_off = out.len
     sh_buf_push_bytes(&out, code_scratch, text_len)
     sh_buf_align(&out, 8)
 
+    let rodata_off = out.len
+    let rodata_len = ctx.rodata.len
+    if rodata_len > 0 { sh_buf_push_bytes(&out, ctx.rodata.data, rodata_len) }
+    sh_buf_align(&out, 8)
+
+    let data_off = out.len
+    let data_len = ctx.data.len
+    if data_len > 0 { sh_buf_push_bytes(&out, ctx.data.data, data_len) }
+    sh_buf_align(&out, 8)
+
+    let bss_len = ctx.bss_size
+
     let strtab_off = out.len
     sh_buf_push_u8(&out, 0)
-    mut sym_name_offs: [512]u32
+    mut sym_name_offs: [1024]u32
     mut si: u64 = 0
     while si < ctx.sym_count {
         sym_name_offs[si] = (out.len - strtab_off) as u32
-        sh_buf_push_cstr(&out, ctx.syms[si].name)
-        sh_buf_push_u8(&out, 0)
+        sh_buf_push_cstr(&out, ctx.syms[si].name); sh_buf_push_u8(&out, 0)
         si += 1
     }
     let strtab_len = out.len - strtab_off
@@ -457,13 +509,11 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     si = 0
     while si < ctx.sym_count {
         sh_buf_push_u32(&out, sym_name_offs[si])
-        sh_buf_push_u8(&out, (1 << 4) | 2)
-        sh_buf_push_u8(&out, 0)
-        mut shndx: u16 = 0
-        if ctx.syms[si].is_defined { shndx = 1 }
-        sh_buf_push_u16(&out, shndx)
-        sh_buf_push_u64(&out, ctx.syms[si].off)
-        sh_buf_push_u64(&out, 0)
+        mut stt: u8 = 1
+        if ctx.syms[si].is_func { stt = 2 }
+        sh_buf_push_u8(&out, (1 << 4) | stt); sh_buf_push_u8(&out, 0)
+        sh_buf_push_u16(&out, ctx.syms[si].sec_idx)
+        sh_buf_push_u64(&out, ctx.syms[si].off); sh_buf_push_u64(&out, ctx.syms[si].size)
         si += 1
     }
     let symtab_len = out.len - symtab_off
@@ -473,14 +523,9 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     mut ri: u64 = 0
     while ri < ctx.reloc_count {
         let sidx = ctx.relocs[ri].sym_idx as u64
-        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined {
-            ri += 1
-            continue
-        }
+        if sidx < ctx.sym_count and ctx.syms[sidx].is_defined and ctx.syms[sidx].sec_idx == 1 { ri += 1; continue }
         sh_buf_push_u64(&out, ctx.relocs[ri].off)
-        // R_AARCH64_CALL26 = 283
-        let rinfo = (((sidx + 1) as u64) << 32) | 283
-        sh_buf_push_u64(&out, rinfo)
+        sh_buf_push_u64(&out, (((sidx + 1) as u64) << 32) | 283)
         sh_buf_push_u64(&out, 0)
         ri += 1
     }
@@ -490,6 +535,9 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     let shstr_off = out.len
     sh_buf_push_u8(&out, 0)
     let n_text = out.len - shstr_off; sh_buf_push_cstr(&out, ".text"); sh_buf_push_u8(&out, 0)
+    let n_ro = out.len - shstr_off; sh_buf_push_cstr(&out, ".rodata"); sh_buf_push_u8(&out, 0)
+    let n_data = out.len - shstr_off; sh_buf_push_cstr(&out, ".data"); sh_buf_push_u8(&out, 0)
+    let n_bss = out.len - shstr_off; sh_buf_push_cstr(&out, ".bss"); sh_buf_push_u8(&out, 0)
     let n_symtab = out.len - shstr_off; sh_buf_push_cstr(&out, ".symtab"); sh_buf_push_u8(&out, 0)
     let n_strtab = out.len - shstr_off; sh_buf_push_cstr(&out, ".strtab"); sh_buf_push_u8(&out, 0)
     let n_rela = out.len - shstr_off; sh_buf_push_cstr(&out, ".rela.text"); sh_buf_push_u8(&out, 0)
@@ -503,15 +551,24 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     sh_buf_push_u32(&out, n_text as u32); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 6)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, text_off); sh_buf_push_u64(&out, text_len)
     sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 16); sh_buf_push_u64(&out, 0)
+    sh_buf_push_u32(&out, n_ro as u32); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 2)
+    sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, rodata_off); sh_buf_push_u64(&out, rodata_len)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 0)
+    sh_buf_push_u32(&out, n_data as u32); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 3)
+    sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, data_off); sh_buf_push_u64(&out, data_len)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 0)
+    sh_buf_push_u32(&out, n_bss as u32); sh_buf_push_u32(&out, 8); sh_buf_push_u64(&out, 3)
+    sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, data_off); sh_buf_push_u64(&out, bss_len)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 0)
     sh_buf_push_u32(&out, n_symtab as u32); sh_buf_push_u32(&out, 2); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, symtab_off); sh_buf_push_u64(&out, symtab_len)
-    sh_buf_push_u32(&out, 3); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 24)
+    sh_buf_push_u32(&out, 6); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 24)
     sh_buf_push_u32(&out, n_strtab as u32); sh_buf_push_u32(&out, 3); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, strtab_off); sh_buf_push_u64(&out, strtab_len)
     sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)
     sh_buf_push_u32(&out, n_rela as u32); sh_buf_push_u32(&out, 4); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, rela_off); sh_buf_push_u64(&out, rela_len)
-    sh_buf_push_u32(&out, 2); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 24)
+    sh_buf_push_u32(&out, 5); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 24)
     sh_buf_push_u32(&out, n_shstr as u32); sh_buf_push_u32(&out, 3); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, shstr_off); sh_buf_push_u64(&out, shstr_len)
     sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)

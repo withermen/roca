@@ -288,7 +288,7 @@ fn sh_self_test() -> i64 {
     }
     if res_a64.out_len < 64 { return 31 }
     if g_out_buf[0] != (0x7F as u8) or g_out_buf[18] != 183 { return 32 } // EM_AARCH64
-    if g_out_buf[60] != 6 { return 33 }
+    if g_out_buf[60] != 9 { return 33 } // e_shnum == 9 (.text,.rodata,.data,.bss,.symtab,.strtab,.rela.text,.shstrtab)
 
     // 4. Guvenlik analizi testi: sabit sifira bolme yakalanmali
     let bad_div = "fn main() -> i64 {\n    let x = 10 / 0\n    return x\n}\n"
@@ -390,7 +390,7 @@ fn main(argc: i32, argv: **u8) -> i64 {
     sh_buf_push_u8(&src_buf_obj, 0)
     let src_len = src_buf_obj.len - 1
 
-    mut arena_cap: u64 = 67108864
+    mut arena_cap: u64 = 536870912
     let arena_ptr = malloc(arena_cap)
     if arena_ptr == null {
         puts("Hata: Arena bellegi ayrilamadi")

@@ -186,7 +186,7 @@ pub fn sh_sema_init(ctx: *ShSemaContext, arena: *ShArena) {
     ctx.enum_cap = 128
     ctx.enums = sh_arena_alloc(arena, ctx.enum_cap * sizeof(*ShSemaEnum)) as **ShSemaEnum
 
-    ctx.expr_type_cap = 4096
+    ctx.expr_type_cap = 65536
     ctx.expr_types = sh_arena_alloc(arena, ctx.expr_type_cap * sizeof(ShExprTypeEntry)) as *ShExprTypeEntry
 }
 
