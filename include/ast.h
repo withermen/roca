@@ -256,6 +256,7 @@ struct Stmt {
         } block;
         struct {
             bool      is_mut;
+            bool      is_static;
             char     *name;
             TypeNode *type; /* NULL olabilir (tip cikarimi) */
             Expr     *init; /* NULL olabilir */
@@ -376,6 +377,7 @@ struct Decl {
         } const_decl;
         struct {
             bool      is_mut;
+            bool      is_static;
             char     *name;
             TypeNode *type; /* NULL olabilir */
             Expr     *init; /* NULL olabilir */

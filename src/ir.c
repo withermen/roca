@@ -145,6 +145,7 @@ static IROperand op_clone(const IROperand *src) {
 
 typedef struct {
     char     *name;
+    char     *static_global; /* fonksiyon ici static ise __static_<fn>_<var> */
     int       local_id;
     int       scope_depth;
     SemaType *sema_type;
@@ -236,6 +237,7 @@ static int alloc_local_slot(IRBuilder *b, const char *name, SemaType *st) {
         }
         LocalVar *lv = &b->locals[b->local_var_count++];
         lv->name = ir_strdup(name);
+        lv->static_global = NULL;
         lv->local_id = id;
         lv->scope_depth = b->scope_depth;
         lv->sema_type = st;
@@ -300,7 +302,10 @@ static IROperand lower_lvalue_addr(IRBuilder *b, const Expr *e,
         case EXPR_IDENT: {
             LocalVar *lv = find_local(b, e->as.ident.name);
             IROperand dst = op_temp(new_temp(b), IR_PTR);
-            if (lv) {
+            if (lv && lv->static_global) {
+                emit_instr(b, IR_ADDR_OF, IR_PTR, dst,
+                           op_global(lv->static_global, IR_PTR), op_none());
+            } else if (lv) {
                 emit_instr(b, IR_ADDR_OF, IR_PTR, dst,
                            op_local(lv->local_id, lv->ir_type), op_none());
             } else {
@@ -420,6 +425,9 @@ static IROperand lower_expr(IRBuilder *b, const Expr *e) {
 
         case EXPR_IDENT: {
             LocalVar *lv = find_local(b, e->as.ident.name);
+            if (lv && lv->static_global) {
+                return op_global(lv->static_global, lv->ir_type);
+            }
             if (lv) {
                 return op_local(lv->local_id, lv->ir_type);
             }
@@ -712,8 +720,43 @@ static void lower_stmt(IRBuilder *b, const Stmt *s) {
             if (s->as.let.type) lt = sema_resolve_type(b->sema, s->as.let.type);
             else if (s->as.let.init) lt = sema_get_expr_type(b->sema, s->as.let.init);
 
-            int loc_id = alloc_local_slot(b, s->as.let.name, lt);
             IRType irt = sema_to_ir_type(lt);
+            if (s->as.let.is_static) {
+                char gname[256];
+                snprintf(gname, sizeof(gname), "__static_%s_%s",
+                         b->func && b->func->name ? b->func->name : "fn",
+                         s->as.let.name);
+                IRModule *m = b->mod;
+                if (m->global_count == m->global_cap) {
+                    size_t ncap = m->global_cap ? m->global_cap * 2 : 16;
+                    IRGlobal *ng = (IRGlobal *)realloc(m->globals, ncap * sizeof(IRGlobal));
+                    if (ng) { m->globals = ng; m->global_cap = ncap; }
+                }
+                if (m->global_count < m->global_cap) {
+                    IRGlobal *g = &m->globals[m->global_count++];
+                    memset(g, 0, sizeof(*g));
+                    g->name = ir_strdup(gname);
+                    g->size = (lt && lt->size > 0) ? lt->size : 8;
+                    g->align = (lt && lt->align > 0) ? lt->align : 8;
+                    g->type = irt;
+                    g->is_const = !s->as.let.is_mut;
+                    if (s->as.let.init) {
+                        int64_t cv = 0;
+                        if (sema_eval_const_int(b->sema, s->as.let.init, &cv)) {
+                            g->has_init = true;
+                            g->init_int = cv;
+                        }
+                    }
+                }
+                int loc_id = alloc_local_slot(b, s->as.let.name, lt);
+                (void)loc_id;
+                if (b->local_var_count > 0) {
+                    b->locals[b->local_var_count - 1].static_global = ir_strdup(gname);
+                }
+                break;
+            }
+
+            int loc_id = alloc_local_slot(b, s->as.let.name, lt);
             if (s->as.let.init) {
                 IROperand val = lower_expr(b, s->as.let.init);
                 emit_instr(b, IR_MOV, irt, op_local(loc_id, irt), val, op_none());
@@ -727,6 +770,18 @@ static void lower_stmt(IRBuilder *b, const Stmt *s) {
 
             if (target->kind == EXPR_IDENT) {
                 LocalVar *lv = find_local(b, target->as.ident.name);
+                if (lv && lv->static_global) {
+                    IROperand gop = op_global(lv->static_global, lv->ir_type);
+                    if (s->as.assign.op == ASSIGN_EQ) {
+                        emit_instr(b, IR_MOV, lv->ir_type, gop, rhs, op_none());
+                    } else {
+                        IROperand tmp = op_temp(new_temp(b), lv->ir_type);
+                        emit_instr(b, assignop_to_irop(s->as.assign.op), lv->ir_type,
+                                   tmp, op_global(lv->static_global, lv->ir_type), rhs);
+                        emit_instr(b, IR_MOV, lv->ir_type, gop, tmp, op_none());
+                    }
+                    break;
+                }
                 if (lv) {
                     if (s->as.assign.op == ASSIGN_EQ) {
                         emit_instr(b, IR_MOV, lv->ir_type,

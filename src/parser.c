@@ -978,6 +978,17 @@ static Stmt *parse_stmt(Parser *p) {
     if (t.kind == TOK_LBRACE) {
         return parse_block(p);
     }
+    if (match(p, TOK_STATIC)) {
+        bool is_mut = false;
+        if (match(p, TOK_LET)) {
+            is_mut = match(p, TOK_MUT);
+        } else {
+            is_mut = match(p, TOK_MUT);
+        }
+        Stmt *s = parse_let_stmt(p, is_mut, t.line, t.col);
+        if (s) s->as.let.is_static = true;
+        return s;
+    }
     if (match(p, TOK_LET)) {
         bool is_mut = match(p, TOK_MUT);
         return parse_let_stmt(p, is_mut, t.line, t.col);

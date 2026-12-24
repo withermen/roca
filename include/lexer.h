@@ -23,6 +23,7 @@ typedef enum {
     TOK_LET,
     TOK_MUT,
     TOK_CONST,
+    TOK_STATIC,
     TOK_STRUCT,
     TOK_UNION,
     TOK_ENUM,
