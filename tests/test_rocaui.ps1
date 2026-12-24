@@ -64,6 +64,17 @@ fn main() -> i64 {
     // Hit test
     if not ui_hit_test(&btns[0], 15, 15) { return 7 }
     if ui_hit_test(&btns[0], 40, 15) { return 8 }
+    // Alpha blending (siyah uzerine %50 beyaz -> yaklasik #808080)
+    canvas_put_pixel(&c, 60, 60, 0xFF000000 as u32)
+    canvas_blend_pixel(&c, 60, 60, 0x80FFFFFF as u32)
+    let blended = canvas_get_pixel(&c, 60, 60)
+    let br = (blended >> 16) & 0xFF as u32
+    if br < 120 or br > 135 { return 9 }
+    // Etkilesimli press -> release tiklama testi
+    if ui_handle_pointer(&btns[0], 15, 15, true) { return 10 }
+    if not btns[0].pressed { return 11 }
+    if not ui_handle_pointer(&btns[0], 15, 15, false) { return 12 }
+    if btns[0].pressed { return 13 }
     return 0
 }
 "@

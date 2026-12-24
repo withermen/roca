@@ -3,12 +3,17 @@ import canvas
 import style
 import font
 
+type UiClickFn = fn(i32) -> void
+
 pub struct UiNode {
     pub id: i32
     pub x: i32
     pub y: i32
     pub w: i32
     pub h: i32
+    pub hovered: bool
+    pub pressed: bool
+    pub on_click: UiClickFn
     pub style: Style
 }
 
@@ -17,11 +22,43 @@ pub fn ui_node_init(n: *UiNode, id: i32, css: *u8) -> i32 {
     n.id = id
     n.x = 0
     n.y = 0
+    n.hovered = false
+    n.pressed = false
+    n.on_click = null
     style_reset(&n.style)
     let count = style_parse_css(&n.style, css)
     n.w = n.style.width
     n.h = n.style.height
     return count
+}
+
+pub fn ui_set_on_click(n: *UiNode, cb: UiClickFn) {
+    if n == null { return }
+    n.on_click = cb
+}
+
+// Fare / dokunmatik olayini isle; tiklama (press -> release iceride) olduysa true doner ve on_click cagirir.
+pub fn ui_handle_pointer(n: *UiNode, mx: i32, my: i32, is_down: bool) -> bool {
+    if n == null { return false }
+    let inside = ui_hit_test(n, mx, my)
+    let was_pressed = n.pressed
+    n.hovered = inside
+    mut clicked = false
+    if inside and is_down {
+        n.pressed = true
+    } else {
+        if was_pressed and inside and not is_down {
+            clicked = true
+            let cb = n.on_click
+            if cb != null {
+                cb(n.id)
+            }
+        }
+        if not is_down {
+            n.pressed = false
+        }
+    }
+    return clicked
 }
 
 pub fn ui_hit_test(n: *UiNode, mx: i32, my: i32) -> bool {
