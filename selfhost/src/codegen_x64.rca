@@ -1,0 +1,56 @@
+// Roca Self-Host Derleyici - Dogrudan x86_64 Makine Kodu Ureticisi (Saf Roca, Zero-Asm)
+
+pub struct ShMcBuf {
+    pub data: *u8
+    pub cap: u64
+    pub len: u64
+}
+
+pub fn sh_mc_init(b: *ShMcBuf, buf: *u8, cap: u64) {
+    if b == null { return }
+    b.data = buf
+    b.cap = cap
+    b.len = 0
+}
+
+pub fn sh_mc_emit_u8(b: *ShMcBuf, v: u8) {
+    if b == null or b.data == null { return }
+    if b.len < b.cap {
+        let p = (b.data as u64 + b.len) as *u8
+        *p = v
+        b.len += 1
+    }
+}
+
+pub fn sh_mc_emit_u32(b: *ShMcBuf, v: u32) {
+    sh_mc_emit_u8(b, (v & 0xFF) as u8)
+    sh_mc_emit_u8(b, ((v >> 8) & 0xFF) as u8)
+    sh_mc_emit_u8(b, ((v >> 16) & 0xFF) as u8)
+    sh_mc_emit_u8(b, ((v >> 24) & 0xFF) as u8)
+}
+
+// `fn main() -> i64 { return IMM }` fonksiyonunu dogrudan x86_64 makine koduna derler:
+//   mov eax, imm32   (B8 xx xx xx xx)
+//   ret              (C3)
+pub fn sh_mc_emit_ret_i32(b: *ShMcBuf, imm: i32) {
+    sh_mc_emit_u8(b, 0xB8 as u8)
+    sh_mc_emit_u32(b, imm as u32)
+    sh_mc_emit_u8(b, 0xC3 as u8)
+}
+
+// Prolog + `add rax, rcx` + epilog:
+//   push rbp (55), mov rbp, rsp (48 89 E5), mov rax, rcx (48 89 C8), add rax, rdx (48 01 D0), pop rbp (5D), ret (C3)
+pub fn sh_mc_emit_add_fn(b: *ShMcBuf) {
+    sh_mc_emit_u8(b, 0x55 as u8)
+    sh_mc_emit_u8(b, 0x48 as u8)
+    sh_mc_emit_u8(b, 0x89 as u8)
+    sh_mc_emit_u8(b, 0xE5 as u8)
+    sh_mc_emit_u8(b, 0x48 as u8)
+    sh_mc_emit_u8(b, 0x89 as u8)
+    sh_mc_emit_u8(b, 0xC8 as u8)
+    sh_mc_emit_u8(b, 0x48 as u8)
+    sh_mc_emit_u8(b, 0x01 as u8)
+    sh_mc_emit_u8(b, 0xD0 as u8)
+    sh_mc_emit_u8(b, 0x5D as u8)
+    sh_mc_emit_u8(b, 0xC3 as u8)
+}

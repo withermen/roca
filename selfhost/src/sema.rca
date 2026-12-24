@@ -1,0 +1,29 @@
+// Roca Self-Host Derleyici - Semantik Analiz (Saf Roca, Zero-Libc, Freestanding)
+import parser
+
+pub struct ShSemaReport {
+    pub fn_count: i32
+    pub has_main: bool
+    pub ok: bool
+}
+
+fn sh_bytes_eq(src: *u8, start: u64, len: u64, target: *u8) -> bool {
+    mut i: u64 = 0
+    while i < len {
+        let tc = *((target as u64 + i) as *u8)
+        if tc == 0 { return false }
+        let sc = *((src as u64 + start + i) as *u8)
+        if sc != tc { return false }
+        i += 1
+    }
+    let tend = *((target as u64 + len) as *u8)
+    return tend == 0
+}
+
+pub fn sh_sema_check(p: *ShParser, out: *ShSemaReport) -> bool {
+    if p == null or out == null { return false }
+    out.fn_count = p.fn_count
+    out.has_main = sh_bytes_eq(p.lx.src, p.last_fn.name_start, p.last_fn.name_len, "main")
+    out.ok = (not p.had_error) and p.fn_count > 0
+    return out.ok
+}

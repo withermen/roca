@@ -1,0 +1,197 @@
+// Roca Self-Host Derleyici - Parser (Saf Roca, Zero-Libc, Freestanding)
+import token
+import lexer
+
+pub struct ShFuncSummary {
+    pub name_start: u64
+    pub name_len: u64
+    pub param_count: i32
+    pub has_ret_int: bool
+    pub ret_int_val: i64
+}
+
+pub struct ShParser {
+    pub lx: ShLexer
+    pub cur: ShToken
+    pub had_error: bool
+    pub error_count: i32
+    pub fn_count: i32
+    pub stmt_count: i32
+    pub expr_count: i32
+    pub struct_count: i32
+    pub last_fn: ShFuncSummary
+}
+
+pub fn sh_parser_init(p: *ShParser, src: *u8) {
+    if p == null { return }
+    sh_lexer_init(&p.lx, src)
+    p.had_error = false
+    p.error_count = 0
+    p.fn_count = 0
+    p.stmt_count = 0
+    p.expr_count = 0
+    p.struct_count = 0
+    p.last_fn.name_start = 0
+    p.last_fn.name_len = 0
+    p.last_fn.param_count = 0
+    p.last_fn.has_ret_int = false
+    p.last_fn.ret_int_val = 0
+    sh_lexer_next(&p.lx, &p.cur)
+}
+
+fn sh_advance(p: *ShParser) {
+    sh_lexer_next(&p.lx, &p.cur)
+}
+
+fn sh_error(p: *ShParser) {
+    p.had_error = true
+    p.error_count += 1
+}
+
+fn sh_expect(p: *ShParser, kind: i32) -> bool {
+    if p.cur.kind == kind {
+        sh_advance(p)
+        return true
+    }
+    sh_error(p)
+    return false
+}
+
+fn sh_parse_int_val(src: *u8, start: u64, len: u64) -> i64 {
+    mut val: i64 = 0
+    mut i: u64 = 0
+    while i < len {
+        let ch = *((src as u64 + start + i) as *u8)
+        if ch >= 48 and ch <= 57 {
+            val = val * 10 + (ch - 48) as i64
+        }
+        i += 1
+    }
+    return val
+}
+
+fn sh_parse_expr(p: *ShParser) {
+    p.expr_count += 1
+    if p.cur.kind == TK_INT or p.cur.kind == TK_IDENT or p.cur.kind == TK_STRING {
+        sh_advance(p)
+    } elif p.cur.kind == TK_LPAREN {
+        sh_advance(p)
+        sh_parse_expr(p)
+        sh_expect(p, TK_RPAREN)
+    } else {
+        sh_advance(p)
+    }
+    while p.cur.kind == TK_PLUS or p.cur.kind == TK_MINUS or p.cur.kind == TK_STAR or p.cur.kind == TK_SLASH or p.cur.kind == TK_EQEQ {
+        sh_advance(p)
+        p.expr_count += 1
+        if p.cur.kind == TK_INT or p.cur.kind == TK_IDENT or p.cur.kind == TK_STRING {
+            sh_advance(p)
+        } else {
+            sh_error(p)
+            break
+        }
+    }
+}
+
+fn sh_parse_block(p: *ShParser) {
+    if not sh_expect(p, TK_LBRACE) { return }
+    while p.cur.kind != TK_RBRACE and p.cur.kind != TK_EOF {
+        p.stmt_count += 1
+        if p.cur.kind == TK_RETURN {
+            sh_advance(p)
+            if p.cur.kind == TK_INT {
+                p.last_fn.has_ret_int = true
+                p.last_fn.ret_int_val = sh_parse_int_val(p.lx.src, p.cur.start, p.cur.len)
+            }
+            if p.cur.kind != TK_RBRACE and p.cur.kind != TK_EOF {
+                sh_parse_expr(p)
+            }
+        } elif p.cur.kind == TK_LET or p.cur.kind == TK_MUT or p.cur.kind == TK_STATIC {
+            sh_advance(p)
+            if p.cur.kind == TK_MUT { sh_advance(p) }
+            if p.cur.kind == TK_IDENT { sh_advance(p) }
+            if p.cur.kind == TK_COLON {
+                sh_advance(p)
+                if p.cur.kind == TK_IDENT { sh_advance(p) }
+            }
+            if p.cur.kind == TK_EQ {
+                sh_advance(p)
+                sh_parse_expr(p)
+            }
+        } elif p.cur.kind == TK_IF or p.cur.kind == TK_WHILE {
+            sh_advance(p)
+            sh_parse_expr(p)
+            sh_parse_block(p)
+            if p.cur.kind == TK_ELSE {
+                sh_advance(p)
+                sh_parse_block(p)
+            }
+        } else {
+            sh_advance(p)
+        }
+    }
+    sh_expect(p, TK_RBRACE)
+}
+
+fn sh_parse_fn(p: *ShParser) {
+    sh_advance(p) // 'fn'
+    if p.cur.kind != TK_IDENT {
+        sh_error(p)
+        return
+    }
+    p.last_fn.name_start = p.cur.start
+    p.last_fn.name_len = p.cur.len
+    p.last_fn.param_count = 0
+    p.last_fn.has_ret_int = false
+    p.last_fn.ret_int_val = 0
+    sh_advance(p)
+
+    if not sh_expect(p, TK_LPAREN) { return }
+    while p.cur.kind != TK_RPAREN and p.cur.kind != TK_EOF {
+        if p.cur.kind == TK_IDENT {
+            p.last_fn.param_count += 1
+            sh_advance(p)
+        }
+        if p.cur.kind == TK_COLON {
+            sh_advance(p)
+            if p.cur.kind == TK_IDENT { sh_advance(p) }
+        }
+        if p.cur.kind == TK_COMMA {
+            sh_advance(p)
+        }
+    }
+    sh_expect(p, TK_RPAREN)
+    if p.cur.kind == TK_ARROW {
+        sh_advance(p)
+        if p.cur.kind == TK_IDENT { sh_advance(p) }
+    }
+    if p.cur.kind == TK_LBRACE {
+        sh_parse_block(p)
+    }
+    p.fn_count += 1
+}
+
+pub fn sh_parse_program(p: *ShParser) -> bool {
+    if p == null { return false }
+    while p.cur.kind != TK_EOF {
+        if p.cur.kind == TK_PUB {
+            sh_advance(p)
+        } elif p.cur.kind == TK_FN {
+            sh_parse_fn(p)
+        } elif p.cur.kind == TK_STRUCT or p.cur.kind == TK_UNION {
+            sh_advance(p)
+            if p.cur.kind == TK_IDENT { sh_advance(p) }
+            if p.cur.kind == TK_LBRACE {
+                sh_advance(p)
+                while p.cur.kind != TK_RBRACE and p.cur.kind != TK_EOF {
+                    sh_advance(p)
+                }
+                sh_expect(p, TK_RBRACE)
+            }
+            p.struct_count += 1
+        } else {
+            sh_advance(p)
+        }
+    }
+    return not p.had_error
+}
