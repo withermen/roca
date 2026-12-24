@@ -1223,6 +1223,12 @@ static void register_builtins(SemaContext *ctx) {
     register_builtin_fn(ctx, "fxrstor",     t_void, 1, t_u64);
     register_builtin_fn(ctx, "rdfsbase",    t_u64,  0);
     register_builtin_fn(ctx, "wrfsbase",    t_void, 1, t_u64);
+    register_builtin_fn(ctx, "cpuid_eax",   t_u32,  2, t_u32, t_u32);
+    register_builtin_fn(ctx, "cpuid_ebx",   t_u32,  2, t_u32, t_u32);
+    register_builtin_fn(ctx, "cpuid_ecx",   t_u32,  2, t_u32, t_u32);
+    register_builtin_fn(ctx, "cpuid_edx",   t_u32,  2, t_u32, t_u32);
+    register_builtin_fn(ctx, "xgetbv",      t_u64,  1, t_u32);
+    register_builtin_fn(ctx, "xsetbv",      t_void, 2, t_u32, t_u64);
 }
 
 void sema_init(SemaContext *ctx) {

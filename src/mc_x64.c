@@ -1268,6 +1268,11 @@ static bool mc_is_intrinsic_call(const IRInstr *in) {
          strcmp(nm, "fxsave") == 0 || strcmp(nm, "fxrstor") == 0 ||
          strcmp(nm, "wrfsbase") == 0) && in->arg_count >= 1) return true;
     if (strcmp(nm, "rdfsbase") == 0) return true;
+    if ((strcmp(nm, "cpuid_eax") == 0 || strcmp(nm, "cpuid_ebx") == 0 ||
+         strcmp(nm, "cpuid_ecx") == 0 || strcmp(nm, "cpuid_edx") == 0) &&
+        in->arg_count >= 2) return true;
+    if (strcmp(nm, "xgetbv") == 0 && in->arg_count >= 1) return true;
+    if (strcmp(nm, "xsetbv") == 0 && in->arg_count >= 2) return true;
     return false;
 }
 
@@ -2661,6 +2666,54 @@ static bool mc_emit_intrinsic_call(McObject *obj, const IRInstr *in,
         mc_buf_push_u8(b, 0x0F);
         mc_buf_push_u8(b, 0xAE);
         mc_buf_push_u8(b, 0xD0); /* wrfsbase rax */
+        return true;
+    }
+    if ((strcmp(nm, "cpuid_eax") == 0 || strcmp(nm, "cpuid_ebx") == 0 ||
+         strcmp(nm, "cpuid_ecx") == 0 || strcmp(nm, "cpuid_edx") == 0) &&
+        in->arg_count >= 2) {
+        /* rbx callee-saved oldugu icin cpuid oncesi/sonrasi push/pop rbx */
+        mc_emit_load_op(obj, &in->args[0], X64_RAX, f, fl, pool);
+        mc_emit_load_op(obj, &in->args[1], X64_RCX, f, fl, pool);
+        mc_buf_push_u8(b, 0x53); /* push rbx */
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0xA2); /* cpuid */
+        if (nm[7] == 'b') {
+            emit_mov_rr32(b, X64_RAX, X64_RBX);
+        } else if (nm[7] == 'c') {
+            emit_mov_rr32(b, X64_RAX, X64_RCX);
+        } else if (nm[7] == 'd') {
+            emit_mov_rr32(b, X64_RAX, X64_RDX);
+        } else {
+            emit_mov_rr32(b, X64_RAX, X64_RAX);
+        }
+        mc_buf_push_u8(b, 0x5B); /* pop rbx */
+        if (in->dst.kind != OP_NONE) {
+            mc_emit_store_op(obj, &in->dst, X64_RAX, f, fl);
+        }
+        return true;
+    }
+    if (strcmp(nm, "xgetbv") == 0 && in->arg_count >= 1) {
+        mc_emit_load_op(obj, &in->args[0], X64_RCX, f, fl, pool);
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x01);
+        mc_buf_push_u8(b, 0xD0); /* xgetbv */
+        /* shl rdx, 32; or rax, rdx */
+        emit_shift_imm8_64(b, 4, X64_RDX, 32);
+        emit_alu_rr64(b, 0x09, X64_RAX, X64_RDX);
+        if (in->dst.kind != OP_NONE) {
+            mc_emit_store_op(obj, &in->dst, X64_RAX, f, fl);
+        }
+        return true;
+    }
+    if (strcmp(nm, "xsetbv") == 0 && in->arg_count >= 2) {
+        mc_emit_load_op(obj, &in->args[0], X64_RCX, f, fl, pool);
+        mc_emit_load_op(obj, &in->args[1], X64_RAX, f, fl, pool);
+        emit_mov_rr64(b, X64_RDX, X64_RAX);
+        emit_shift_imm8_64(b, 5, X64_RDX, 32);
+        emit_mov_rr32(b, X64_RAX, X64_RAX);
+        mc_buf_push_u8(b, 0x0F);
+        mc_buf_push_u8(b, 0x01);
+        mc_buf_push_u8(b, 0xD1); /* xsetbv */
         return true;
     }
     return false;
