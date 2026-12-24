@@ -10,6 +10,7 @@
 typedef enum {
     TARGET_HOST = 0,       /* Mevcut isletim sistemi (Windows PE / Linux ELF) */
     TARGET_ARCTIAN_X64,    /* Freestanding System V AMD64 ELF64 (-mno-red-zone) */
+    TARGET_ARCTIAN_ARM64,  /* Freestanding AArch64 ELF64 (AAPCS64) */
     TARGET_LINUX_X64,
     TARGET_WIN_X64
 } RocaTarget;
@@ -23,6 +24,7 @@ typedef struct {
     bool        emit_ir;
     bool        compile_only; /* -c: sadece .o uret */
     bool        run_after;
+    bool        no_safety;    /* --no-safety: derleme zamani guvenlik analizini kapat */
     int         opt_level;    /* 0, 1, 2 */
 } CompilerOptions;
 

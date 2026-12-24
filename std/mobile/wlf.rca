@@ -1,0 +1,27 @@
+// Roca Standart Mobil Kutuphanesi - WLF1 (Window Layer Format) Baslik ve Dogrulama (Freestanding)
+
+pub const WLF_MAGIC: u32 = 0x31464C57 // "WLF1" (little-endian)
+pub const WLF_VERSION_1: u16 = 1 as u16
+
+pub const WLF_FMT_ARGB8888: u32 = 0 as u32
+pub const WLF_FMT_XRGB8888: u32 = 1 as u32
+pub const WLF_FMT_RGB565: u32   = 2 as u32
+
+@packed
+pub struct WlfHeader {
+    pub magic: u32
+    pub version: u16
+    pub flags: u16
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub format: u32
+    pub payload_size: u64
+}
+
+pub fn wlf_check_magic(hdr: *WlfHeader) -> bool {
+    if hdr == null {
+        return false
+    }
+    return hdr.magic == WLF_MAGIC
+}

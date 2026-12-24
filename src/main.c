@@ -2,9 +2,11 @@
 #include "lexer.h"
 #include "parser.h"
 #include "sema.h"
+#include "safety.h"
 #include "ir.h"
 #include "opt.h"
 #include "mc_x64.h"
+#include "mc_arm64.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -410,9 +412,10 @@ static void print_usage(void) {
     printf("  -o <cikti>             Cikti dosya adi\n");
     printf("  -c                     Sadece object (.o) uret\n");
     printf("  --freestanding         Libc olmadan bare-metal/OS modu\n");
-    printf("  --target <hedef>       host | arctian-x64 | linux-x64 | win-x64\n");
+    printf("  --target <hedef>       host | arctian-x64 | arctian-arm64 | linux-x64 | win-x64\n");
     printf("  --emit-bin             Ham makine kodu dosyasi uret (.bin)\n");
     printf("  --emit-ir              Roca IR ciktisini yazdir\n");
+    printf("  --no-safety            Derleme zamani guvenlik analizini kapat\n");
     printf("  -O0 | -O1 | -O2        Optimizasyon seviyesi (varsayilan -O2)\n");
 }
 
@@ -467,6 +470,8 @@ int main(int argc, char **argv) {
             opts.emit_bin = true;
         } else if (strcmp(argv[i], "--emit-ir") == 0) {
             opts.emit_ir = true;
+        } else if (strcmp(argv[i], "--no-safety") == 0) {
+            opts.no_safety = true;
         } else if (strcmp(argv[i], "-O0") == 0) {
             opts.opt_level = 0;
         } else if (strcmp(argv[i], "-O1") == 0) {
@@ -477,6 +482,9 @@ int main(int argc, char **argv) {
             const char *t = argv[++i];
             if (strcmp(t, "arctian-x64") == 0) {
                 opts.target = TARGET_ARCTIAN_X64;
+                opts.freestanding = true;
+            } else if (strcmp(t, "arctian-arm64") == 0) {
+                opts.target = TARGET_ARCTIAN_ARM64;
                 opts.freestanding = true;
             } else if (strcmp(t, "linux-x64") == 0) {
                 opts.target = TARGET_LINUX_X64;
@@ -520,6 +528,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!opts.no_safety) {
+        SafetyReport srep;
+        if (!safety_analyze(&prog, &sema, &srep)) {
+            sema_free(&sema);
+            ast_free_program(&prog);
+            return 1;
+        }
+    }
+
     if (check_only) {
         printf("Kontrol basarili: %s\n", opts.input_path);
         sema_free(&sema);
@@ -544,13 +561,24 @@ int main(int argc, char **argv) {
     char stem[512];
     derive_stem(opts.input_path, stem, sizeof(stem));
 
+    bool is_arm64 = (opts.target == TARGET_ARCTIAN_ARM64);
     McObject mc_obj;
-    if (!mc_compile_ir(ir, &opts, &mc_obj)) {
-        fprintf(stderr, "Hata: Makine kodu uretimi basarisiz (mc_x64).\n");
-        ir_free(ir);
-        sema_free(&sema);
-        ast_free_program(&prog);
-        return 1;
+    if (is_arm64) {
+        if (!mc_arm64_compile_ir(ir, &opts, &mc_obj)) {
+            fprintf(stderr, "Hata: Makine kodu uretimi basarisiz (mc_arm64).\n");
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            return 1;
+        }
+    } else {
+        if (!mc_compile_ir(ir, &opts, &mc_obj)) {
+            fprintf(stderr, "Hata: Makine kodu uretimi basarisiz (mc_x64).\n");
+            ir_free(ir);
+            sema_free(&sema);
+            ast_free_program(&prog);
+            return 1;
+        }
     }
 
     if (opts.emit_bin) {
@@ -559,7 +587,9 @@ int main(int argc, char **argv) {
         if (!opts.output_path) {
             snprintf(bin_path, sizeof(bin_path), "%s.bin", stem);
         }
-        if (!mc_write_flat_bin(&mc_obj, bpath)) {
+        bool bin_ok = is_arm64 ? mc_arm64_emit_bin(&mc_obj, bpath)
+                               : mc_write_flat_bin(&mc_obj, bpath);
+        if (!bin_ok) {
             fprintf(stderr, "Hata: Flat binary yazilamadi: %s\n", bpath);
             mc_object_free(&mc_obj);
             ir_free(ir);
@@ -584,7 +614,9 @@ int main(int argc, char **argv) {
         eff_target = TARGET_LINUX_X64;
 #endif
     }
-    bool use_elf = (eff_target == TARGET_ARCTIAN_X64 || eff_target == TARGET_LINUX_X64);
+    bool use_elf = (eff_target == TARGET_ARCTIAN_X64 ||
+                    eff_target == TARGET_ARCTIAN_ARM64 ||
+                    eff_target == TARGET_LINUX_X64);
 
     char default_out[544];
     const char *out_path = opts.output_path;
@@ -603,8 +635,9 @@ int main(int argc, char **argv) {
     }
 
     if (is_obj) {
-        bool ok = use_elf ? mc_write_elf64_obj(&mc_obj, out_path)
-                          : mc_write_coff_obj(&mc_obj, out_path);
+        bool ok = is_arm64 ? mc_arm64_emit_obj(&mc_obj, out_path)
+                           : (use_elf ? mc_write_elf64_obj(&mc_obj, out_path)
+                                      : mc_write_coff_obj(&mc_obj, out_path));
         if (!ok) {
             fprintf(stderr, "Hata: Object dosyasi yazilamadi: %s\n", out_path);
             mc_object_free(&mc_obj);

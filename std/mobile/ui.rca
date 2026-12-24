@@ -1,0 +1,34 @@
+// Roca Standart Mobil Kutuphanesi - Arctian Mobile One UI 9 ve Grafik Cizim ABI (Freestanding)
+
+// One UI 9 Renk Paleti (ARGB8888)
+pub const ONEUI_COLOR_BG: u32             = 0xFF0B0D12 as u32
+pub const ONEUI_COLOR_SURFACE: u32        = 0xFF171A22 as u32
+pub const ONEUI_COLOR_SURFACE_ALT: u32    = 0xFF222631 as u32
+pub const ONEUI_COLOR_ACCENT: u32         = 0xFF3E82F7 as u32
+pub const ONEUI_COLOR_TEXT_PRIMARY: u32   = 0xFFF4F6FA as u32
+pub const ONEUI_COLOR_TEXT_SECONDARY: u32 = 0xFFA2AAB8 as u32
+pub const ONEUI_COLOR_SUCCESS: u32        = 0xFF34C759 as u32
+pub const ONEUI_COLOR_WARNING: u32        = 0xFFFF9F0A as u32
+pub const ONEUI_COLOR_DANGER: u32         = 0xFFFF453A as u32
+
+// One UI 9 Kose Yaricaplari (px)
+pub const ONEUI_RADIUS_SM: i32     = 12 as i32
+pub const ONEUI_RADIUS_BUTTON: i32 = 18 as i32
+pub const ONEUI_RADIUS_CARD: i32   = 26 as i32
+pub const ONEUI_RADIUS_DIALOG: i32 = 30 as i32
+pub const ONEUI_RADIUS_PILL: i32   = 999 as i32
+
+// Arctian Mobile Framebuffer ve Pencere Cizim C ABI Bildirimleri
+pub extern "C" fn arctian_gfx_clear(color: u32)
+pub extern "C" fn arctian_gfx_fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32)
+pub extern "C" fn arctian_gfx_fill_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32)
+pub extern "C" fn arctian_gfx_draw_rect(x: i32, y: i32, w: i32, h: i32, thickness: i32, color: u32)
+pub extern "C" fn arctian_gfx_draw_text(x: i32, y: i32, text: *u8, color: u32)
+pub extern "C" fn arctian_gfx_present()
+
+pub extern "C" fn arctian_mobile_fb_width() -> u32
+pub extern "C" fn arctian_mobile_fb_height() -> u32
+pub extern "C" fn arctian_mobile_fb_stride() -> u32
+pub extern "C" fn arctian_mobile_fb_ptr() -> *u32
+pub extern "C" fn arctian_mobile_poll_touch(out_x: *i32, out_y: *i32, out_pressed: *u8) -> i32
+pub extern "C" fn arctian_mobile_sleep_ms(ms: u32)

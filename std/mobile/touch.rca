@@ -1,0 +1,18 @@
+// Roca Standart Mobil Kutuphanesi - Dokunmatik Giris Olaylari (Freestanding)
+
+pub struct TouchEvent {
+    pub x: i32
+    pub y: i32
+    pub pressed: bool
+    pub finger_id: u32
+}
+
+pub fn touch_in_rect(ev: *TouchEvent, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    if ev == null {
+        return false
+    }
+    if rw <= (0 as i32) or rh <= (0 as i32) {
+        return false
+    }
+    return ev.x >= rx and ev.x < (rx + rw) and ev.y >= ry and ev.y < (ry + rh)
+}
