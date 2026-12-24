@@ -1,0 +1,22 @@
+# Maintainer: Roca Developers
+pkgname=roca
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Roca system programming language compiler (direct x86_64 & AArch64 machine code)"
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=('glibc')
+makedepends=('gcc' 'make')
+source=()
+
+build() {
+    cd "$startdir/../.."
+    make CC=gcc
+}
+
+package() {
+    cd "$startdir/../.."
+    install -Dm755 build/roca "$pkgdir/usr/bin/roca"
+    install -dm755 "$pkgdir/usr/share/roca/std"
+    cp -r std/* "$pkgdir/usr/share/roca/std/"
+}

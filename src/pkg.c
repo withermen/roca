@@ -24,7 +24,7 @@ static bool pkg_file_exists(const char *path) {
 static bool pkg_dir_exists(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0) return false;
-    return (st.st_mode & S_IFDIR) != 0;
+    return S_ISDIR(st.st_mode);
 }
 
 static bool pkg_mkdir_single(const char *path) {
@@ -365,7 +365,7 @@ static void list_libs_in_dir(const char *root, const char *label) {
             char dp[1024];
             snprintf(dp, sizeof(dp), "%s/%s", root, ent->d_name);
             if (!pkg_dir_exists(dp)) continue;
-            char mp[1024];
+            char mp[1040];
             snprintf(mp, sizeof(mp), "%s/roca.pkg", dp);
             RocaPkgManifest mf;
             if (pkg_read_manifest(mp, &mf)) {
