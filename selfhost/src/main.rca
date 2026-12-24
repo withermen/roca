@@ -1,53 +1,138 @@
-// Roca Self-Host Derleyici - Tam Boru Hatti (Lexer -> Parser -> Sema -> Direct x86_64 Machine Code)
+// Roca Self-Host Derleyici - Tam Boru Hatti Surucusu (src/main.c karsiligi)
+// Lexer -> Parser -> Sema -> Safety -> IR -> Opt (-O2) -> Direct x86_64 & ARM64 Machine Code / ELF64
 // Bootstrap: .\bootstrap\roca_c_bootstrap.exe ile derlenir.
+import mem
 import token
 import lexer
+import ast
 import parser
 import sema
-import codegen_x64
+import safety
+import ir
+import opt
+import mc_x64
+import mc_arm64
+import pkg
 
-pub fn selfhost_compile_to_x64(src: *u8, out_buf: *u8, out_cap: u64) -> u64 {
-    mut p: ShParser
-    sh_parser_init(&p, src)
-    if not sh_parse_program(&p) {
-        return 0
-    }
-    mut rep: ShSemaReport
-    if not sh_sema_check(&p, &rep) {
-        return 0
-    }
-    mut mc: ShMcBuf
-    sh_mc_init(&mc, out_buf, out_cap)
-    if p.last_fn.has_ret_int {
-        sh_mc_emit_ret_i32(&mc, p.last_fn.ret_int_val as i32)
-    } else {
-        sh_mc_emit_add_fn(&mc)
-    }
-    return mc.len
+pub const TARGET_X64_BIN: i32   = 0
+pub const TARGET_X64_ELF64: i32 = 1
+pub const TARGET_ARM64_BIN: i32 = 2
+pub const TARGET_ARM64_ELF64: i32 = 3
+
+pub struct ShCompileResult {
+    pub ok: bool
+    pub err_stage: i32 // 1=parse, 2=sema, 3=safety
+    pub token_count: u64
+    pub decl_count: u64
+    pub func_count: u64
+    pub opt_changes: i64
+    pub out_len: u64
 }
 
-fn main() -> i64 {
-    let sample = "// self-host tam derleme testi\nfn main() -> i64 {\n    return 42\n}\n"
-    mut code: [64]u8
-    let n = selfhost_compile_to_x64(sample, &code[0], 64)
+pub fn sh_compile(
+    src: *u8,
+    src_len: u64,
+    arena_mem: *u8,
+    arena_cap: u64,
+    target: i32,
+    opt_level: i32,
+    out_buf: *u8,
+    out_cap: u64,
+    code_scratch: *u8,
+    code_cap: u64,
+    res: *ShCompileResult
+) -> bool {
+    sh_memset(res as *u8, 0, sizeof(ShCompileResult))
+    mut arena: ShArena
+    sh_arena_init(&arena, arena_mem, arena_cap)
 
-    // Beklenen x86_64 makine kodu: B8 2A 00 00 00 C3  (mov eax, 42; ret)
-    if n != 6 { return 1 }
-    if code[0] != (0xB8 as u8) { return 2 }
-    if code[1] != (0x2A as u8) { return 3 } // 42
-    if code[2] != 0 or code[3] != 0 or code[4] != 0 { return 4 }
-    if code[5] != (0xC3 as u8) { return 5 } // ret
-
-    // Token sayisi dogrulamasi (fn main ( ) -> i64 { return 42 } = 10 token)
     mut lx: ShLexer
-    sh_lexer_init(&lx, sample)
-    mut tok: ShToken
-    mut tc: i64 = 0
-    while true {
-        if sh_lexer_next(&lx, &tok) == TK_EOF { break }
-        tc += 1
+    sh_lexer_init(&lx, src, src_len)
+
+    mut p: ShParser
+    sh_parser_init(&p, &lx, &arena)
+
+    mut prog: ShProgram
+    sh_parse_program(&p, &prog)
+    if p.had_error {
+        res.err_stage = 1
+        return false
     }
-    if tc != 10 { return 6 }
+    res.decl_count = prog.count
+
+    mut sema_ctx: ShSemaContext
+    sh_sema_init(&sema_ctx, &arena)
+    if not sh_sema_analyze(&prog, &sema_ctx) {
+        res.err_stage = 2
+        return false
+    }
+
+    mut srep: ShSafetyReport
+    if not sh_safety_analyze(&prog, &sema_ctx, &srep) {
+        res.err_stage = 3
+        return false
+    }
+
+    let ir_mod = sh_ir_build(&prog, &sema_ctx, &arena)
+    res.func_count = ir_mod.func_count
+    res.opt_changes = sh_opt_module(ir_mod, opt_level)
+
+    if target == TARGET_X64_BIN {
+        res.out_len = sh_mc_x64_compile_bin(ir_mod, out_buf, out_cap, true)
+    } elif target == TARGET_X64_ELF64 {
+        res.out_len = sh_mc_x64_emit_elf64(ir_mod, out_buf, out_cap, code_scratch, code_cap)
+    } elif target == TARGET_ARM64_BIN {
+        res.out_len = sh_mc_arm64_compile_bin(ir_mod, out_buf, out_cap)
+    } else {
+        res.out_len = sh_mc_arm64_emit_elf64(ir_mod, out_buf, out_cap, code_scratch, code_cap)
+    }
+    res.ok = true
+    return true
+}
+
+mut g_arena: [2097152]u8
+mut g_code_scratch: [16384]u8
+mut g_out_x64: [32768]u8
+mut g_out_arm64: [32768]u8
+
+fn main() -> i64 {
+    let sample = "struct Point { x: i64, y: i64 }\nfn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\nfn main() -> i64 {\n    let v = 20 + 22\n    return v\n}\n"
+    let slen = sh_strlen(sample)
+
+    // 1. x86_64 ELF64 + -O2 testi
+    mut res_x64: ShCompileResult
+    if not sh_compile(sample, slen, &g_arena[0], 2097152, TARGET_X64_ELF64, 2, &g_out_x64[0], 32768, &g_code_scratch[0], 16384, &res_x64) {
+        return 10 + (res_x64.err_stage as i64)
+    }
+    if res_x64.decl_count != 3 { return 20 }
+    if res_x64.func_count != 2 { return 21 }
+    if res_x64.opt_changes < 1 { return 22 } // 20 + 22 constant fold olmali
+    if res_x64.out_len < 64 { return 23 }
+    // ELF64 magic + EM_X86_64 (62)
+    if g_out_x64[0] != (0x7F as u8) or g_out_x64[1] != 69 or g_out_x64[2] != 76 or g_out_x64[3] != 70 { return 24 }
+    if g_out_x64[4] != 2 { return 25 } // ELFCLASS64
+    if g_out_x64[18] != 62 or g_out_x64[19] != 0 { return 26 } // EM_X86_64
+
+    // 2. ARM64 ELF64 + -O2 testi
+    mut res_a64: ShCompileResult
+    if not sh_compile(sample, slen, &g_arena[0], 2097152, TARGET_ARM64_ELF64, 2, &g_out_arm64[0], 32768, &g_code_scratch[0], 16384, &res_a64) {
+        return 30 + (res_a64.err_stage as i64)
+    }
+    if res_a64.out_len < 64 { return 31 }
+    if g_out_arm64[0] != (0x7F as u8) or g_out_arm64[1] != 69 or g_out_arm64[2] != 76 or g_out_arm64[3] != 70 { return 32 }
+    if g_out_arm64[18] != 183 or g_out_arm64[19] != 0 { return 33 } // EM_AARCH64
+
+    // 3. Guvenlik analizi testi: sabit sifira bolme yakalanmali
+    let bad_div = "fn main() -> i64 {\n    let x = 10 / 0\n    return x\n}\n"
+    mut res_bad: ShCompileResult
+    if sh_compile(bad_div, sh_strlen(bad_div), &g_arena[0], 2097152, TARGET_X64_BIN, 0, &g_out_x64[0], 32768, &g_code_scratch[0], 16384, &res_bad) {
+        return 40
+    }
+    if res_bad.err_stage != 3 { return 41 } // 3 = safety hatasi
+
+    // 4. Paket adi dogrulama testi
+    if not sh_pkg_validate_name("roca-core_v1") { return 50 }
+    if sh_pkg_validate_name("bad name!") { return 51 }
 
     return 0
 }

@@ -1,0 +1,558 @@
+// Roca Self-Host Derleyici - Dogrudan x86_64 Makine Kodu Ureticisi (src/mc_x64.c karsiligi)
+// Hicbir .s assembly ara dosyasi yoktur; dogrudan ELF64 .o ve flat .bin uretir.
+// Saf Roca, Zero-Libc, Freestanding uyumlu
+import mem
+import ir
+
+// x86_64 register indeksleri
+pub const X64_RAX: u8 = 0
+pub const X64_RCX: u8 = 1
+pub const X64_RDX: u8 = 2
+pub const X64_RBX: u8 = 3
+pub const X64_RSP: u8 = 4
+pub const X64_RBP: u8 = 5
+pub const X64_RSI: u8 = 6
+pub const X64_RDI: u8 = 7
+pub const X64_R8: u8  = 8
+pub const X64_R9: u8  = 9
+pub const X64_R10: u8 = 10
+pub const X64_R11: u8 = 11
+
+// Condition codes
+pub const X64_CC_E: u8  = 0x4
+pub const X64_CC_NE: u8 = 0x5
+pub const X64_CC_L: u8  = 0xC
+pub const X64_CC_GE: u8 = 0xD
+pub const X64_CC_LE: u8 = 0xE
+pub const X64_CC_G: u8  = 0xF
+
+pub struct ShX64Sym {
+    pub name: *u8
+    pub off: u64
+    pub is_export: bool
+    pub is_func: bool
+}
+
+pub struct ShX64Patch {
+    pub off: u64
+    pub label_id: i32
+}
+
+pub struct ShX64Reloc {
+    pub off: u64
+    pub sym_name: *u8
+    pub addend: i64
+}
+
+pub struct ShX64Ctx {
+    pub text: ShBuf
+    pub syms: [256]ShX64Sym
+    pub sym_count: u64
+    pub labels: [512]u64
+    pub patches: [512]ShX64Patch
+    pub patch_count: u64
+    pub relocs: [256]ShX64Reloc
+    pub reloc_count: u64
+    pub is_win64: bool
+    pub stack_size: i32
+}
+
+fn sh_x64_rex(b: *ShBuf, w: bool, r: u8, x: u8, rm: u8) {
+    mut rex: u8 = 0x40
+    if w { rex = rex | 0x08 }
+    if (r & 8) != 0 { rex = rex | 0x04 }
+    if (x & 8) != 0 { rex = rex | 0x02 }
+    if (rm & 8) != 0 { rex = rex | 0x01 }
+    if rex != 0x40 { sh_buf_push_u8(b, rex) }
+}
+
+fn sh_x64_modrm(mod_bits: u8, reg: u8, rm: u8) -> u8 {
+    return ((mod_bits & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+pub fn sh_x64_push(b: *ShBuf, reg: u8) {
+    if (reg & 8) != 0 { sh_buf_push_u8(b, 0x41) }
+    sh_buf_push_u8(b, 0x50 + (reg & 7))
+}
+
+pub fn sh_x64_pop(b: *ShBuf, reg: u8) {
+    if (reg & 8) != 0 { sh_buf_push_u8(b, 0x41) }
+    sh_buf_push_u8(b, 0x58 + (reg & 7))
+}
+
+pub fn sh_x64_ret(b: *ShBuf) {
+    sh_buf_push_u8(b, 0xC3)
+}
+
+pub fn sh_x64_nop(b: *ShBuf) {
+    sh_buf_push_u8(b, 0x90)
+}
+
+pub fn sh_x64_mov_rr(b: *ShBuf, dst: u8, src: u8) {
+    sh_x64_rex(b, true, src, 0, dst)
+    sh_buf_push_u8(b, 0x89)
+    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+}
+
+pub fn sh_x64_mov_ri64(b: *ShBuf, dst: u8, imm: i64) {
+    if imm >= 0 and imm <= 0x7FFFFFFF {
+        sh_x64_rex(b, false, 0, 0, dst)
+        sh_buf_push_u8(b, 0xB8 + (dst & 7))
+        sh_buf_push_i32(b, imm as i32)
+        return
+    }
+    sh_x64_rex(b, true, 0, 0, dst)
+    sh_buf_push_u8(b, 0xB8 + (dst & 7))
+    sh_buf_push_u64(b, imm as u64)
+}
+
+pub fn sh_x64_mov_r_rbp(b: *ShBuf, dst: u8, disp: i32) {
+    sh_x64_rex(b, true, dst, 0, X64_RBP)
+    sh_buf_push_u8(b, 0x8B)
+    sh_buf_push_u8(b, sh_x64_modrm(2, dst, X64_RBP))
+    sh_buf_push_i32(b, disp)
+}
+
+pub fn sh_x64_mov_rbp_r(b: *ShBuf, disp: i32, src: u8) {
+    sh_x64_rex(b, true, src, 0, X64_RBP)
+    sh_buf_push_u8(b, 0x89)
+    sh_buf_push_u8(b, sh_x64_modrm(2, src, X64_RBP))
+    sh_buf_push_i32(b, disp)
+}
+
+pub fn sh_x64_lea_rbp(b: *ShBuf, dst: u8, disp: i32) {
+    sh_x64_rex(b, true, dst, 0, X64_RBP)
+    sh_buf_push_u8(b, 0x8D)
+    sh_buf_push_u8(b, sh_x64_modrm(2, dst, X64_RBP))
+    sh_buf_push_i32(b, disp)
+}
+
+pub fn sh_x64_add_rr(b: *ShBuf, dst: u8, src: u8) {
+    sh_x64_rex(b, true, src, 0, dst)
+    sh_buf_push_u8(b, 0x01)
+    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+}
+
+pub fn sh_x64_sub_rr(b: *ShBuf, dst: u8, src: u8) {
+    sh_x64_rex(b, true, src, 0, dst)
+    sh_buf_push_u8(b, 0x29)
+    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+}
+
+pub fn sh_x64_sub_ri32(b: *ShBuf, dst: u8, imm: i32) {
+    sh_x64_rex(b, true, 0, 0, dst)
+    sh_buf_push_u8(b, 0x81)
+    sh_buf_push_u8(b, sh_x64_modrm(3, 5, dst))
+    sh_buf_push_i32(b, imm)
+}
+
+pub fn sh_x64_imul_rr(b: *ShBuf, dst: u8, src: u8) {
+    sh_x64_rex(b, true, dst, 0, src)
+    sh_buf_push_u8(b, 0x0F)
+    sh_buf_push_u8(b, 0xAF)
+    sh_buf_push_u8(b, sh_x64_modrm(3, dst, src))
+}
+
+pub fn sh_x64_idiv_r(b: *ShBuf, src: u8) {
+    sh_buf_push_u8(b, 0x48)
+    sh_buf_push_u8(b, 0x99) // cqo
+    sh_x64_rex(b, true, 0, 0, src)
+    sh_buf_push_u8(b, 0xF7)
+    sh_buf_push_u8(b, sh_x64_modrm(3, 7, src))
+}
+
+pub fn sh_x64_and_rr(b: *ShBuf, dst: u8, src: u8) {
+    sh_x64_rex(b, true, src, 0, dst)
+    sh_buf_push_u8(b, 0x21)
+    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+}
+
+pub fn sh_x64_or_rr(b: *ShBuf, dst: u8, src: u8) {
+    sh_x64_rex(b, true, src, 0, dst)
+    sh_buf_push_u8(b, 0x09)
+    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+}
+
+pub fn sh_x64_xor_rr(b: *ShBuf, dst: u8, src: u8) {
+    sh_x64_rex(b, true, src, 0, dst)
+    sh_buf_push_u8(b, 0x31)
+    sh_buf_push_u8(b, sh_x64_modrm(3, src, dst))
+}
+
+pub fn sh_x64_neg_r(b: *ShBuf, dst: u8) {
+    sh_x64_rex(b, true, 0, 0, dst)
+    sh_buf_push_u8(b, 0xF7)
+    sh_buf_push_u8(b, sh_x64_modrm(3, 3, dst))
+}
+
+pub fn sh_x64_not_r(b: *ShBuf, dst: u8) {
+    sh_x64_rex(b, true, 0, 0, dst)
+    sh_buf_push_u8(b, 0xF7)
+    sh_buf_push_u8(b, sh_x64_modrm(3, 2, dst))
+}
+
+pub fn sh_x64_cmp_rr(b: *ShBuf, lhs: u8, rhs: u8) {
+    sh_x64_rex(b, true, rhs, 0, lhs)
+    sh_buf_push_u8(b, 0x39)
+    sh_buf_push_u8(b, sh_x64_modrm(3, rhs, lhs))
+}
+
+pub fn sh_x64_test_rr(b: *ShBuf, a: u8, c: u8) {
+    sh_x64_rex(b, true, c, 0, a)
+    sh_buf_push_u8(b, 0x85)
+    sh_buf_push_u8(b, sh_x64_modrm(3, c, a))
+}
+
+pub fn sh_x64_setcc_al(b: *ShBuf, cc: u8) {
+    sh_buf_push_u8(b, 0x0F)
+    sh_buf_push_u8(b, 0x90 + (cc & 0xF))
+    sh_buf_push_u8(b, 0xC0)
+    // movzx rax, al
+    sh_buf_push_u8(b, 0x48)
+    sh_buf_push_u8(b, 0x0F)
+    sh_buf_push_u8(b, 0xB6)
+    sh_buf_push_u8(b, 0xC0)
+}
+
+pub fn sh_x64_load_ptr(b: *ShBuf, dst: u8, ptr_reg: u8) {
+    sh_x64_rex(b, true, dst, 0, ptr_reg)
+    sh_buf_push_u8(b, 0x8B)
+    if (ptr_reg & 7) == X64_RBP {
+        sh_buf_push_u8(b, sh_x64_modrm(1, dst, ptr_reg))
+        sh_buf_push_u8(b, 0)
+    } else {
+        sh_buf_push_u8(b, sh_x64_modrm(0, dst, ptr_reg))
+    }
+}
+
+pub fn sh_x64_store_ptr(b: *ShBuf, ptr_reg: u8, src: u8) {
+    sh_x64_rex(b, true, src, 0, ptr_reg)
+    sh_buf_push_u8(b, 0x89)
+    if (ptr_reg & 7) == X64_RBP {
+        sh_buf_push_u8(b, sh_x64_modrm(1, src, ptr_reg))
+        sh_buf_push_u8(b, 0)
+    } else {
+        sh_buf_push_u8(b, sh_x64_modrm(0, src, ptr_reg))
+    }
+}
+
+fn sh_x64_slot_off(slot_id: i32) -> i32 {
+    return -((slot_id + 1) * 8)
+}
+
+fn sh_x64_op_slot(f: *ShIRFunc, op: *ShIROperand) -> i32 {
+    if op.kind == OP_LOCAL { return op.id }
+    if op.kind == OP_TEMP { return (f.local_count as i32) + op.id }
+    return 0
+}
+
+fn sh_x64_load_op(ctx: *ShX64Ctx, f: *ShIRFunc, op: *ShIROperand, dst: u8) {
+    if op.kind == OP_IMM_INT {
+        sh_x64_mov_ri64(&ctx.text, dst, op.imm_int)
+    } elif op.kind == OP_LOCAL or op.kind == OP_TEMP {
+        let disp = sh_x64_slot_off(sh_x64_op_slot(f, op))
+        sh_x64_mov_r_rbp(&ctx.text, dst, disp)
+    } else {
+        sh_x64_xor_rr(&ctx.text, dst, dst)
+    }
+}
+
+fn sh_x64_store_op(ctx: *ShX64Ctx, f: *ShIRFunc, op: *ShIROperand, src: u8) {
+    if op.kind == OP_LOCAL or op.kind == OP_TEMP {
+        let disp = sh_x64_slot_off(sh_x64_op_slot(f, op))
+        sh_x64_mov_rbp_r(&ctx.text, disp, src)
+    }
+}
+
+fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
+    if f.is_extern { return }
+    if ctx.sym_count < 256 {
+        ctx.syms[ctx.sym_count].name = f.name
+        ctx.syms[ctx.sym_count].off = ctx.text.len
+        ctx.syms[ctx.sym_count].is_export = true
+        ctx.syms[ctx.sym_count].is_func = true
+        ctx.sym_count += 1
+    }
+    ctx.patch_count = 0
+
+    // Prologue
+    sh_x64_push(&ctx.text, X64_RBP)
+    sh_x64_mov_rr(&ctx.text, X64_RBP, X64_RSP)
+    mut slots = (f.local_count as i32) + f.next_temp_id + 4
+    if slots < 4 { slots = 4 }
+    mut frame = slots * 8
+    if (frame % 16) != 0 { frame += 8 }
+    ctx.stack_size = frame
+    sh_x64_sub_ri32(&ctx.text, X64_RSP, frame)
+
+    // Parametreleri local slotlara kaydet
+    mut pi: u64 = 0
+    while pi < f.param_count and pi < 4 {
+        mut arg_reg: u8 = X64_RDI
+        if ctx.is_win64 {
+            if pi == 0 { arg_reg = X64_RCX }
+            elif pi == 1 { arg_reg = X64_RDX }
+            elif pi == 2 { arg_reg = X64_R8 }
+            else { arg_reg = X64_R9 }
+        } else {
+            if pi == 0 { arg_reg = X64_RDI }
+            elif pi == 1 { arg_reg = X64_RSI }
+            elif pi == 2 { arg_reg = X64_RDX }
+            else { arg_reg = X64_RCX }
+        }
+        sh_x64_mov_rbp_r(&ctx.text, sh_x64_slot_off(pi as i32), arg_reg)
+        pi += 1
+    }
+
+    // Komutlari uret
+    mut i: u64 = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead or ins.op == IR_NOP { i += 1; continue }
+        let op = ins.op
+
+        if op == IR_LABEL {
+            if ins.src1.id >= 0 and ins.src1.id < 512 {
+                ctx.labels[ins.src1.id] = ctx.text.len
+            }
+        } elif op == IR_MOV {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_ADD {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_add_rr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_SUB {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_sub_rr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_MUL {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_imul_rr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_DIV {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_idiv_r(&ctx.text, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_MOD {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_idiv_r(&ctx.text, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RDX)
+        } elif op == IR_AND {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_and_rr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_OR {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_or_rr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_XOR {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_xor_rr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_NEG {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_neg_r(&ctx.text, X64_RAX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_BITNOT {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_not_r(&ctx.text, X64_RAX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op >= IR_CMP_EQ and op <= IR_CMP_GE {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_cmp_rr(&ctx.text, X64_RAX, X64_RCX)
+            mut cc: u8 = X64_CC_E
+            if op == IR_CMP_NE { cc = X64_CC_NE }
+            elif op == IR_CMP_LT { cc = X64_CC_L }
+            elif op == IR_CMP_LE { cc = X64_CC_LE }
+            elif op == IR_CMP_GT { cc = X64_CC_G }
+            elif op == IR_CMP_GE { cc = X64_CC_GE }
+            sh_x64_setcc_al(&ctx.text, cc)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_ADDR_OF {
+            let disp = sh_x64_slot_off(sh_x64_op_slot(f, &ins.src1))
+            sh_x64_lea_rbp(&ctx.text, X64_RAX, disp)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_GEP {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_load_op(ctx, f, &ins.src2, X64_RCX)
+            sh_x64_add_rr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_LOAD {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RCX)
+            sh_x64_load_ptr(&ctx.text, X64_RAX, X64_RCX)
+            sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+        } elif op == IR_STORE {
+            sh_x64_load_op(ctx, f, &ins.dst, X64_RCX)
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_store_ptr(&ctx.text, X64_RCX, X64_RAX)
+        } elif op == IR_JMP {
+            sh_buf_push_u8(&ctx.text, 0xE9)
+            if ctx.patch_count < 512 {
+                ctx.patches[ctx.patch_count].off = ctx.text.len
+                ctx.patches[ctx.patch_count].label_id = ins.src1.id
+                ctx.patch_count += 1
+            }
+            sh_buf_push_i32(&ctx.text, 0)
+        } elif op == IR_JZ {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
+            sh_buf_push_u8(&ctx.text, 0x0F)
+            sh_buf_push_u8(&ctx.text, 0x84)
+            if ctx.patch_count < 512 {
+                ctx.patches[ctx.patch_count].off = ctx.text.len
+                ctx.patches[ctx.patch_count].label_id = ins.src2.id
+                ctx.patch_count += 1
+            }
+            sh_buf_push_i32(&ctx.text, 0)
+        } elif op == IR_JNZ {
+            sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            sh_x64_test_rr(&ctx.text, X64_RAX, X64_RAX)
+            sh_buf_push_u8(&ctx.text, 0x0F)
+            sh_buf_push_u8(&ctx.text, 0x85)
+            if ctx.patch_count < 512 {
+                ctx.patches[ctx.patch_count].off = ctx.text.len
+                ctx.patches[ctx.patch_count].label_id = ins.src2.id
+                ctx.patch_count += 1
+            }
+            sh_buf_push_i32(&ctx.text, 0)
+        } elif op == IR_CALL {
+            sh_buf_push_u8(&ctx.text, 0xE8)
+            if ctx.reloc_count < 256 {
+                ctx.relocs[ctx.reloc_count].off = ctx.text.len
+                ctx.relocs[ctx.reloc_count].sym_name = ins.call_name
+                ctx.relocs[ctx.reloc_count].addend = -4
+                ctx.reloc_count += 1
+            }
+            sh_buf_push_i32(&ctx.text, 0)
+            if ins.dst.kind != OP_NONE {
+                sh_x64_store_op(ctx, f, &ins.dst, X64_RAX)
+            }
+        } elif op == IR_ASM {
+            if ins.asm_text != null {
+                if sh_streq(ins.asm_text, "nop") { sh_buf_push_u8(&ctx.text, 0x90) }
+                elif sh_streq(ins.asm_text, "cli") { sh_buf_push_u8(&ctx.text, 0xFA) }
+                elif sh_streq(ins.asm_text, "sti") { sh_buf_push_u8(&ctx.text, 0xFB) }
+                elif sh_streq(ins.asm_text, "hlt") { sh_buf_push_u8(&ctx.text, 0xF4) }
+                elif sh_streq(ins.asm_text, "pause") { sh_buf_push_u8(&ctx.text, 0xF3); sh_buf_push_u8(&ctx.text, 0x90) }
+            }
+        } elif op == IR_RET {
+            if ins.src1.kind != OP_NONE {
+                sh_x64_load_op(ctx, f, &ins.src1, X64_RAX)
+            }
+            sh_x64_mov_rr(&ctx.text, X64_RSP, X64_RBP)
+            sh_x64_pop(&ctx.text, X64_RBP)
+            sh_x64_ret(&ctx.text)
+        }
+        i += 1
+    }
+
+    // Etiket patch'lerini uygula
+    mut p: u64 = 0
+    while p < ctx.patch_count {
+        let poff = ctx.patches[p].off
+        let lid = ctx.patches[p].label_id
+        if lid >= 0 and lid < 512 {
+            let target = ctx.labels[lid]
+            let rel = (target as i64) - ((poff + 4) as i64)
+            sh_buf_patch_i32(&ctx.text, poff, rel as i32)
+        }
+        p += 1
+    }
+
+    // Varsayilan epilogue
+    sh_x64_mov_rr(&ctx.text, X64_RSP, X64_RBP)
+    sh_x64_pop(&ctx.text, X64_RBP)
+    sh_x64_ret(&ctx.text)
+}
+
+pub fn sh_mc_x64_compile_bin(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, is_win64: bool) -> u64 {
+    mut ctx: ShX64Ctx
+    sh_memset(&ctx as *u8, 0, sizeof(ShX64Ctx))
+    sh_buf_init(&ctx.text, out_buf, out_cap)
+    ctx.is_win64 = is_win64
+    mut fi: u64 = 0
+    while fi < mod_p.func_count {
+        let f = (mod_p.funcs as u64 + fi * sizeof(ShIRFunc)) as *ShIRFunc
+        sh_x64_emit_func(&ctx, f)
+        fi += 1
+    }
+    return ctx.text.len
+}
+
+// Basit ELF64 ET_REL (x86_64, EM_X86_64 = 62) nesne dosyasi uretici
+pub fn sh_mc_x64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, code_scratch: *u8, code_cap: u64) -> u64 {
+    let text_len = sh_mc_x64_compile_bin(mod_p, code_scratch, code_cap, false)
+    mut out: ShBuf
+    sh_buf_init(&out, out_buf, out_cap)
+
+    // ELF64 Header (64 byte)
+    sh_buf_push_u8(&out, 0x7F); sh_buf_push_u8(&out, 69); sh_buf_push_u8(&out, 76); sh_buf_push_u8(&out, 70) // \x7fELF
+    sh_buf_push_u8(&out, 2) // ELFCLASS64
+    sh_buf_push_u8(&out, 1) // ELFDATA2LSB
+    sh_buf_push_u8(&out, 1) // EV_CURRENT
+    sh_buf_push_zeros(&out, 9)
+    sh_buf_push_u16(&out, 1)  // ET_REL
+    sh_buf_push_u16(&out, 62) // EM_X86_64
+    sh_buf_push_u32(&out, 1)  // EV_CURRENT
+    sh_buf_push_u64(&out, 0)  // e_entry
+    sh_buf_push_u64(&out, 0)  // e_phoff
+    let shoff_pos = out.len
+    sh_buf_push_u64(&out, 0)  // e_shoff (patched)
+    sh_buf_push_u32(&out, 0)  // e_flags
+    sh_buf_push_u16(&out, 64) // e_ehsize
+    sh_buf_push_u16(&out, 0)  // e_phentsize
+    sh_buf_push_u16(&out, 0)  // e_phnum
+    sh_buf_push_u16(&out, 64) // e_shentsize
+    sh_buf_push_u16(&out, 3)  // e_shnum (NULL, .text, .shstrtab)
+    sh_buf_push_u16(&out, 2)  // e_shstrndx
+
+    // .text @ 64
+    let text_off = out.len
+    sh_buf_push_bytes(&out, code_scratch, text_len)
+    sh_buf_align(&out, 8)
+
+    // .shstrtab
+    let shstr_off = out.len
+    sh_buf_push_u8(&out, 0)
+    let name_text: u64 = 1
+    sh_buf_push_cstr(&out, ".text"); sh_buf_push_u8(&out, 0)
+    let name_shstr = out.len - shstr_off
+    sh_buf_push_cstr(&out, ".shstrtab"); sh_buf_push_u8(&out, 0)
+    let shstr_len = out.len - shstr_off
+    sh_buf_align(&out, 8)
+
+    // Section headers
+    let sh_off = out.len
+    sh_buf_patch_u64(&out, shoff_pos, sh_off)
+    // 0: NULL
+    sh_buf_push_zeros(&out, 64)
+    // 1: .text
+    sh_buf_push_u32(&out, name_text as u32)
+    sh_buf_push_u32(&out, 1) // SHT_PROGBITS
+    sh_buf_push_u64(&out, 6) // SHF_ALLOC | SHF_EXECINSTR
+    sh_buf_push_u64(&out, 0)
+    sh_buf_push_u64(&out, text_off)
+    sh_buf_push_u64(&out, text_len)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0)
+    sh_buf_push_u64(&out, 16); sh_buf_push_u64(&out, 0)
+    // 2: .shstrtab
+    sh_buf_push_u32(&out, name_shstr as u32)
+    sh_buf_push_u32(&out, 3) // SHT_STRTAB
+    sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, 0)
+    sh_buf_push_u64(&out, shstr_off)
+    sh_buf_push_u64(&out, shstr_len)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0)
+    sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)
+
+    return out.len
+}
