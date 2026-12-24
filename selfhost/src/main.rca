@@ -272,7 +272,7 @@ fn sh_self_test() -> i64 {
     if res_x64.out_len < 64 { return 23 }
     if g_out_buf[0] != (0x7F as u8) or g_out_buf[1] != 69 or g_out_buf[2] != 76 or g_out_buf[3] != 70 { return 24 }
     if g_out_buf[4] != 2 or g_out_buf[18] != 62 { return 25 } // ELFCLASS64, EM_X86_64
-    if g_out_buf[60] != 7 { return 26 } // e_shnum == 7 (NULL, .text, .symtab, .strtab, .rela.text, .debug_line, .shstrtab)
+    if g_out_buf[60] != 10 { return 26 } // e_shnum == 10 (.text,.rodata,.data,.bss,.symtab,.strtab,.rela.text,.debug_line,.shstrtab)
 
     // 2. x86_64 PE/COFF (.obj) testi
     mut res_coff: ShCompileResult

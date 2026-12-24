@@ -461,8 +461,13 @@ fn sh_ir_lower_expr(b: *ShIRBuilder, e: *ShExpr, out: *ShIROperand) {
     }
     if k == EXPR_INDEX {
         mut base: ShIROperand
+        let bt = sh_sema_get_expr_type(b.sema, e.left)
+        if bt != null and bt.kind == STYPE_PTR {
+            sh_ir_lower_expr(b, e.left, &base)
+        } else {
+            sh_ir_lower_lvalue_addr(b, e.left, &base)
+        }
         mut idx: ShIROperand
-        sh_ir_lower_expr(b, e.left, &base)
         sh_ir_lower_expr(b, e.right, &idx)
         mut elem_sz: i64 = sh_ir_type_size(irt) as i64
         if ety != null and ety.size > 0 { elem_sz = ety.size as i64 }
@@ -483,11 +488,15 @@ fn sh_ir_lower_expr(b: *ShIRBuilder, e: *ShExpr, out: *ShIROperand) {
     }
     if k == EXPR_FIELD {
         mut base: ShIROperand
-        sh_ir_lower_expr(b, e.left, &base)
-        mut off: u64 = 0
         let bt = sh_sema_get_expr_type(b.sema, e.left)
         mut st_ty = bt
-        if st_ty != null and st_ty.kind == STYPE_PTR { st_ty = st_ty.elem }
+        if st_ty != null and st_ty.kind == STYPE_PTR {
+            sh_ir_lower_expr(b, e.left, &base)
+            st_ty = st_ty.elem
+        } else {
+            sh_ir_lower_lvalue_addr(b, e.left, &base)
+        }
+        mut off: u64 = 0
         if st_ty != null and st_ty.kind == STYPE_STRUCT {
             let sf = sh_sema_find_field(st_ty.struct_info, e.name)
             if sf != null { off = sf.offset }
@@ -537,6 +546,118 @@ fn sh_ir_emit_defers(b: *ShIRBuilder) {
     }
 }
 
+fn sh_ir_is_struct_lvalue(e: *ShExpr) -> bool {
+    if e == null { return false }
+    if e.kind == EXPR_IDENT or e.kind == EXPR_FIELD or e.kind == EXPR_INDEX { return true }
+    if e.kind == EXPR_UNARY and e.op == UN_DEREF { return true }
+    return false
+}
+
+fn sh_ir_lower_lvalue_addr(b: *ShIRBuilder, e: *ShExpr, out: *ShIROperand) {
+    sh_op_none(out)
+    if e == null { return }
+    if e.kind == EXPR_IDENT {
+        let lm = sh_find_local(b, e.name)
+        sh_op_temp(b, out, IR_PTR)
+        let ins = sh_emit(b, IR_ADDR_OF, IR_PTR, e.line)
+        if ins != null {
+            sh_op_copy(&ins.dst, out)
+            if lm != null {
+                if lm.static_global != null { sh_op_global(&ins.src1, lm.static_global, IR_PTR) }
+                else { sh_op_local(&ins.src1, lm.local_id, lm.ty) }
+            } else {
+                sh_op_global(&ins.src1, e.name, IR_PTR)
+            }
+        }
+        return
+    }
+    if e.kind == EXPR_UNARY and e.op == UN_DEREF {
+        sh_ir_lower_expr(b, e.left, out)
+        return
+    }
+    if e.kind == EXPR_FIELD {
+        mut base: ShIROperand
+        let bt = sh_sema_get_expr_type(b.sema, e.left)
+        mut st_ty = bt
+        if st_ty != null and st_ty.kind == STYPE_PTR {
+            sh_ir_lower_expr(b, e.left, &base)
+            st_ty = st_ty.elem
+        } else {
+            sh_ir_lower_lvalue_addr(b, e.left, &base)
+        }
+        mut off: u64 = 0
+        if st_ty != null and st_ty.kind == STYPE_STRUCT {
+            let sf = sh_sema_find_field(st_ty.struct_info, e.name)
+            if sf != null { off = sf.offset }
+        }
+        mut off_op: ShIROperand
+        sh_op_imm_int(&off_op, off as i64, IR_U64)
+        sh_op_temp(b, out, IR_PTR)
+        let a_ins = sh_emit(b, IR_GEP, IR_PTR, e.line)
+        if a_ins != null { sh_op_copy(&a_ins.dst, out); sh_op_copy(&a_ins.src1, &base); sh_op_copy(&a_ins.src2, &off_op) }
+        return
+    }
+    if e.kind == EXPR_INDEX {
+        mut base: ShIROperand
+        let bt = sh_sema_get_expr_type(b.sema, e.left)
+        mut elem_sz: i64 = 8
+        if bt != null and bt.kind == STYPE_PTR {
+            sh_ir_lower_expr(b, e.left, &base)
+            if bt.elem != null and bt.elem.size > 0 { elem_sz = bt.elem.size as i64 }
+        } else {
+            sh_ir_lower_lvalue_addr(b, e.left, &base)
+            if bt != null and (bt.kind == STYPE_ARRAY or bt.kind == STYPE_SLICE) and bt.elem != null and bt.elem.size > 0 {
+                elem_sz = bt.elem.size as i64
+            }
+        }
+        mut idx: ShIROperand
+        sh_ir_lower_expr(b, e.right, &idx)
+        mut sz_op: ShIROperand
+        sh_op_imm_int(&sz_op, elem_sz, IR_U64)
+        mut off_op: ShIROperand
+        sh_op_temp(b, &off_op, IR_U64)
+        let m_ins = sh_emit(b, IR_MUL, IR_U64, e.line)
+        if m_ins != null { sh_op_copy(&m_ins.dst, &off_op); sh_op_copy(&m_ins.src1, &idx); sh_op_copy(&m_ins.src2, &sz_op) }
+        sh_op_temp(b, out, IR_PTR)
+        let a_ins = sh_emit(b, IR_GEP, IR_PTR, e.line)
+        if a_ins != null { sh_op_copy(&a_ins.dst, out); sh_op_copy(&a_ins.src1, &base); sh_op_copy(&a_ins.src2, &off_op) }
+        return
+    }
+}
+
+fn sh_ir_emit_struct_copy(b: *ShIRBuilder, dst_addr: *ShIROperand, src_addr: *ShIROperand, size: u64, line: i32) {
+    mut off: u64 = 0
+    while off + 8 <= size {
+        mut off_op: ShIROperand; sh_op_imm_int(&off_op, off as i64, IR_U64)
+        mut sa: ShIROperand; sh_op_temp(b, &sa, IR_PTR)
+        mut da: ShIROperand; sh_op_temp(b, &da, IR_PTR)
+        mut v: ShIROperand; sh_op_temp(b, &v, IR_U64)
+        let g1 = sh_emit(b, IR_GEP, IR_PTR, line)
+        if g1 != null { sh_op_copy(&g1.dst, &sa); sh_op_copy(&g1.src1, src_addr); sh_op_copy(&g1.src2, &off_op) }
+        let ld = sh_emit(b, IR_LOAD, IR_U64, line)
+        if ld != null { sh_op_copy(&ld.dst, &v); sh_op_copy(&ld.src1, &sa) }
+        let g2 = sh_emit(b, IR_GEP, IR_PTR, line)
+        if g2 != null { sh_op_copy(&g2.dst, &da); sh_op_copy(&g2.src1, dst_addr); sh_op_copy(&g2.src2, &off_op) }
+        let st = sh_emit(b, IR_STORE, IR_U64, line)
+        if st != null { sh_op_copy(&st.dst, &da); sh_op_copy(&st.src1, &v) }
+        off += 8
+    }
+    if off < size {
+        mut off_op: ShIROperand; sh_op_imm_int(&off_op, off as i64, IR_U64)
+        mut sa: ShIROperand; sh_op_temp(b, &sa, IR_PTR)
+        mut da: ShIROperand; sh_op_temp(b, &da, IR_PTR)
+        mut v: ShIROperand; sh_op_temp(b, &v, IR_U64)
+        let g1 = sh_emit(b, IR_GEP, IR_PTR, line)
+        if g1 != null { sh_op_copy(&g1.dst, &sa); sh_op_copy(&g1.src1, src_addr); sh_op_copy(&g1.src2, &off_op) }
+        let ld = sh_emit(b, IR_LOAD, IR_U64, line)
+        if ld != null { sh_op_copy(&ld.dst, &v); sh_op_copy(&ld.src1, &sa) }
+        let g2 = sh_emit(b, IR_GEP, IR_PTR, line)
+        if g2 != null { sh_op_copy(&g2.dst, &da); sh_op_copy(&g2.src1, dst_addr); sh_op_copy(&g2.src2, &off_op) }
+        let st = sh_emit(b, IR_STORE, IR_U64, line)
+        if st != null { sh_op_copy(&st.dst, &da); sh_op_copy(&st.src1, &v) }
+    }
+}
+
 fn sh_ir_lower_stmt(b: *ShIRBuilder, s: *ShStmt) {
     if s == null { return }
     let k = s.kind
@@ -558,38 +679,62 @@ fn sh_ir_lower_stmt(b: *ShIRBuilder, s: *ShStmt) {
             b.defer_count += 1
         }
     } elif k == STMT_LET {
-        let sty = sh_sema_resolve_type(b.sema, s.type_node)
+        mut sty: *ShSemaType = null
+        if s.type_node != null { sty = sh_sema_resolve_type(b.sema, s.type_node) }
+        elif s.expr1 != null { sty = sh_sema_get_expr_type(b.sema, s.expr1) }
         let id = sh_alloc_local(b, s.name, sty)
         if s.expr1 != null {
-            mut val: ShIROperand
-            sh_ir_lower_expr(b, s.expr1, &val)
-            let ins = sh_emit(b, IR_MOV, sh_ir_type_from_sema(sty), s.line)
-            if ins != null {
-                sh_op_local(&ins.dst, id, sh_ir_type_from_sema(sty))
-                sh_op_copy(&ins.src1, &val)
+            if sty != null and sty.kind == STYPE_STRUCT and sty.size > 8 and sh_ir_is_struct_lvalue(s.expr1) {
+                mut dst_addr: ShIROperand
+                sh_op_temp(b, &dst_addr, IR_PTR)
+                let ao = sh_emit(b, IR_ADDR_OF, IR_PTR, s.line)
+                if ao != null { sh_op_copy(&ao.dst, &dst_addr); sh_op_local(&ao.src1, id, IR_PTR) }
+                mut src_addr: ShIROperand
+                sh_ir_lower_lvalue_addr(b, s.expr1, &src_addr)
+                sh_ir_emit_struct_copy(b, &dst_addr, &src_addr, sty.size, s.line)
+            } else {
+                mut val: ShIROperand
+                sh_ir_lower_expr(b, s.expr1, &val)
+                let ins = sh_emit(b, IR_MOV, sh_ir_type_from_sema(sty), s.line)
+                if ins != null {
+                    sh_op_local(&ins.dst, id, sh_ir_type_from_sema(sty))
+                    sh_op_copy(&ins.src1, &val)
+                }
             }
         }
     } elif k == STMT_ASSIGN {
-        mut rhs: ShIROperand
-        sh_ir_lower_expr(b, s.expr2, &rhs)
-        if s.expr1 != null and s.expr1.kind == EXPR_IDENT {
-            let lm = sh_find_local(b, s.expr1.name)
-            if lm != null {
-                let ins = sh_emit(b, IR_MOV, lm.ty, s.line)
-                if ins != null {
-                    if lm.static_global != null {
-                        sh_op_global(&ins.dst, lm.static_global, lm.ty)
-                    } else {
-                        sh_op_local(&ins.dst, lm.local_id, lm.ty)
+        let rhs_t = sh_sema_get_expr_type(b.sema, s.expr2)
+        if s.op == ASSIGN_EQ and rhs_t != null and rhs_t.kind == STYPE_STRUCT and rhs_t.size > 8 and sh_ir_is_struct_lvalue(s.expr1) and sh_ir_is_struct_lvalue(s.expr2) {
+            mut dst_addr: ShIROperand
+            mut src_addr: ShIROperand
+            sh_ir_lower_lvalue_addr(b, s.expr1, &dst_addr)
+            sh_ir_lower_lvalue_addr(b, s.expr2, &src_addr)
+            sh_ir_emit_struct_copy(b, &dst_addr, &src_addr, rhs_t.size, s.line)
+        } else {
+            mut rhs: ShIROperand
+            sh_ir_lower_expr(b, s.expr2, &rhs)
+            if s.expr1 != null and s.expr1.kind == EXPR_IDENT {
+                let lm = sh_find_local(b, s.expr1.name)
+                if lm != null {
+                    let ins = sh_emit(b, IR_MOV, lm.ty, s.line)
+                    if ins != null {
+                        if lm.static_global != null { sh_op_global(&ins.dst, lm.static_global, lm.ty) }
+                        else { sh_op_local(&ins.dst, lm.local_id, lm.ty) }
+                        sh_op_copy(&ins.src1, &rhs)
                     }
-                    sh_op_copy(&ins.src1, &rhs)
+                } else {
+                    let ins = sh_emit(b, IR_MOV, rhs.ty, s.line)
+                    if ins != null {
+                        sh_op_global(&ins.dst, s.expr1.name, rhs.ty)
+                        sh_op_copy(&ins.src1, &rhs)
+                    }
                 }
+            } elif s.expr1 != null {
+                mut addr: ShIROperand
+                sh_ir_lower_lvalue_addr(b, s.expr1, &addr)
+                let ins = sh_emit(b, IR_STORE, rhs.ty, s.line)
+                if ins != null { sh_op_copy(&ins.dst, &addr); sh_op_copy(&ins.src1, &rhs) }
             }
-        } elif s.expr1 != null and s.expr1.kind == EXPR_UNARY and s.expr1.op == UN_DEREF {
-            mut ptr: ShIROperand
-            sh_ir_lower_expr(b, s.expr1.left, &ptr)
-            let ins = sh_emit(b, IR_STORE, rhs.ty, s.line)
-            if ins != null { sh_op_copy(&ins.dst, &ptr); sh_op_copy(&ins.src1, &rhs) }
         }
     } elif k == STMT_IF {
         let lbl_end = sh_new_label(b)
@@ -698,7 +843,15 @@ pub fn sh_ir_build(prog: *ShProgram, sema_ctx: *ShSemaContext, arena: *ShArena) 
             if g.size == 0 { g.size = 8 }
             g.align = gty.align
             if g.align == 0 { g.align = 8 }
+            g.is_const = not d.is_mut
             g.section = d.attrs.section_name
+            if d.expr != null {
+                mut cv: i64 = 0
+                if sh_sema_eval_const_int(sema_ctx, d.expr, &cv) {
+                    g.has_init = true
+                    g.init_int = cv
+                }
+            }
             mod_p.global_count += 1
         } elif d.kind == DECL_FN and mod_p.func_count < mod_p.func_cap {
             let f = (mod_p.funcs as u64 + mod_p.func_count * sizeof(ShIRFunc)) as *ShIRFunc
