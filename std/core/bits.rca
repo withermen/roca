@@ -86,3 +86,33 @@ pub fn rotr64(x: u64, n: u64) -> u64 {
     }
     return (x >> s) | (x << (64 - s))
 }
+
+// Donanim / OS bitfield yardimcilari (C bitfield yapilari icin)
+pub fn bits_extract(val: u64, shift: u64, width: u64) -> u64 {
+    if width == 0 or width >= 64 {
+        return val >> (shift & 63)
+    }
+    let mask = (1 << width) - 1
+    return (val >> (shift & 63)) & mask
+}
+
+pub fn bits_insert(orig: u64, field_val: u64, shift: u64, width: u64) -> u64 {
+    if width == 0 or width >= 64 {
+        return field_val
+    }
+    let sh = shift & 63
+    let mask = ((1 << width) - 1) << sh
+    return (orig & (~mask)) | ((field_val << sh) & mask)
+}
+
+pub fn bits_test(val: u64, bit: u64) -> bool {
+    return ((val >> (bit & 63)) & 1) != 0
+}
+
+pub fn bits_set(val: u64, bit: u64) -> u64 {
+    return val | (1 << (bit & 63))
+}
+
+pub fn bits_clear(val: u64, bit: u64) -> u64 {
+    return val & (~(1 << (bit & 63)))
+}

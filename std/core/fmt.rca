@@ -1,0 +1,104 @@
+// Roca Standart Cekirdek Kutuphanesi - Sifir-Bagimlilikli Formatlayici (Freestanding)
+// C'deki va_list / sprintf olmadan cekirdek (klog / serial) icin guvenli metin insa araci.
+
+pub struct FmtBuf {
+    pub buf: *u8
+    pub cap: u64
+    pub len: u64
+}
+
+pub fn fmt_init(fb: *FmtBuf, buf: *u8, cap: u64) {
+    if fb == null { return }
+    fb.buf = buf
+    fb.cap = cap
+    fb.len = 0
+    if buf != null and cap > 0 {
+        *buf = 0
+    }
+}
+
+pub fn fmt_putc(fb: *FmtBuf, ch: u8) {
+    if fb == null or fb.buf == null or fb.cap == 0 { return }
+    if fb.len + 1 < fb.cap {
+        let p = (fb.buf as u64 + fb.len) as *u8
+        *p = ch
+        fb.len += 1
+        let np = (fb.buf as u64 + fb.len) as *u8
+        *np = 0
+    }
+}
+
+pub fn fmt_puts(fb: *FmtBuf, s: *u8) {
+    if fb == null or s == null { return }
+    mut i: u64 = 0
+    while true {
+        let p = (s as u64 + i) as *u8
+        let ch = *p
+        if ch == 0 { break }
+        fmt_putc(fb, ch)
+        i += 1
+    }
+}
+
+pub fn fmt_u64(fb: *FmtBuf, val: u64) {
+    if fb == null { return }
+    if val == 0 {
+        fmt_putc(fb, 48) // '0'
+        return
+    }
+    mut tmp: [24]u8
+    mut v = val
+    mut n: i32 = 0
+    while v > 0 and n < 24 {
+        let d = (v % 10) as u8
+        tmp[n] = (48 + d) as u8
+        v = v / 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        fmt_putc(fb, tmp[n])
+    }
+}
+
+pub fn fmt_i64(fb: *FmtBuf, val: i64) {
+    if fb == null { return }
+    if val < 0 {
+        fmt_putc(fb, 45) // '-'
+        let uv = (0 - val) as u64
+        fmt_u64(fb, uv)
+    } else {
+        fmt_u64(fb, val as u64)
+    }
+}
+
+pub fn fmt_hex(fb: *FmtBuf, val: u64) {
+    if fb == null { return }
+    fmt_puts(fb, "0x")
+    if val == 0 {
+        fmt_putc(fb, 48)
+        return
+    }
+    mut tmp: [20]u8
+    mut v = val
+    mut n: i32 = 0
+    while v > 0 and n < 16 {
+        let d = (v & 0xF) as u8
+        if d < 10 {
+            tmp[n] = (48 + d) as u8
+        } else {
+            tmp[n] = (55 + d) as u8 // 'A'..'F'
+        }
+        v = v >> 4
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        fmt_putc(fb, tmp[n])
+    }
+}
+
+pub fn fmt_len(fb: *FmtBuf) -> u64 {
+    if fb == null { return 0 }
+    return fb.len
+}
