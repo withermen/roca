@@ -1,0 +1,64 @@
+// Bare-Metal x86_64 Kernel - Tamamen Roca ile yazilmis QEMU boot testi
+import std.core.spinlock
+
+const COM1: u16 = 0x3F8 as u16
+
+fn serial_wait() {
+    while (inb(COM1 + 5) & 0x20) == 0 {
+        asm { "pause" }
+    }
+}
+
+fn serial_putc(ch: u8) {
+    serial_wait()
+    outb(COM1, ch)
+}
+
+fn serial_puts(s: *u8) {
+    mut i: u64 = 0
+    while true {
+        let p = (s as u64 + i) as *u8
+        let ch = *p
+        if ch == 0 { break }
+        serial_putc(ch)
+        i += 1
+    }
+}
+
+fn serial_init() {
+    outb(COM1 + 1, 0x00)
+    outb(COM1 + 3, 0x80)
+    outb(COM1 + 0, 0x03)
+    outb(COM1 + 1, 0x00)
+    outb(COM1 + 3, 0x03)
+    outb(COM1 + 2, 0xC7)
+    outb(COM1 + 4, 0x0B)
+}
+
+mut g_lock: SpinLock
+mut g_counter: u64 = 0
+
+@export
+fn roca_kernel_main() -> u64 {
+    serial_init()
+
+    spin_init(&g_lock)
+    spin_lock(&g_lock)
+    atomic_add_u64(&g_counter, 40)
+    atomic_add_u64(&g_counter, 2)
+    spin_unlock(&g_lock)
+
+    let val = atomic_load_u64(&g_counter)
+    if val == 42 {
+        serial_puts("ROCA_KERNEL_OK:42\n")
+    } else {
+        serial_puts("ROCA_KERNEL_FAIL\n")
+    }
+
+    // QEMU isa-debug-exit (port 0xF4): 0x10 -> exit code (0x10<<1)|1 = 33
+    outb(0xF4 as u16, 0x10 as u8)
+    while true {
+        asm { "hlt" }
+    }
+    return 0
+}
