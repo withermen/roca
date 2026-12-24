@@ -231,6 +231,44 @@ fn glyph_row(ch: u8, row: i32) -> u8 {
         return 4
     }
 
+    // Turkce karakter kodlari (basit tek-bayt / eslenmis):
+    // 199/231=C cedilla, 208/240=G breve, 221/253=I, 214/246=O umlaut, 222/254=S cedilla, 220/252=U umlaut
+    if c == 199 or c == 231 { // Ç
+        if row == 0 or row == 4 { return 14 }
+        if row == 5 { return 4 }
+        if row == 6 { return 12 }
+        return 16
+    }
+    if c == 214 or c == 246 { // Ö
+        if row == 0 { return 10 }
+        if row == 2 or row == 6 { return 14 }
+        return 17
+    }
+    if c == 220 or c == 252 { // Ü
+        if row == 0 { return 10 }
+        if row == 6 { return 14 }
+        return 17
+    }
+    if c == 222 or c == 254 { // Ş
+        if row == 0 or row == 3 or row == 5 { return 14 }
+        if row == 1 or row == 2 { return 16 }
+        if row == 6 { return 4 }
+        return 1
+    }
+    if c == 208 or c == 240 { // Ğ
+        if row == 0 { return 14 }
+        if row == 1 { return 14 }
+        if row == 3 { return 23 }
+        if row == 6 { return 14 }
+        return 16
+    }
+    if c == 221 or c == 253 { // İ
+        if row == 0 { return 4 }
+        if row == 1 { return 0 }
+        if row == 2 or row == 6 { return 14 }
+        return 4
+    }
+
     // Bilinmeyen karakter icin kucuk kutu
     if row == 0 or row == 6 { return 14 }
     return 10

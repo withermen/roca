@@ -13,6 +13,7 @@ pub struct UiNode {
     pub h: i32
     pub hovered: bool
     pub pressed: bool
+    pub focused: bool
     pub on_click: UiClickFn
     pub style: Style
 }
@@ -24,12 +25,46 @@ pub fn ui_node_init(n: *UiNode, id: i32, css: *u8) -> i32 {
     n.y = 0
     n.hovered = false
     n.pressed = false
+    n.focused = false
     n.on_click = null
     style_reset(&n.style)
     let count = style_parse_css(&n.style, css)
     n.w = n.style.width
     n.h = n.style.height
     return count
+}
+
+pub fn ui_set_focus(n: *UiNode, focused: bool) {
+    if n == null { return }
+    n.focused = focused
+}
+
+// Klavye girisi yardimcisi: odakli dugum icin tampona yazilabilir ASCII karakter ekler, backspace (8) siler.
+pub fn ui_handle_key_buf(n: *UiNode, buf: *u8, len_ptr: *i32, max_len: i32, key_code: u8) -> bool {
+    if n == null or not n.focused or buf == null or len_ptr == null or max_len <= 1 {
+        return false
+    }
+    mut len = *len_ptr
+    if key_code == 8 { // Backspace
+        if len > 0 {
+            len -= 1
+            let p = (buf as u64 + len as u64) as *u8
+            *p = 0
+            *len_ptr = len
+            return true
+        }
+        return false
+    }
+    if key_code >= 32 and key_code < 127 and len + 1 < max_len {
+        let p = (buf as u64 + len as u64) as *u8
+        *p = key_code
+        len += 1
+        let np = (buf as u64 + len as u64) as *u8
+        *np = 0
+        *len_ptr = len
+        return true
+    }
+    return false
 }
 
 pub fn ui_set_on_click(n: *UiNode, cb: UiClickFn) {
