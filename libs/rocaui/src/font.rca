@@ -1,0 +1,277 @@
+// RocaUI - OS-Bagimsiz 5x7 Bitmap Font ve Metin Cizici (Zero OS Dependency)
+// Temel ASCII rakamlar, buyuk/kucuk harfler ve noktalama isaretleri icin
+// kompakt bare-metal piksel matrisi (her karakter 5 sutun x 7 satir, bitmask).
+import canvas
+
+// Her karakter icin 5 sutunluk bitmask yerine satir-bazli 3-bit/5-bit deger dondurur.
+// Y=0..6, X=0..4 (1 ise piksel cizilir).
+fn glyph_row(ch: u8, row: i32) -> u8 {
+    // Kucuk harfleri buyuk harfe cevir (kompakt boyut)
+    mut c = ch
+    if c >= 97 and c <= 122 {
+        c = c - 32
+    }
+    if row < 0 or row > 6 { return 0 }
+
+    // Bosluk
+    if c == 32 { return 0 }
+
+    // Rakamlar '0'..'9'
+    if c == 48 { // 0
+        if row == 0 or row == 6 { return 14 }
+        return 17
+    }
+    if c == 49 { // 1
+        if row == 0 { return 4 }
+        if row == 1 { return 12 }
+        if row == 6 { return 31 }
+        return 4
+    }
+    if c == 50 { // 2
+        if row == 0 { return 14 }
+        if row == 1 { return 17 }
+        if row == 2 { return 2 }
+        if row == 3 { return 4 }
+        if row == 4 { return 8 }
+        if row == 5 { return 16 }
+        return 31
+    }
+    if c == 51 { // 3
+        if row == 0 or row == 3 or row == 6 { return 14 }
+        return 1
+    }
+    if c == 52 { // 4
+        if row == 0 { return 2 }
+        if row == 1 { return 6 }
+        if row == 2 { return 10 }
+        if row == 3 { return 18 }
+        if row == 4 { return 31 }
+        return 2
+    }
+    if c == 53 { // 5
+        if row == 0 { return 31 }
+        if row == 1 or row == 2 { return 16 }
+        if row == 3 { return 30 }
+        if row == 6 { return 30 }
+        return 1
+    }
+    if c == 54 { // 6
+        if row == 0 or row == 3 or row == 6 { return 14 }
+        if row == 1 or row == 2 { return 16 }
+        return 17
+    }
+    if c == 55 { // 7
+        if row == 0 { return 31 }
+        if row == 1 { return 1 }
+        if row == 2 { return 2 }
+        if row == 3 { return 4 }
+        return 8
+    }
+    if c == 56 { // 8
+        if row == 0 or row == 3 or row == 6 { return 14 }
+        return 17
+    }
+    if c == 57 { // 9
+        if row == 0 or row == 3 or row == 6 { return 14 }
+        if row == 4 or row == 5 { return 1 }
+        return 17
+    }
+
+    // Buyuk harfler 'A'..'Z'
+    if c == 65 { // A
+        if row == 0 { return 14 }
+        if row == 3 { return 31 }
+        return 17
+    }
+    if c == 66 { // B
+        if row == 0 or row == 3 or row == 6 { return 30 }
+        return 17
+    }
+    if c == 67 { // C
+        if row == 0 or row == 6 { return 14 }
+        return 16
+    }
+    if c == 68 { // D
+        if row == 0 or row == 6 { return 30 }
+        return 17
+    }
+    if c == 69 { // E
+        if row == 0 or row == 6 { return 31 }
+        if row == 3 { return 30 }
+        return 16
+    }
+    if c == 70 { // F
+        if row == 0 { return 31 }
+        if row == 3 { return 30 }
+        return 16
+    }
+    if c == 71 { // G
+        if row == 0 or row == 6 { return 14 }
+        if row == 3 { return 23 }
+        if row == 4 or row == 5 { return 17 }
+        return 16
+    }
+    if c == 72 { // H
+        if row == 3 { return 31 }
+        return 17
+    }
+    if c == 73 { // I
+        if row == 0 or row == 6 { return 14 }
+        return 4
+    }
+    if c == 74 { // J
+        if row == 6 { return 14 }
+        if row == 5 { return 17 }
+        return 1
+    }
+    if c == 75 { // K
+        if row == 0 or row == 6 { return 17 }
+        if row == 1 or row == 5 { return 18 }
+        if row == 2 or row == 4 { return 20 }
+        return 24
+    }
+    if c == 76 { // L
+        if row == 6 { return 31 }
+        return 16
+    }
+    if c == 77 { // M
+        if row == 1 { return 27 }
+        if row == 2 { return 21 }
+        return 17
+    }
+    if c == 78 { // N
+        if row == 2 { return 25 }
+        if row == 3 { return 21 }
+        if row == 4 { return 19 }
+        return 17
+    }
+    if c == 79 { // O
+        if row == 0 or row == 6 { return 14 }
+        return 17
+    }
+    if c == 80 { // P
+        if row == 0 or row == 3 { return 30 }
+        if row == 1 or row == 2 { return 17 }
+        return 16
+    }
+    if c == 81 { // Q
+        if row == 0 { return 14 }
+        if row == 4 { return 21 }
+        if row == 5 { return 18 }
+        if row == 6 { return 13 }
+        return 17
+    }
+    if c == 82 { // R
+        if row == 0 or row == 3 { return 30 }
+        if row == 1 or row == 2 { return 17 }
+        if row == 4 { return 20 }
+        if row == 5 { return 18 }
+        return 17
+    }
+    if c == 83 { // S
+        if row == 0 or row == 3 or row == 6 { return 14 }
+        if row == 1 or row == 2 { return 16 }
+        return 1
+    }
+    if c == 84 { // T
+        if row == 0 { return 31 }
+        return 4
+    }
+    if c == 85 { // U
+        if row == 6 { return 14 }
+        return 17
+    }
+    if c == 86 { // V
+        if row == 5 { return 10 }
+        if row == 6 { return 4 }
+        return 17
+    }
+    if c == 87 { // W
+        if row == 4 { return 21 }
+        if row == 5 { return 27 }
+        return 17
+    }
+    if c == 88 { // X
+        if row == 2 or row == 4 { return 10 }
+        if row == 3 { return 4 }
+        return 17
+    }
+    if c == 89 { // Y
+        if row == 0 or row == 1 { return 17 }
+        if row == 2 { return 10 }
+        return 4
+    }
+    if c == 90 { // Z
+        if row == 0 or row == 6 { return 31 }
+        if row == 1 { return 2 }
+        if row == 2 { return 4 }
+        if row == 3 { return 8 }
+        return 16
+    }
+
+    // Sik kullanilan semboller: ':' '.' '-' '_' '!'
+    if c == 58 { // ':'
+        if row == 2 or row == 5 { return 4 }
+        return 0
+    }
+    if c == 46 { // '.'
+        if row == 6 { return 4 }
+        return 0
+    }
+    if c == 45 { // '-'
+        if row == 3 { return 14 }
+        return 0
+    }
+    if c == 95 { // '_'
+        if row == 6 { return 31 }
+        return 0
+    }
+    if c == 33 { // '!'
+        if row == 5 { return 0 }
+        return 4
+    }
+
+    // Bilinmeyen karakter icin kucuk kutu
+    if row == 0 or row == 6 { return 14 }
+    return 10
+}
+
+pub fn canvas_draw_char(c: *Canvas, x: i32, y: i32, ch: u8, color: u32, scale: i32) {
+    if c == null or c.pixels == null { return }
+    let sc = if scale > 0 { scale } else { 1 }
+    mut row: i32 = 0
+    while row < 7 {
+        let bits = glyph_row(ch, row)
+        mut col: i32 = 0
+        while col < 5 {
+            let mask = (1 << (4 - col)) as u8
+            if (bits & mask) != 0 {
+                if sc == 1 {
+                    canvas_put_pixel(c, x + col, y + row, color)
+                } else {
+                    canvas_fill_rect(c, x + col * sc, y + row * sc, sc, sc, color)
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+pub fn canvas_draw_text(c: *Canvas, x: i32, y: i32, text: *u8, color: u32, scale: i32) {
+    if c == null or text == null { return }
+    let sc = if scale > 0 { scale } else { 1 }
+    let step = 6 * sc
+    mut cx = x
+    mut i: i32 = 0
+    while true {
+        let p = (text as u64 + i as u64) as *u8
+        let ch = *p
+        if ch == 0 { break }
+        if ch != 32 {
+            canvas_draw_char(c, cx, y, ch, color, sc)
+        }
+        cx += step
+        i += 1
+    }
+}
