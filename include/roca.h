@@ -25,6 +25,7 @@ typedef struct {
     bool        compile_only; /* -c: sadece .o uret */
     bool        run_after;
     bool        no_safety;    /* --no-safety: derleme zamani guvenlik analizini kapat */
+    bool        strict_pub;   /* --strict-pub: non-pub sembol kullanimini kontrol et */
     int         opt_level;    /* 0, 1, 2 */
 } CompilerOptions;
 

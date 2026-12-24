@@ -451,6 +451,7 @@ static void print_usage(void) {
     printf("  --emit-bin             Ham makine kodu dosyasi uret (.bin)\n");
     printf("  --emit-ir              Roca IR ciktisini yazdir\n");
     printf("  --no-safety            Derleme zamani guvenlik analizini kapat\n");
+    printf("  --strict-pub           Disa acik olmayan (non-pub) bildirim kontrolu\n");
     printf("  -O0 | -O1 | -O2        Optimizasyon seviyesi (varsayilan -O2)\n");
 }
 
@@ -638,6 +639,8 @@ int main(int argc, char **argv) {
             opts.emit_ir = true;
         } else if (strcmp(argv[i], "--no-safety") == 0) {
             opts.no_safety = true;
+        } else if (strcmp(argv[i], "--strict-pub") == 0) {
+            opts.strict_pub = true;
         } else if (strcmp(argv[i], "-O0") == 0) {
             opts.opt_level = 0;
         } else if (strcmp(argv[i], "-O1") == 0) {
@@ -697,6 +700,24 @@ int main(int argc, char **argv) {
     if (!opts.no_safety) {
         SafetyReport srep;
         if (!safety_analyze(&prog, &sema, &srep)) {
+            sema_free(&sema);
+            ast_free_program(&prog);
+            return 1;
+        }
+    }
+
+    if (opts.strict_pub) {
+        size_t non_pub_count = 0;
+        for (size_t di = 0; di < prog.count; di++) {
+            Decl *d = prog.decls[di];
+            if (!d || d->kind != DECL_FN || d->is_pub) continue;
+            if (d->as.fn.name && strcmp(d->as.fn.name, "main") == 0) continue;
+            if (d->as.fn.is_extern) continue;
+            non_pub_count++;
+            fprintf(stderr, "Pub Uyarisi [%d:%d]: '%s' fonksiyonu 'pub' ile isaretlenmemis.\n",
+                    d->line, d->col, d->as.fn.name ? d->as.fn.name : "?");
+        }
+        if (non_pub_count > 0 && check_only) {
             sema_free(&sema);
             ast_free_program(&prog);
             return 1;
