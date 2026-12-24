@@ -438,6 +438,7 @@ static void print_usage(void) {
     printf("  roca install <klasor> [--local]    Kutuphaneyi global veya ./roca_libs icine kur\n");
     printf("  roca libs                          Kurulu kutuphaneleri listele\n");
     printf("  roca remove  <ad> [--local]        Kurulu kutuphaneyi kaldir\n");
+    printf("  roca fmt     <dosya.rca>           Kaynak kodu duzenli bicimlendirir\n");
     printf("  roca check   <dosya.rca>           Kod uretmeden tip/guvenlik kontrolu\n");
     printf("  roca build   <dosya.rca> [secenek] Makine kodu (.exe / .o / .obj / .bin) uret\n");
     printf("  roca run     <dosya.rca>           Derler ve calistirir\n");
@@ -451,6 +452,103 @@ static void print_usage(void) {
     printf("  --emit-ir              Roca IR ciktisini yazdir\n");
     printf("  --no-safety            Derleme zamani guvenlik analizini kapat\n");
     printf("  -O0 | -O1 | -O2        Optimizasyon seviyesi (varsayilan -O2)\n");
+}
+
+static int cmd_fmt(const char *path) {
+    size_t len = 0;
+    char *src = roca_read_file(path, &len);
+    if (!src) {
+        fprintf(stderr, "Hata: Dosya okunamadi: %s\n", path);
+        return 1;
+    }
+
+    size_t out_cap = len * 2 + 128;
+    char *out = (char *)malloc(out_cap);
+    if (!out) {
+        free(src);
+        return 1;
+    }
+
+    size_t opos = 0;
+    int indent = 0;
+    bool in_str = false;
+    bool in_blk_cmt = false;
+    size_t i = 0;
+
+    while (i < len) {
+        size_t lstart = i;
+        while (i < len && src[i] != '\n') i++;
+        size_t lend = i;
+        if (i < len && src[i] == '\n') i++;
+
+        /* Satir sonu CR / bosluk temizle */
+        while (lend > lstart && (src[lend - 1] == '\r' || src[lend - 1] == ' ' || src[lend - 1] == '\t')) {
+            lend--;
+        }
+        /* Satir basi bosluk temizle */
+        while (lstart < lend && (src[lstart] == ' ' || src[lstart] == '\t')) {
+            lstart++;
+        }
+
+        if (lstart == lend) {
+            if (opos + 1 >= out_cap) {
+                out_cap *= 2;
+                out = (char *)realloc(out, out_cap);
+            }
+            out[opos++] = '\n';
+            continue;
+        }
+
+        int line_indent = indent;
+        if (!in_str && !in_blk_cmt && src[lstart] == '}' && line_indent > 0) {
+            line_indent--;
+        }
+
+        size_t needed = (size_t)line_indent * 4 + (lend - lstart) + 2;
+        if (opos + needed >= out_cap) {
+            out_cap = (out_cap + needed) * 2;
+            out = (char *)realloc(out, out_cap);
+        }
+        for (int s = 0; s < line_indent * 4; s++) out[opos++] = ' ';
+        memcpy(out + opos, src + lstart, lend - lstart);
+        opos += (lend - lstart);
+        out[opos++] = '\n';
+
+        bool in_line_cmt = false;
+        for (size_t k = lstart; k < lend; k++) {
+            char ch = src[k];
+            char nx = (k + 1 < lend) ? src[k + 1] : '\0';
+            if (in_blk_cmt) {
+                if (ch == '*' && nx == '/') { in_blk_cmt = false; k++; }
+                continue;
+            }
+            if (in_line_cmt) break;
+            if (in_str) {
+                if (ch == '\\' && nx != '\0') { k++; continue; }
+                if (ch == '"') in_str = false;
+                continue;
+            }
+            if (ch == '/' && nx == '/') { in_line_cmt = true; continue; }
+            if (ch == '/' && nx == '*') { in_blk_cmt = true; k++; continue; }
+            if (ch == '"') { in_str = true; continue; }
+            if (ch == '{') indent++;
+            else if (ch == '}' && indent > 0) indent--;
+        }
+    }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(out);
+        free(src);
+        fprintf(stderr, "Hata: Dosya yazilamadi: %s\n", path);
+        return 1;
+    }
+    fwrite(out, 1, opos, f);
+    fclose(f);
+    free(out);
+    free(src);
+    printf("Bicimlendirildi: %s\n", path);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -490,6 +588,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "libs") == 0 || strcmp(argv[1], "list") == 0) {
         return pkg_cmd_list();
+    }
+    if (strcmp(argv[1], "fmt") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Hata: Dosya belirtilmedi.\nKullanim: roca fmt <dosya.rca>\n");
+            return 1;
+        }
+        return cmd_fmt(argv[2]);
     }
     if (strcmp(argv[1], "remove") == 0) {
         if (argc < 3) {
