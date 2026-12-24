@@ -1,6 +1,6 @@
-// Roca Self-Host Derleyici - Tam Boru Hatti Surucusu (src/main.c karsiligi)
-// Lexer -> Parser -> Sema -> Safety -> IR -> Opt (-O2) -> Direct x86_64 & ARM64 Machine Code / ELF64
-// Bootstrap: .\bootstrap\roca_c_bootstrap.exe ile derlenir.
+// Roca Self-Host Derleyici - Tam CLI Surucusu (src/main.c karsiligi)
+// Lexer -> Parser -> Sema -> Safety -> IR -> Opt (-O2) -> Direct x86_64 (ELF64/COFF/BIN) & ARM64 (ELF64/BIN)
+// Ince extern "C" I/O katmani ile gercek disk dosyalarini okuyup derler.
 import mem
 import token
 import lexer
@@ -14,19 +14,29 @@ import mc_x64
 import mc_arm64
 import pkg
 
-pub const TARGET_X64_BIN: i32   = 0
-pub const TARGET_X64_ELF64: i32 = 1
-pub const TARGET_ARM64_BIN: i32 = 2
+extern "C" fn fopen(path: *u8, mode: *u8) -> *u8
+extern "C" fn fread(ptr: *u8, size: u64, count: u64, stream: *u8) -> u64
+extern "C" fn fwrite(ptr: *u8, size: u64, count: u64, stream: *u8) -> u64
+extern "C" fn fclose(stream: *u8) -> i32
+extern "C" fn puts(s: *u8) -> i32
+extern "C" fn malloc(size: u64) -> *u8
+extern "C" fn free(ptr: *u8)
+
+pub const TARGET_X64_BIN: i32     = 0
+pub const TARGET_X64_ELF64: i32   = 1
+pub const TARGET_ARM64_BIN: i32   = 2
 pub const TARGET_ARM64_ELF64: i32 = 3
+pub const TARGET_X64_COFF: i32    = 4
 
 pub struct ShCompileResult {
     pub ok: bool
     pub err_stage: i32 // 1=parse, 2=sema, 3=safety
-    pub token_count: u64
     pub decl_count: u64
     pub func_count: u64
     pub opt_changes: i64
     pub out_len: u64
+    pub err_line: i32
+    pub err_msg: *u8
 }
 
 pub fn sh_compile(
@@ -36,6 +46,7 @@ pub fn sh_compile(
     arena_cap: u64,
     target: i32,
     opt_level: i32,
+    no_safety: bool,
     out_buf: *u8,
     out_cap: u64,
     code_scratch: *u8,
@@ -56,6 +67,8 @@ pub fn sh_compile(
     sh_parse_program(&p, &prog)
     if p.had_error {
         res.err_stage = 1
+        res.err_line = p.first_err_line
+        res.err_msg = p.first_err_msg
         return false
     }
     res.decl_count = prog.count
@@ -64,13 +77,19 @@ pub fn sh_compile(
     sh_sema_init(&sema_ctx, &arena)
     if not sh_sema_analyze(&prog, &sema_ctx) {
         res.err_stage = 2
+        res.err_line = sema_ctx.first_err_line
+        res.err_msg = sema_ctx.first_err_msg
         return false
     }
 
-    mut srep: ShSafetyReport
-    if not sh_safety_analyze(&prog, &sema_ctx, &srep) {
-        res.err_stage = 3
-        return false
+    if not no_safety {
+        mut srep: ShSafetyReport
+        if not sh_safety_analyze(&prog, &sema_ctx, &srep) {
+            res.err_stage = 3
+            res.err_line = srep.first_err_line
+            res.err_msg = srep.first_err_msg
+            return false
+        }
     }
 
     let ir_mod = sh_ir_build(&prog, &sema_ctx, &arena)
@@ -81,6 +100,8 @@ pub fn sh_compile(
         res.out_len = sh_mc_x64_compile_bin(ir_mod, out_buf, out_cap, true)
     } elif target == TARGET_X64_ELF64 {
         res.out_len = sh_mc_x64_emit_elf64(ir_mod, out_buf, out_cap, code_scratch, code_cap)
+    } elif target == TARGET_X64_COFF {
+        res.out_len = sh_mc_x64_emit_coff(ir_mod, out_buf, out_cap, code_scratch, code_cap)
     } elif target == TARGET_ARM64_BIN {
         res.out_len = sh_mc_arm64_compile_bin(ir_mod, out_buf, out_cap)
     } else {
@@ -90,49 +111,183 @@ pub fn sh_compile(
     return true
 }
 
-mut g_arena: [2097152]u8
-mut g_code_scratch: [16384]u8
-mut g_out_x64: [32768]u8
-mut g_out_arm64: [32768]u8
+fn sh_read_file(path: *u8, buf: *u8, cap: u64, out_len: *u64) -> bool {
+    let f = fopen(path, "rb")
+    if f == null { return false }
+    let n = fread(buf, 1, cap - 1, f)
+    fclose(f)
+    *((buf as u64 + n) as *u8) = 0
+    *out_len = n
+    return true
+}
 
-fn main() -> i64 {
+fn sh_write_file(path: *u8, buf: *u8, len: u64) -> bool {
+    let f = fopen(path, "wb")
+    if f == null { return false }
+    let n = fwrite(buf, 1, len, f)
+    fclose(f)
+    return n == len
+}
+
+fn sh_print_help() {
+    puts("Roca Self-Host Derleyici v0.1.0 (Saf Roca)")
+    puts("Kullanim:")
+    puts("  roca build <dosya.rca> [-o cikti] [--target host|arctian-x64|arctian-arm64|linux-x64|win-x64]")
+    puts("                         [--emit-bin] [--no-safety] [-O0|-O1|-O2]")
+    puts("  roca check <dosya.rca> [--no-safety]")
+    puts("  roca help | --help | -h")
+    puts("  roca --version")
+}
+
+mut g_arena: [4194304]u8
+mut g_code_scratch: [131072]u8
+mut g_out_buf: [262144]u8
+mut g_src_buf: [262144]u8
+
+fn sh_self_test() -> i64 {
     let sample = "struct Point { x: i64, y: i64 }\nfn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\nfn main() -> i64 {\n    let v = 20 + 22\n    return v\n}\n"
     let slen = sh_strlen(sample)
 
-    // 1. x86_64 ELF64 + -O2 testi
+    // 1. x86_64 ELF64 (.symtab/.strtab/.rela.text) + -O2 testi
     mut res_x64: ShCompileResult
-    if not sh_compile(sample, slen, &g_arena[0], 2097152, TARGET_X64_ELF64, 2, &g_out_x64[0], 32768, &g_code_scratch[0], 16384, &res_x64) {
+    if not sh_compile(sample, slen, &g_arena[0], 4194304, TARGET_X64_ELF64, 2, false, &g_out_buf[0], 262144, &g_code_scratch[0], 131072, &res_x64) {
         return 10 + (res_x64.err_stage as i64)
     }
     if res_x64.decl_count != 3 { return 20 }
     if res_x64.func_count != 2 { return 21 }
-    if res_x64.opt_changes < 1 { return 22 } // 20 + 22 constant fold olmali
+    if res_x64.opt_changes < 1 { return 22 }
     if res_x64.out_len < 64 { return 23 }
-    // ELF64 magic + EM_X86_64 (62)
-    if g_out_x64[0] != (0x7F as u8) or g_out_x64[1] != 69 or g_out_x64[2] != 76 or g_out_x64[3] != 70 { return 24 }
-    if g_out_x64[4] != 2 { return 25 } // ELFCLASS64
-    if g_out_x64[18] != 62 or g_out_x64[19] != 0 { return 26 } // EM_X86_64
+    if g_out_buf[0] != (0x7F as u8) or g_out_buf[1] != 69 or g_out_buf[2] != 76 or g_out_buf[3] != 70 { return 24 }
+    if g_out_buf[4] != 2 or g_out_buf[18] != 62 { return 25 } // ELFCLASS64, EM_X86_64
+    if g_out_buf[60] != 6 { return 26 } // e_shnum == 6 (NULL, .text, .symtab, .strtab, .rela.text, .shstrtab)
 
-    // 2. ARM64 ELF64 + -O2 testi
+    // 2. x86_64 PE/COFF (.obj) testi
+    mut res_coff: ShCompileResult
+    if not sh_compile(sample, slen, &g_arena[0], 4194304, TARGET_X64_COFF, 2, false, &g_out_buf[0], 262144, &g_code_scratch[0], 131072, &res_coff) {
+        return 27
+    }
+    if g_out_buf[0] != (0x64 as u8) or g_out_buf[1] != (0x86 as u8) { return 28 } // 0x8664 AMD64
+
+    // 3. ARM64 ELF64 (.symtab/.strtab/.rela.text) + -O2 testi
     mut res_a64: ShCompileResult
-    if not sh_compile(sample, slen, &g_arena[0], 2097152, TARGET_ARM64_ELF64, 2, &g_out_arm64[0], 32768, &g_code_scratch[0], 16384, &res_a64) {
+    if not sh_compile(sample, slen, &g_arena[0], 4194304, TARGET_ARM64_ELF64, 2, false, &g_out_buf[0], 262144, &g_code_scratch[0], 131072, &res_a64) {
         return 30 + (res_a64.err_stage as i64)
     }
     if res_a64.out_len < 64 { return 31 }
-    if g_out_arm64[0] != (0x7F as u8) or g_out_arm64[1] != 69 or g_out_arm64[2] != 76 or g_out_arm64[3] != 70 { return 32 }
-    if g_out_arm64[18] != 183 or g_out_arm64[19] != 0 { return 33 } // EM_AARCH64
+    if g_out_buf[0] != (0x7F as u8) or g_out_buf[18] != 183 { return 32 } // EM_AARCH64
+    if g_out_buf[60] != 6 { return 33 }
 
-    // 3. Guvenlik analizi testi: sabit sifira bolme yakalanmali
+    // 4. Guvenlik analizi testi: sabit sifira bolme yakalanmali
     let bad_div = "fn main() -> i64 {\n    let x = 10 / 0\n    return x\n}\n"
     mut res_bad: ShCompileResult
-    if sh_compile(bad_div, sh_strlen(bad_div), &g_arena[0], 2097152, TARGET_X64_BIN, 0, &g_out_x64[0], 32768, &g_code_scratch[0], 16384, &res_bad) {
+    if sh_compile(bad_div, sh_strlen(bad_div), &g_arena[0], 4194304, TARGET_X64_BIN, 0, false, &g_out_buf[0], 262144, &g_code_scratch[0], 131072, &res_bad) {
         return 40
     }
-    if res_bad.err_stage != 3 { return 41 } // 3 = safety hatasi
+    if res_bad.err_stage != 3 { return 41 }
 
-    // 4. Paket adi dogrulama testi
+    // 5. Paket adi dogrulama testi
     if not sh_pkg_validate_name("roca-core_v1") { return 50 }
     if sh_pkg_validate_name("bad name!") { return 51 }
 
+    return 0
+}
+
+fn main(argc: i32, argv: **u8) -> i64 {
+    if argc <= 1 {
+        return sh_self_test()
+    }
+
+    let cmd = *((argv as u64 + 8) as **u8)
+    if sh_streq(cmd, "help") or sh_streq(cmd, "--help") or sh_streq(cmd, "-h") {
+        sh_print_help()
+        return 0
+    }
+    if sh_streq(cmd, "--version") {
+        puts("roca-selfhost 0.1.0")
+        return 0
+    }
+
+    mut is_check: bool = false
+    if sh_streq(cmd, "check") {
+        is_check = true
+    } elif not sh_streq(cmd, "build") {
+        puts("Hata: Bilinmeyen komut (build, check, help, --version)")
+        return 1
+    }
+
+    mut input_path: *u8 = null
+    mut output_path: *u8 = "a.out.o"
+    mut target: i32 = TARGET_X64_ELF64
+    mut opt_level: i32 = 2
+    mut no_safety: bool = false
+    mut emit_bin: bool = false
+
+    mut i: i32 = 2
+    while i < argc {
+        let arg = *((argv as u64 + (i as u64) * 8) as **u8)
+        if sh_streq(arg, "-o") and i + 1 < argc {
+            i += 1
+            output_path = *((argv as u64 + (i as u64) * 8) as **u8)
+        } elif sh_streq(arg, "--target") and i + 1 < argc {
+            i += 1
+            let tv = *((argv as u64 + (i as u64) * 8) as **u8)
+            if sh_streq(tv, "arctian-x64") or sh_streq(tv, "linux-x64") {
+                target = TARGET_X64_ELF64
+            } elif sh_streq(tv, "arctian-arm64") {
+                target = TARGET_ARM64_ELF64
+            } elif sh_streq(tv, "win-x64") or sh_streq(tv, "host") {
+                target = TARGET_X64_COFF
+            }
+        } elif sh_streq(arg, "--emit-bin") {
+            emit_bin = true
+        } elif sh_streq(arg, "--no-safety") {
+            no_safety = true
+        } elif sh_streq(arg, "-O0") {
+            opt_level = 0
+        } elif sh_streq(arg, "-O1") {
+            opt_level = 1
+        } elif sh_streq(arg, "-O2") {
+            opt_level = 2
+        } elif sh_streq(arg, "-c") {
+            // Varsayilan zaten nesne dosyasi (.o / .obj)
+            target = target
+        } else {
+            input_path = arg
+        }
+        i += 1
+    }
+
+    if emit_bin {
+        if target == TARGET_ARM64_ELF64 { target = TARGET_ARM64_BIN }
+        else { target = TARGET_X64_BIN }
+    }
+
+    if input_path == null {
+        puts("Hata: Giris dosyasi belirtilmedi")
+        return 1
+    }
+
+    mut src_len: u64 = 0
+    if not sh_read_file(input_path, &g_src_buf[0], 262144, &src_len) {
+        puts("Hata: Dosya okunamadi")
+        return 1
+    }
+
+    mut res: ShCompileResult
+    if not sh_compile(&g_src_buf[0], src_len, &g_arena[0], 4194304, target, opt_level, no_safety, &g_out_buf[0], 262144, &g_code_scratch[0], 131072, &res) {
+        if res.err_msg != null { puts(res.err_msg) }
+        else { puts("Hata: Derleme basarisiz") }
+        return 1
+    }
+
+    if is_check {
+        puts("Kontrol basarili")
+        return 0
+    }
+
+    if not sh_write_file(output_path, &g_out_buf[0], res.out_len) {
+        puts("Hata: Cikti dosyasi yazilamadi")
+        return 1
+    }
     return 0
 }

@@ -1,4 +1,5 @@
-// Roca Self-Host Derleyici - IR Optimizasyon Motoru (src/opt.c karsiligi)
+// Roca Self-Host Derleyici - Tam IR Optimizasyon Motoru (src/opt.c karsiligi)
+// Sabit katlama, kopya/sabit yayilimi, cebirsel sadelestirme, guc azaltma, DCE
 // Saf Roca, Zero-Libc, Freestanding uyumlu
 import mem
 import ir
@@ -12,6 +13,13 @@ fn sh_opt_is_pow2(v: i64, out_shift: *i64) -> bool {
     while t > 1 { t = t >> 1; s += 1 }
     *out_shift = s
     return true
+}
+
+fn sh_opt_op_eq(a: *ShIROperand, b: *ShIROperand) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == OP_TEMP or a.kind == OP_LOCAL or a.kind == OP_LABEL { return a.id == b.id }
+    if a.kind == OP_IMM_INT { return a.imm_int == b.imm_int }
+    return false
 }
 
 fn sh_opt_fold_bin(op: i32, a: i64, b: i64, out: *i64) -> bool {
@@ -42,7 +50,57 @@ fn sh_opt_fold_bin(op: i32, a: i64, b: i64, out: *i64) -> bool {
     return false
 }
 
-fn sh_opt_func(f: *ShIRFunc, opt_level: i32) -> i64 {
+fn sh_opt_const_copy_prop(f: *ShIRFunc) -> i64 {
+    mut changed: i64 = 0
+    // Basit temel blok ici temp -> imm/copy tablosu (maks 512 temp)
+    mut has_const: [512]bool
+    mut const_val: [512]i64
+    mut i: u64 = 0
+    while i < 512 { has_const[i] = false; i += 1 }
+
+    i = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead { i += 1; continue }
+        let op = ins.op
+
+        if op == IR_LABEL or op == IR_CALL or op == IR_CALL_INDIRECT {
+            mut k: u64 = 0
+            while k < 512 { has_const[k] = false; k += 1 }
+            i += 1
+            continue
+        }
+
+        // src1 / src2 sabit yayilimi
+        if ins.src1.kind == OP_TEMP and ins.src1.id >= 0 and ins.src1.id < 512 {
+            if has_const[ins.src1.id] {
+                ins.src1.kind = OP_IMM_INT
+                ins.src1.imm_int = const_val[ins.src1.id]
+                changed += 1
+            }
+        }
+        if ins.src2.kind == OP_TEMP and ins.src2.id >= 0 and ins.src2.id < 512 {
+            if has_const[ins.src2.id] {
+                ins.src2.kind = OP_IMM_INT
+                ins.src2.imm_int = const_val[ins.src2.id]
+                changed += 1
+            }
+        }
+
+        if ins.dst.kind == OP_TEMP and ins.dst.id >= 0 and ins.dst.id < 512 {
+            if op == IR_MOV and ins.src1.kind == OP_IMM_INT {
+                has_const[ins.dst.id] = true
+                const_val[ins.dst.id] = ins.src1.imm_int
+            } else {
+                has_const[ins.dst.id] = false
+            }
+        }
+        i += 1
+    }
+    return changed
+}
+
+fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
     mut changed: i64 = 0
     mut i: u64 = 0
     while i < f.instr_count {
@@ -61,34 +119,138 @@ fn sh_opt_func(f: *ShIRFunc, opt_level: i32) -> i64 {
             }
         }
 
-        // Guc azaltma (Strength Reduction): x * 2^k -> x << k, x % 2 -> x & 1
-        if opt_level >= 1 and ins.op == IR_MUL and ins.src2.kind == OP_IMM_INT {
-            mut sh: i64 = 0
-            if ins.src2.imm_int == 0 {
+        // Tekli sabit katlama
+        if ins.op == IR_NEG and ins.src1.kind == OP_IMM_INT {
+            ins.op = IR_MOV
+            ins.src1.imm_int = -ins.src1.imm_int
+            changed += 1
+        }
+        if ins.op == IR_BITNOT and ins.src1.kind == OP_IMM_INT {
+            ins.op = IR_MOV
+            ins.src1.imm_int = ~ins.src1.imm_int
+            changed += 1
+        }
+
+        if opt_level >= 1 {
+            // x - x -> 0, x ^ x -> 0
+            if (ins.op == IR_SUB or ins.op == IR_XOR) and sh_opt_op_eq(&ins.src1, &ins.src2) {
                 ins.op = IR_MOV
                 ins.src1.kind = OP_IMM_INT
                 ins.src1.imm_int = 0
                 ins.src2.kind = OP_NONE
                 changed += 1
-            } elif ins.src2.imm_int == 1 {
+            }
+            // Guc azaltma & cebirsel sadelestirme
+            if ins.op == IR_MUL and ins.src2.kind == OP_IMM_INT {
+                mut sh: i64 = 0
+                if ins.src2.imm_int == 0 {
+                    ins.op = IR_MOV
+                    ins.src1.kind = OP_IMM_INT
+                    ins.src1.imm_int = 0
+                    ins.src2.kind = OP_NONE
+                    changed += 1
+                } elif ins.src2.imm_int == 1 {
+                    ins.op = IR_MOV
+                    ins.src2.kind = OP_NONE
+                    changed += 1
+                } elif sh_opt_is_pow2(ins.src2.imm_int, &sh) {
+                    ins.op = IR_SHL
+                    ins.src2.imm_int = sh
+                    changed += 1
+                }
+            }
+            if ins.op == IR_MOD and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 2 {
+                ins.op = IR_AND
+                ins.src2.imm_int = 1
+                changed += 1
+            }
+            if (ins.op == IR_ADD or ins.op == IR_SUB or ins.op == IR_OR or ins.op == IR_XOR or ins.op == IR_SHL or ins.op == IR_SHR) and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 0 {
                 ins.op = IR_MOV
                 ins.src2.kind = OP_NONE
                 changed += 1
-            } elif sh_opt_is_pow2(ins.src2.imm_int, &sh) {
-                ins.op = IR_SHL
-                ins.src2.imm_int = sh
+            }
+            if ins.op == IR_AND and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 0 {
+                ins.op = IR_MOV
+                ins.src1.kind = OP_IMM_INT
+                ins.src1.imm_int = 0
+                ins.src2.kind = OP_NONE
                 changed += 1
             }
         }
-        if opt_level >= 1 and ins.op == IR_MOD and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 2 {
-            ins.op = IR_AND
-            ins.src2.imm_int = 1
-            changed += 1
+        i += 1
+    }
+    return changed
+}
+
+fn sh_opt_dce(f: *ShIRFunc) -> i64 {
+    mut changed: i64 = 0
+    // 1. Erisilemeyen kod temizligi (JMP/RET sonrasi LABEL oncesi)
+    mut unreachable: bool = false
+    mut i: u64 = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.op == IR_LABEL {
+            unreachable = false
+            i += 1
+            continue
         }
-        if opt_level >= 1 and (ins.op == IR_ADD or ins.op == IR_SUB) and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 0 {
-            ins.op = IR_MOV
-            ins.src2.kind = OP_NONE
+        if ins.dead { i += 1; continue }
+        if unreachable {
+            ins.dead = true
             changed += 1
+            i += 1
+            continue
+        }
+        if ins.op == IR_JMP or ins.op == IR_RET {
+            unreachable = true
+        }
+        i += 1
+    }
+
+    // 2. Kullanilmayan OP_TEMP tanimlarini temizle
+    mut uses: [512]i32
+    i = 0
+    while i < 512 { uses[i] = 0; i += 1 }
+    i = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead { i += 1; continue }
+        if ins.src1.kind == OP_TEMP and ins.src1.id >= 0 and ins.src1.id < 512 {
+            uses[ins.src1.id] += 1
+        }
+        if ins.src2.kind == OP_TEMP and ins.src2.id >= 0 and ins.src2.id < 512 {
+            uses[ins.src2.id] += 1
+        }
+        if ins.op == IR_STORE and ins.dst.kind == OP_TEMP and ins.dst.id >= 0 and ins.dst.id < 512 {
+            uses[ins.dst.id] += 1
+        }
+        if ins.args != null {
+            mut k: u64 = 0
+            while k < ins.arg_count {
+                let ap = (ins.args as u64 + k * sizeof(ShIROperand)) as *ShIROperand
+                if ap.kind == OP_TEMP and ap.id >= 0 and ap.id < 512 {
+                    uses[ap.id] += 1
+                }
+                k += 1
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < f.instr_count {
+        let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
+        if ins.dead or ins.is_volatile { i += 1; continue }
+        let op = ins.op
+        if op == IR_CALL or op == IR_CALL_INDIRECT or op == IR_ASM or op == IR_STORE or op == IR_LABEL or op == IR_JMP or op == IR_JZ or op == IR_JNZ or op == IR_RET {
+            i += 1
+            continue
+        }
+        if ins.dst.kind == OP_TEMP and ins.dst.id >= 0 and ins.dst.id < 512 {
+            if uses[ins.dst.id] == 0 {
+                ins.dead = true
+                changed += 1
+            }
         }
         i += 1
     }
@@ -102,8 +264,12 @@ pub fn sh_opt_module(mod_p: *ShIRModule, opt_level: i32) -> i64 {
     while fi < mod_p.func_count {
         let f = (mod_p.funcs as u64 + fi * sizeof(ShIRFunc)) as *ShIRFunc
         mut pass: i32 = 0
-        while pass < 3 {
-            let c = sh_opt_func(f, opt_level)
+        while pass < 4 {
+            mut c = sh_opt_fold_and_reduce(f, opt_level)
+            if opt_level >= 2 {
+                c += sh_opt_const_copy_prop(f)
+                c += sh_opt_dce(f)
+            }
             total += c
             if c == 0 { break }
             pass += 1
