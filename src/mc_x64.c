@@ -4287,11 +4287,42 @@ bool mc_compile_ir(const IRModule *mod, const CompilerOptions *opts, McObject *o
                     mc_emit_epilogue(b, &fl);
                     break;
 
-                case IR_ASM:
-                    if (!mc_emit_inline_asm(b, in->asm_text)) {
+                case IR_ASM: {
+                    /* Inline asm operand baglama: args[0..3] -> rax, rcx, rdx, r8
+                     * ve %0..%3 yer tutuculari */
+                    static const X64Reg asm_regs[4] = { X64_RAX, X64_RCX, X64_RDX, X64_R8 };
+                    static const char *asm_reg_names[4] = { "rax", "rcx", "rdx", "r8" };
+                    size_t ac = in->arg_count < 4 ? in->arg_count : 4;
+                    for (size_t k = 0; k < ac; k++) {
+                        mc_emit_load_op(obj, &in->args[k], asm_regs[k], f, &fl, &pool);
+                    }
+                    if (ac > 0 && in->asm_text && strchr(in->asm_text, '%')) {
+                        size_t slen = strlen(in->asm_text);
+                        char *exp = (char *)malloc(slen * 4 + 16);
+                        if (!exp) { ok = false; break; }
+                        size_t op = 0;
+                        for (size_t i = 0; i < slen; i++) {
+                            if (in->asm_text[i] == '%' && i + 1 < slen &&
+                                in->asm_text[i + 1] >= '0' && in->asm_text[i + 1] <= '3') {
+                                int idx = in->asm_text[++i] - '0';
+                                const char *rn = asm_reg_names[idx];
+                                size_t rl = strlen(rn);
+                                memcpy(exp + op, rn, rl);
+                                op += rl;
+                            } else {
+                                exp[op++] = in->asm_text[i];
+                            }
+                        }
+                        exp[op] = '\0';
+                        if (!mc_emit_inline_asm(b, exp)) {
+                            ok = false;
+                        }
+                        free(exp);
+                    } else if (!mc_emit_inline_asm(b, in->asm_text)) {
                         ok = false;
                     }
                     break;
+                }
             }
         }
 
