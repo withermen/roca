@@ -319,5 +319,6 @@ python .\tests\security_audit_1000.py
 ---
 
 ## Lisans ve Notlar
-* Roca dili geliştirme aşamasındadır (`v0.1.0`).
+* Bu proje **Apache License 2.0** ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın (`Copyright 2026 Bekir Kerem Örki`).
+* Roca dili aktif geliştirme aşamasındadır (`v0.2.2`).
 * GitHub'da `.rca` dosyalarının **Roca** olarak görünmesi için deponun `.gitattributes` dosyasında Linguist kuralları kullanılabilir (GitHub resmi dil listesine eklendikçe otomatik algılanır).
