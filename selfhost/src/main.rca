@@ -544,6 +544,7 @@ fn sh_apply_pkg_policy(input_path: *u8, opts: *ShCompileOptions) -> bool {
     return true
 }
 
+mut g_exe_dir: [512]u8
 mut g_loaded_names: [256][256]u8
 mut g_loaded_count: u64
 
@@ -604,6 +605,18 @@ fn sh_resolve_and_load_mod(dir: *u8, mod_name: *u8, mod_len: u64, out: *ShBuf, d
         if sh_try_load_candidate(&mpath[0], out, depth) { return true }
     }
     if sh_build_lib_path("../../libs/", mod_name, mod_len, &mpath[0], 512) {
+        if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+    }
+    // 5. Installed stdlib next to compiler binary (<exe_dir>/../std/...) and Linux system path (/usr/share/roca/std/...)
+    if g_exe_dir[0] != 0 {
+        mut exep: [512]u8
+        if sh_join_file_path(&g_exe_dir[0], "..", &exep[0], 512) {
+            if sh_join_file_path(&exep[0], &rel[0], &mpath[0], 512) {
+                if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+            }
+        }
+    }
+    if sh_join_file_path("/usr/share/roca", &rel[0], &mpath[0], 512) {
         if sh_try_load_candidate(&mpath[0], out, depth) { return true }
     }
     return false
@@ -819,6 +832,11 @@ fn sh_cmd_hash(path: *u8) -> i64 {
 }
 
 fn main(argc: i32, argv: **u8) -> i64 {
+    g_exe_dir[0] = 0
+    if argc >= 1 and argv != null {
+        let a0 = *(argv as **u8)
+        if a0 != null { sh_extract_dir(a0, &g_exe_dir[0], 512) }
+    }
     if argc <= 1 {
         return sh_self_test()
     }
@@ -829,7 +847,7 @@ fn main(argc: i32, argv: **u8) -> i64 {
         return 0
     }
     if sh_streq(cmd, "--version") {
-        puts("roca-selfhost 0.2.0")
+        puts("roca-selfhost 0.2.2")
         return 0
     }
     if sh_streq(cmd, "hash") {

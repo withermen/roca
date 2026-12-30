@@ -94,10 +94,12 @@ static void enable_dark_titlebar(HWND hwnd) {
     FreeLibrary(hDwm);
 }
 
+#ifndef ROCA_EMBED_PAYLOAD
 static BOOL file_exists(const char *path) {
     DWORD attr = GetFileAttributesA(path);
     return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
+#endif
 
 static BOOL dir_exists(const char *path) {
     DWORD attr = GetFileAttributesA(path);
@@ -144,6 +146,7 @@ static BOOL ensure_dir_recursive(const char *path) {
     return TRUE;
 }
 
+#ifndef ROCA_EMBED_PAYLOAD
 static BOOL copy_dir_recursive(const char *srcDir, const char *dstDir) {
     if (!ensure_dir_recursive(dstDir)) {
         return FALSE;
@@ -264,6 +267,7 @@ static BOOL find_std_dir(char *outPath, size_t outSize) {
     }
     return FALSE;
 }
+#endif
 
 static BOOL join_path(char *dst, size_t dstSize, const char *base, const char *sub) {
     size_t bLen = strlen(base);
@@ -443,27 +447,54 @@ static void update_ui_status(const char *text, int progress) {
     }
 }
 
+#ifdef ROCA_EMBED_PAYLOAD
+#include "win_payload.h"
+
+static BOOL write_blob_to_file(const char *path, const unsigned char *data, size_t len) {
+    char parent[MAX_PATH];
+    size_t plen = strlen(path);
+    if (plen < sizeof(parent)) {
+        memcpy(parent, path, plen + 1);
+        for (size_t i = plen; i > 0; i--) {
+            if (parent[i - 1] == '\\' || parent[i - 1] == '/') {
+                parent[i - 1] = '\0';
+                ensure_dir_recursive(parent);
+                break;
+            }
+        }
+    }
+    HANDLE hFile = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+    size_t writtenTotal = 0;
+    while (writtenTotal < len) {
+        DWORD chunk = (len - writtenTotal > 65536) ? 65536 : (DWORD)(len - writtenTotal);
+        DWORD written = 0;
+        if (!WriteFile(hFile, data + writtenTotal, chunk, &written, NULL) || written == 0) {
+            CloseHandle(hFile);
+            return FALSE;
+        }
+        writtenTotal += written;
+    }
+    CloseHandle(hFile);
+    return TRUE;
+}
+#endif
+
 static BOOL perform_installation(void) {
     char binDir[MAX_PATH];
     char stdDstDir[MAX_PATH];
     char stdCoreDir[MAX_PATH];
-    char srcExe[MAX_PATH];
     char dstExe[MAX_PATH];
+#ifndef ROCA_EMBED_PAYLOAD
+    char srcExe[MAX_PATH];
     char srcStd[MAX_PATH];
+#endif
 
     g_app.state = STATE_INSTALLING;
     if (g_app.hBtnInstall) {
         EnableWindow(g_app.hBtnInstall, FALSE);
-    }
-
-    update_ui_status("Kaynak dosyalar araniyor...", 15);
-    if (!find_roca_exe(srcExe, sizeof(srcExe))) {
-        g_app.state = STATE_FAILED;
-        update_ui_status("Hata: roca.exe bulunamadi (yaninda veya build\\ altinda olmali).", 0);
-        if (g_app.hBtnInstall) {
-            EnableWindow(g_app.hBtnInstall, TRUE);
-        }
-        return FALSE;
     }
 
     if (!join_path(binDir, sizeof(binDir), g_app.installDir, "bin") ||
@@ -471,50 +502,83 @@ static BOOL perform_installation(void) {
         !join_path(stdCoreDir, sizeof(stdCoreDir), g_app.installDir, "std\\core") ||
         !join_path(dstExe, sizeof(dstExe), binDir, "roca.exe")) {
         g_app.state = STATE_FAILED;
-        update_ui_status("Hata: Kurulum yolu cok uzun.", 0);
+        update_ui_status("Error: Installation path is too long.", 0);
         if (g_app.hBtnInstall) {
             EnableWindow(g_app.hBtnInstall, TRUE);
         }
         return FALSE;
     }
 
-    update_ui_status("Hedef klasorler olusturuluyor...", 35);
+#ifndef ROCA_EMBED_PAYLOAD
+    update_ui_status("Locating compiler files...", 15);
+    if (!find_roca_exe(srcExe, sizeof(srcExe))) {
+        g_app.state = STATE_FAILED;
+        update_ui_status("Error: roca.exe not found (must be next to setup or under build\\).", 0);
+        if (g_app.hBtnInstall) {
+            EnableWindow(g_app.hBtnInstall, TRUE);
+        }
+        return FALSE;
+    }
+#else
+    update_ui_status("Preparing embedded Roca v0.2.2 payload...", 15);
+#endif
+
+    update_ui_status("Creating installation directories...", 35);
     if (!ensure_dir_recursive(binDir) || !ensure_dir_recursive(stdCoreDir)) {
         g_app.state = STATE_FAILED;
-        update_ui_status("Hata: Kurulum klasorleri olusturulamadi.", 0);
+        update_ui_status("Error: Failed to create installation directories.", 0);
         if (g_app.hBtnInstall) {
             EnableWindow(g_app.hBtnInstall, TRUE);
         }
         return FALSE;
     }
 
-    update_ui_status("roca.exe kopyalaniyor...", 55);
+    update_ui_status("Installing roca.exe (v0.2.2)...", 55);
+#ifdef ROCA_EMBED_PAYLOAD
+    if (!write_blob_to_file(dstExe, ROCA_EXE_BYTES, ROCA_EXE_LEN)) {
+#else
     if (!CopyFileA(srcExe, dstExe, FALSE)) {
+#endif
         g_app.state = STATE_FAILED;
-        update_ui_status("Hata: roca.exe kopyalanamadi.", 0);
+        update_ui_status("Error: Failed to write roca.exe.", 0);
         if (g_app.hBtnInstall) {
             EnableWindow(g_app.hBtnInstall, TRUE);
         }
         return FALSE;
     }
 
-    update_ui_status("Standart kutuphane (std\\) kopyalaniyor...", 75);
-    if (find_std_dir(srcStd, sizeof(srcStd))) {
-        if (!copy_dir_recursive(srcStd, stdDstDir)) {
+    update_ui_status("Installing standard library (std\\)...", 75);
+#ifdef ROCA_EMBED_PAYLOAD
+    for (size_t i = 0; i < ROCA_STD_FILE_COUNT; i++) {
+        char dstFile[MAX_PATH];
+        if (!join_path(dstFile, sizeof(dstFile), g_app.installDir, ROCA_STD_FILES[i].rel_path) ||
+            !write_blob_to_file(dstFile, ROCA_STD_FILES[i].data, ROCA_STD_FILES[i].len)) {
             g_app.state = STATE_FAILED;
-            update_ui_status("Hata: std\\ dosyalari kopyalanamadi.", 0);
+            update_ui_status("Error: Failed to write std\\ files.", 0);
             if (g_app.hBtnInstall) {
                 EnableWindow(g_app.hBtnInstall, TRUE);
             }
             return FALSE;
         }
     }
+#else
+    if (find_std_dir(srcStd, sizeof(srcStd))) {
+        if (!copy_dir_recursive(srcStd, stdDstDir)) {
+            g_app.state = STATE_FAILED;
+            update_ui_status("Error: Failed to copy std\\ files.", 0);
+            if (g_app.hBtnInstall) {
+                EnableWindow(g_app.hBtnInstall, TRUE);
+            }
+            return FALSE;
+        }
+    }
+#endif
 
-    update_ui_status("Kullanici PATH ortam degiskeni guncelleniyor...", 90);
+    update_ui_status("Updating user PATH environment variable...", 90);
     BOOL alreadyInPath = FALSE;
     if (!add_to_user_path(binDir, &alreadyInPath)) {
         g_app.state = STATE_FAILED;
-        update_ui_status("Hata: HKCU\\Environment Path guncellenemedi.", 0);
+        update_ui_status("Error: Failed to update HKCU\\Environment Path.", 0);
         if (g_app.hBtnInstall) {
             EnableWindow(g_app.hBtnInstall, TRUE);
         }
@@ -523,13 +587,13 @@ static BOOL perform_installation(void) {
 
     g_app.state = STATE_DONE;
     if (alreadyInPath) {
-        update_ui_status("Kurulum tamamlandi! PATH zaten tanimliydi.", 100);
+        update_ui_status("Installation complete! PATH was already configured.", 100);
     } else {
-        update_ui_status("Kurulum tamamlandi! Yeni terminalde 'roca' kullanilabilir.", 100);
+        update_ui_status("Installation complete! Open a new terminal and run 'roca'.", 100);
     }
 
     if (g_app.hBtnInstall) {
-        SetWindowTextA(g_app.hBtnInstall, "Kapat");
+        SetWindowTextA(g_app.hBtnInstall, "Close");
         EnableWindow(g_app.hBtnInstall, TRUE);
         InvalidateRect(g_app.hBtnInstall, NULL, TRUE);
     }
@@ -608,19 +672,19 @@ static void paint_window(HWND hwnd) {
     HGDIOBJ oldFont = SelectObject(memDC, g_app.hFontTitle);
     SetTextColor(memDC, CLR_TEXT);
     RECT rcTitle = { card.left + 36, card.top + 16, card.right - 20, card.top + 42 };
-    DrawTextA(memDC, "Roca Derleyici Kurulumu", -1, &rcTitle, DT_LEFT | DT_SINGLELINE);
+    DrawTextA(memDC, "Roca Compiler Setup (v0.2.2)", -1, &rcTitle, DT_LEFT | DT_SINGLELINE);
 
     /* Subtitle */
     SelectObject(memDC, g_app.hFontSub);
     SetTextColor(memDC, CLR_TEXT_MUTED);
     RECT rcSub = { card.left + 36, card.top + 42, card.right - 20, card.top + 62 };
-    DrawTextA(memDC, "x86_64 Sistem Programlama Derleyicisi", -1, &rcSub, DT_LEFT | DT_SINGLELINE);
+    DrawTextA(memDC, "x86_64 & ARM64 Systems Programming Compiler (Apache-2.0)", -1, &rcSub, DT_LEFT | DT_SINGLELINE);
 
     /* Install path label */
     SelectObject(memDC, g_app.hFontBody);
     SetTextColor(memDC, CLR_TEXT_MUTED);
     RECT rcPathLbl = { card.left + 20, card.top + 82, card.right - 20, card.top + 102 };
-    DrawTextA(memDC, "Kurulum Dizini", -1, &rcPathLbl, DT_LEFT | DT_SINGLELINE);
+    DrawTextA(memDC, "Install Directory", -1, &rcPathLbl, DT_LEFT | DT_SINGLELINE);
 
     /* Install path box */
     RECT pathBox = { card.left + 20, card.top + 106, card.right - 20, card.top + 142 };
@@ -636,7 +700,7 @@ static void paint_window(HWND hwnd) {
     SelectObject(memDC, g_app.hFontSub);
     SetTextColor(memDC, CLR_TEXT_MUTED);
     RECT rcInfo = { card.left + 20, card.top + 152, card.right - 20, card.top + 172 };
-    DrawTextA(memDC, "bin\\ ve std\\core\\ olusturulur, kullanici PATH degiskenine eklenir.",
+    DrawTextA(memDC, "Installs bin\\roca.exe + std\\ and adds bin\\ to your user PATH.",
               -1, &rcInfo, DT_LEFT | DT_SINGLELINE);
 
     /* Progress bar track */
@@ -698,7 +762,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DEFAULT_PITCH | FF_SWISS, "Segoe UI");
 
         g_app.hBtnInstall = CreateWindowExA(
-            0, "BUTTON", "Kur",
+            0, "BUTTON", "Install",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             WIN_WIDTH - 24 - 20 - 120,
             WIN_HEIGHT - 24 - 20 - 38,
@@ -757,7 +821,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     memset(&g_app, 0, sizeof(g_app));
     resolve_default_install_dir(g_app.installDir, sizeof(g_app.installDir));
-    snprintf(g_app.statusText, sizeof(g_app.statusText), "Kuruluma hazir.");
+    snprintf(g_app.statusText, sizeof(g_app.statusText), "Ready to install.");
 
     if (lpCmdLine && strstr(lpCmdLine, "--silent") != NULL) {
         return perform_installation() ? 0 : 1;
@@ -791,7 +855,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     int posY = (screenH - winH) / 2;
 
     g_app.hwnd = CreateWindowExA(
-        0, clsName, "Roca Kurulumu",
+        0, clsName, "Roca Compiler Setup",
         style,
         posX, posY, winW, winH,
         NULL, NULL, hInstance, NULL

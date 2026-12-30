@@ -1210,7 +1210,34 @@ fn sh_x64_emit_func(ctx: *ShX64Ctx, f: *ShIRFunc) {
     sh_x64_mov_rr(&ctx.text, X64_RBP, X64_RSP)
     let frame = sh_x64_compute_frame(ctx, f)
     ctx.stack_size = frame
-    sh_x64_sub_ri32(&ctx.text, X64_RSP, frame)
+    if ctx.is_win64 and frame >= 4096 {
+        // Win64 4KB guard-page stack probe (avoids STATUS_STACK_OVERFLOW without external __chkstk)
+        // mov r11d, frame
+        sh_buf_push_u8(&ctx.text, 0x41); sh_buf_push_u8(&ctx.text, 0xBB)
+        sh_buf_push_u32(&ctx.text, frame as u32)
+        // .probe_loop: cmp r11, 4096
+        sh_buf_push_u8(&ctx.text, 0x49); sh_buf_push_u8(&ctx.text, 0x81); sh_buf_push_u8(&ctx.text, 0xFB)
+        sh_buf_push_u32(&ctx.text, 4096)
+        // jbe .probe_done (+21 bytes)
+        sh_buf_push_u8(&ctx.text, 0x76); sh_buf_push_u8(&ctx.text, 0x15)
+        // sub rsp, 4096
+        sh_buf_push_u8(&ctx.text, 0x48); sh_buf_push_u8(&ctx.text, 0x81); sh_buf_push_u8(&ctx.text, 0xEC)
+        sh_buf_push_u32(&ctx.text, 4096)
+        // or qword ptr [rsp], 0
+        sh_buf_push_u8(&ctx.text, 0x48); sh_buf_push_u8(&ctx.text, 0x83); sh_buf_push_u8(&ctx.text, 0x0C)
+        sh_buf_push_u8(&ctx.text, 0x24); sh_buf_push_u8(&ctx.text, 0x00)
+        // sub r11, 4096
+        sh_buf_push_u8(&ctx.text, 0x49); sh_buf_push_u8(&ctx.text, 0x81); sh_buf_push_u8(&ctx.text, 0xEB)
+        sh_buf_push_u32(&ctx.text, 4096)
+        // jmp .probe_loop (-30 bytes = 0xE2)
+        sh_buf_push_u8(&ctx.text, 0xEB); sh_buf_push_u8(&ctx.text, 0xE2)
+        // .probe_done: sub rsp, r11; or qword ptr [rsp], 0
+        sh_buf_push_u8(&ctx.text, 0x4C); sh_buf_push_u8(&ctx.text, 0x29); sh_buf_push_u8(&ctx.text, 0xDC)
+        sh_buf_push_u8(&ctx.text, 0x48); sh_buf_push_u8(&ctx.text, 0x83); sh_buf_push_u8(&ctx.text, 0x0C)
+        sh_buf_push_u8(&ctx.text, 0x24); sh_buf_push_u8(&ctx.text, 0x00)
+    } else {
+        sh_x64_sub_ri32(&ctx.text, X64_RSP, frame)
+    }
 
     if ctx.cur_fn_canary {
         // mov r10, fs:0x28; mov [rbp - 8], r10; xor r10d, r10d

@@ -1,22 +1,30 @@
-# Maintainer: Roca Developers
+# Maintainer: Bekir Kerem Orki <167612124+withermen@users.noreply.github.com>
 pkgname=roca
-pkgver=0.1.0
+pkgver=0.2.2
 pkgrel=1
-pkgdesc="Roca system programming language compiler (direct x86_64 & AArch64 machine code)"
-arch=('x86_64' 'aarch64')
-license=('MIT')
-depends=('glibc')
+pkgdesc="Roca systems programming language compiler (direct x86_64 & AArch64 machine code)"
+arch=('x86_64')
+url="https://github.com/withermen/roca"
+license=('Apache-2.0')
+depends=('glibc' 'gcc')
 makedepends=('gcc' 'make')
 source=()
 
 build() {
     cd "$startdir/../.."
     make CC=gcc
+    ./build/roca build selfhost/src/main.rca --target linux-x64 -O2 -c -o build/roca_v02_s1.o
+    gcc -no-pie build/roca_v02_s1.o -o build/roca_v02_stage1
+    ./build/roca_v02_stage1 build selfhost/src/main.rca --legacy-unsafe --target linux-x64 -O2 -o build/roca_v02_s2.o
+    gcc -no-pie build/roca_v02_s2.o -o build/roca_v02_stage2
+    ./build/roca_v02_stage2 build selfhost/src/main.rca --legacy-unsafe --target linux-x64 -O2 -o build/roca_v02_s3.o
+    gcc -no-pie build/roca_v02_s3.o -o build/roca_v02_stage3
 }
 
 package() {
     cd "$startdir/../.."
-    install -Dm755 build/roca "$pkgdir/usr/bin/roca"
+    install -Dm755 build/roca_v02_stage3 "$pkgdir/usr/bin/roca"
     install -dm755 "$pkgdir/usr/share/roca/std"
     cp -r std/* "$pkgdir/usr/share/roca/std/"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
