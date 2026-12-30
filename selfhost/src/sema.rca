@@ -401,6 +401,9 @@ pub fn sh_sema_eval_const_int(ctx: *ShSemaContext, e: *ShExpr, out_val: *i64) ->
         }
         return false
     }
+    if e.kind == EXPR_CAST {
+        return sh_sema_eval_const_int(ctx, e.left, out_val)
+    }
     if e.kind == EXPR_UNARY {
         mut v: i64 = 0
         if not sh_sema_eval_const_int(ctx, e.left, &v) { return false }
@@ -590,9 +593,48 @@ fn sh_sema_is_builtin_fn(ctx: *ShSemaContext, name: *u8, out_ret: **ShSemaType) 
     if sh_streq(name, "rdfsbase") or sh_streq(name, "irq_save") or sh_streq(name, "rdmsr") or sh_streq(name, "xgetbv") { *out_ret = ctx.t_u64; return true }
     if sh_streq(name, "wrfsbase") or sh_streq(name, "irq_restore") or sh_streq(name, "wrmsr") or sh_streq(name, "xsetbv") { *out_ret = ctx.t_void; return true }
     if sh_streq(name, "cpuid_eax") or sh_streq(name, "cpuid_ebx") or sh_streq(name, "cpuid_ecx") or sh_streq(name, "cpuid_edx") { *out_ret = ctx.t_u32; return true }
-    if sh_streq(name, "atomic_load_u32") or sh_streq(name, "atomic_add_u32") or sh_streq(name, "atomic_sub_u32") or sh_streq(name, "atomic_cas_u32") { *out_ret = ctx.t_u32; return true }
-    if sh_streq(name, "atomic_load_u64") or sh_streq(name, "atomic_add_u64") or sh_streq(name, "atomic_sub_u64") or sh_streq(name, "atomic_cas_u64") { *out_ret = ctx.t_u64; return true }
+    if sh_streq(name, "atomic_load_u32") or sh_streq(name, "atomic_add_u32") or sh_streq(name, "atomic_sub_u32") { *out_ret = ctx.t_u32; return true }
+    if sh_streq(name, "atomic_load_u64") or sh_streq(name, "atomic_add_u64") or sh_streq(name, "atomic_sub_u64") { *out_ret = ctx.t_u64; return true }
+    if sh_streq(name, "atomic_cas_u32") or sh_streq(name, "atomic_cas_u64") { *out_ret = ctx.t_bool; return true }
     if sh_streq(name, "atomic_store_u32") or sh_streq(name, "atomic_store_u64") { *out_ret = ctx.t_void; return true }
+    return false
+}
+
+fn sh_sema_types_compat(dst: *ShSemaType, src: *ShSemaType) -> bool {
+    if dst == null or src == null { return true }
+    let dk = dst.kind
+    let sk = src.kind
+    if dk == STYPE_VOID or sk == STYPE_VOID { return dk == sk }
+    if dk == sk {
+        if dk == STYPE_STRUCT { return dst.struct_info == src.struct_info }
+        if dk == STYPE_ENUM { return dst.enum_info == src.enum_info }
+        if dk == STYPE_ARRAY {
+            if dst.array_len != 0 and src.array_len != 0 and dst.array_len != src.array_len { return false }
+            return sh_sema_types_compat(dst.elem, src.elem)
+        }
+        if dk == STYPE_PTR or dk == STYPE_REF or dk == STYPE_OPT {
+            if dst.elem == null or src.elem == null { return true }
+            if dst.elem.kind == STYPE_VOID or src.elem.kind == STYPE_VOID { return true }
+            return sh_sema_types_compat(dst.elem, src.elem)
+        }
+        return true
+    }
+    // Tamsayi <-> tamsayi ve untyped_int uyumlulugu
+    if sh_sema_is_int(dst) and sh_sema_is_int(src) { return true }
+    // Ondalikli <-> ondalikli veya untyped_int -> float uyumlulugu
+    if sh_sema_is_float(dst) and (sh_sema_is_float(src) or sk == STYPE_UNTYPED_INT) { return true }
+    // Pointer <-> referans (&T / &mut T / ?T) uyumlulugu (null kontrolu R0203 ile ayri yapilir)
+    let d_ptr = (dk == STYPE_PTR or dk == STYPE_REF or dk == STYPE_OPT)
+    let s_ptr = (sk == STYPE_PTR or sk == STYPE_REF or sk == STYPE_OPT)
+    if d_ptr and s_ptr {
+        if dst.elem == null or src.elem == null { return true }
+        if dst.elem.kind == STYPE_VOID or src.elem.kind == STYPE_VOID { return true }
+        return sh_sema_types_compat(dst.elem, src.elem)
+    }
+    // null -> fn pointer
+    if dk == STYPE_FN and sk == STYPE_PTR and src.elem != null and src.elem.kind == STYPE_VOID {
+        return true
+    }
     return false
 }
 
@@ -678,6 +720,9 @@ fn sh_sema_check_expr(ctx: *ShSemaContext, e: *ShExpr) -> *ShSemaType {
             res = ret_t
         } else {
             let ct = sh_sema_check_expr(ctx, e.left)
+            if ct.kind == STYPE_FN and e.arg_count != ct.param_count {
+                sh_sema_error(ctx, e.line, "[R0214] Fonksiyon cagrisinda arguman sayisi uyusmuyor")
+            }
             mut i: u64 = 0
             while i < e.arg_count {
                 let arg = *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
@@ -687,6 +732,8 @@ fn sh_sema_check_expr(ctx: *ShSemaContext, e: *ShExpr) -> *ShSemaType {
                     if pt != null {
                         if pt.kind == STYPE_REF and arg.kind == EXPR_NULL {
                             sh_sema_error(ctx, arg.line, "[R0203] Null-olmayan referans (&T) parametresine 'null' gecilemez")
+                        } elif not sh_sema_types_compat(pt, at) {
+                            sh_sema_error(ctx, arg.line, "[R0213] Fonksiyon arguman tipi parametre tipiyle uyusmuyor")
                         }
                         if sh_sema_type_is_secret(at) and not sh_sema_type_is_secret(pt) {
                             sh_sema_error(ctx, arg.line, "[R0204] 'secret' deger gizli olmayan parametreye ortulu olarak gecilemez")
@@ -849,6 +896,9 @@ fn sh_sema_check_stmt(ctx: *ShSemaContext, s: *ShStmt) {
                 if sh_sema_type_is_secret(it) and not sh_sema_type_is_secret(vtype) {
                     sh_sema_error(ctx, s.line, "[R0204] 'secret' deger gizli olmayan degiskene atanamaz")
                 }
+                if not sh_sema_types_compat(vtype, it) {
+                    sh_sema_error(ctx, s.line, "[R0213] Degisken tipi ilk deger tipiyle uyusmuyor")
+                }
             }
             if vtype == null {
                 if it.kind == STYPE_UNTYPED_INT { vtype = ctx.t_i64 }
@@ -882,6 +932,9 @@ fn sh_sema_check_stmt(ctx: *ShSemaContext, s: *ShStmt) {
         }
         if sh_sema_type_is_secret(rt) and not sh_sema_type_is_secret(lt) {
             sh_sema_error(ctx, s.line, "[R0204] 'secret' deger gizli olmayan hedefe atanamaz")
+        }
+        if lt != null and rt != null and not sh_sema_types_compat(lt, rt) {
+            sh_sema_error(ctx, s.line, "[R0213] Atama hedefi ve kaynak tipi uyusmuyor")
         }
     } elif k == STMT_IF {
         sh_sema_check_expr(ctx, s.expr1)
@@ -984,6 +1037,13 @@ fn sh_sema_check_stmt(ctx: *ShSemaContext, s: *ShStmt) {
                 if sh_sema_type_is_secret(rt) and not sh_sema_type_is_secret(ctx.current_ret_type) {
                     sh_sema_error(ctx, s.line, "[R0204] 'secret' deger gizli olmayan donus tipiyle dondurulemez")
                 }
+                if not sh_sema_types_compat(ctx.current_ret_type, rt) {
+                    sh_sema_error(ctx, s.line, "[R0213] Fonksiyon donus tipi uyusmuyor")
+                }
+            }
+        } else {
+            if ctx.current_ret_type != null and ctx.current_ret_type.kind != STYPE_VOID {
+                sh_sema_error(ctx, s.line, "[R0213] Donus degeri eksik")
             }
         }
     } elif k == STMT_BREAK or k == STMT_CONTINUE {

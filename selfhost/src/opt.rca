@@ -23,31 +23,64 @@ fn sh_opt_op_eq(a: *ShIROperand, b: *ShIROperand) -> bool {
     return false
 }
 
-fn sh_opt_fold_bin(op: i32, a: i64, b: i64, out: *i64) -> bool {
+fn sh_opt_is_unsigned(ty: i32) -> bool {
+    return ty == IR_U8 or ty == IR_U16 or ty == IR_U32 or ty == IR_U64 or ty == IR_PTR or ty == IR_BOOL
+}
+
+fn sh_opt_fold_bin(op: i32, ty: i32, cmp_unsigned: bool, a: i64, b: i64, out: *i64) -> bool {
+    let is_u = sh_opt_is_unsigned(ty)
     if op == IR_ADD { *out = a + b; return true }
     if op == IR_SUB { *out = a - b; return true }
     if op == IR_MUL { *out = a * b; return true }
     if op == IR_DIV {
         if b == 0 { return false }
+        if is_u {
+            *out = ((a as u64) / (b as u64)) as i64
+            return true
+        }
+        if a == (0x8000000000000000 as i64) and b == -1 { return false }
         *out = a / b
         return true
     }
     if op == IR_MOD {
         if b == 0 { return false }
+        if is_u {
+            *out = ((a as u64) % (b as u64)) as i64
+            return true
+        }
+        if a == (0x8000000000000000 as i64) and b == -1 { return false }
         *out = a % b
         return true
     }
     if op == IR_AND { *out = a & b; return true }
     if op == IR_OR { *out = a | b; return true }
     if op == IR_XOR { *out = a ^ b; return true }
-    if op == IR_SHL { *out = a << b; return true }
-    if op == IR_SHR { *out = a >> b; return true }
+    if op == IR_SHL {
+        if b < 0 or b >= 64 { return false }
+        *out = a << b
+        return true
+    }
+    if op == IR_SHR {
+        if b < 0 or b >= 64 { return false }
+        if is_u { *out = ((a as u64) >> (b as u64)) as i64 }
+        else { *out = a >> b }
+        return true
+    }
     if op == IR_CMP_EQ { if a == b { *out = 1 } else { *out = 0 }; return true }
     if op == IR_CMP_NE { if a != b { *out = 1 } else { *out = 0 }; return true }
-    if op == IR_CMP_LT { if a < b { *out = 1 } else { *out = 0 }; return true }
-    if op == IR_CMP_LE { if a <= b { *out = 1 } else { *out = 0 }; return true }
-    if op == IR_CMP_GT { if a > b { *out = 1 } else { *out = 0 }; return true }
-    if op == IR_CMP_GE { if a >= b { *out = 1 } else { *out = 0 }; return true }
+    if cmp_unsigned {
+        let ua = a as u64
+        let ub = b as u64
+        if op == IR_CMP_LT { if ua < ub { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_LE { if ua <= ub { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_GT { if ua > ub { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_GE { if ua >= ub { *out = 1 } else { *out = 0 }; return true }
+    } else {
+        if op == IR_CMP_LT { if a < b { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_LE { if a <= b { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_GT { if a > b { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_GE { if a >= b { *out = 1 } else { *out = 0 }; return true }
+    }
     return false
 }
 
@@ -202,6 +235,7 @@ fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
                 slot.op = ci.op
                 slot.ty = ci.ty
                 slot.line = ci.line
+                slot.is_volatile = ci.is_volatile
                 sh_opt_clone_op(&ci.dst, &slot.dst, temp_off, lbl_off, loc_off)
                 sh_opt_clone_op(&ci.src1, &slot.src1, temp_off, lbl_off, loc_off)
                 sh_opt_clone_op(&ci.src2, &slot.src2, temp_off, lbl_off, loc_off)
@@ -219,7 +253,7 @@ fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
 
 // 2. Tail-Call Optimization (oz-yinelemeli son cagriyi JMP'ye cevir)
 fn sh_opt_tco(f: *ShIRFunc) -> i64 {
-    if f == null or f.is_extern or f.instr_count < 2 or f.instr_count + 16 >= f.instr_cap { return 0 }
+    if f == null or f.is_extern or f.param_count != 1 or f.instr_count < 2 or f.instr_count + 16 >= f.instr_cap { return 0 }
     mut entry_lbl: i32 = -1
     mut changed: i64 = 0
     mut i: u64 = 0
@@ -228,7 +262,7 @@ fn sh_opt_tco(f: *ShIRFunc) -> i64 {
         let r = (f.instrs as u64 + (i + 1) * sizeof(ShIRInstr)) as *ShIRInstr
         if not c.dead and not r.dead and c.op == IR_CALL and c.call_name != null and sh_streq(c.call_name, f.name) and r.op == IR_RET and c.arg_count == f.param_count {
             let ret_matches = (c.dst.kind == OP_NONE and r.src1.kind == OP_NONE) or sh_opt_op_eq(&c.dst, &r.src1)
-            if ret_matches and c.arg_count <= 4 {
+            if ret_matches {
                 if entry_lbl < 0 {
                     entry_lbl = f.next_label_id
                     f.next_label_id += 1
@@ -250,22 +284,19 @@ fn sh_opt_tco(f: *ShIRFunc) -> i64 {
                 }
                 let call_ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
                 let ret_ins = (f.instrs as u64 + (i + 1) * sizeof(ShIRInstr)) as *ShIRInstr
-                // Parametre atamalari icin call komutunu MOV(arg0), ret'i JMP entry_lbl yap (1 argumanli hizli yol)
-                if f.param_count == 1 {
-                    let a0 = (call_ins.args as u64) as *ShIROperand
-                    call_ins.op = IR_MOV
-                    call_ins.dst.kind = OP_LOCAL
-                    call_ins.dst.id = 0
-                    call_ins.dst.ty = a0.ty
-                    sh_op_copy(&call_ins.src1, a0)
-                    call_ins.src2.kind = OP_NONE
-                    call_ins.call_name = null
-                    ret_ins.op = IR_JMP
-                    ret_ins.src1.kind = OP_LABEL
-                    ret_ins.src1.id = entry_lbl
-                    ret_ins.src2.kind = OP_NONE
-                    changed += 1
-                }
+                let a0 = (call_ins.args as u64) as *ShIROperand
+                call_ins.op = IR_MOV
+                call_ins.dst.kind = OP_LOCAL
+                call_ins.dst.id = 0
+                call_ins.dst.ty = a0.ty
+                sh_op_copy(&call_ins.src1, a0)
+                call_ins.src2.kind = OP_NONE
+                call_ins.call_name = null
+                ret_ins.op = IR_JMP
+                ret_ins.src1.kind = OP_LABEL
+                ret_ins.src1.id = entry_lbl
+                ret_ins.src2.kind = OP_NONE
+                changed += 1
             }
         }
         i += 1
@@ -391,7 +422,8 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
 
         if ins.src1.kind == OP_IMM_INT and ins.src2.kind == OP_IMM_INT {
             mut folded: i64 = 0
-            if sh_opt_fold_bin(ins.op, ins.src1.imm_int, ins.src2.imm_int, &folded) {
+            let cmp_u = sh_opt_is_unsigned(ins.src1.ty) or sh_opt_is_unsigned(ins.src2.ty)
+            if sh_opt_fold_bin(ins.op, ins.ty, cmp_u, ins.src1.imm_int, ins.src2.imm_int, &folded) {
                 ins.op = IR_MOV
                 ins.src1.kind = OP_IMM_INT
                 ins.src1.imm_int = folded

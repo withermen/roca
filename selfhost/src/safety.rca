@@ -102,6 +102,7 @@ struct ShSafetyCtx {
     unsafe_depth: i32
     next_alias_id: i32
     in_defer: bool
+    in_call_arg: bool
     suppress_errors: bool
     current_fn: *ShDecl
 }
@@ -492,9 +493,20 @@ fn sh_saf_is_local_addr(ctx: *ShSafetyCtx, e: *ShExpr) -> i32 {
     let u = sh_saf_unwrap_cast(e)
     if u == null { return 0 }
     if u.kind == EXPR_UNARY and u.op == UN_ADDR {
-        let inner = sh_saf_unwrap_cast(u.left)
-        if inner != null and inner.kind == EXPR_IDENT {
-            let v = sh_saf_find(ctx, inner.name)
+        mut cur = sh_saf_unwrap_cast(u.left)
+        while cur != null {
+            if cur.kind == EXPR_FIELD or cur.kind == EXPR_INDEX {
+                let bt = sh_sema_get_expr_type(ctx.sema, cur.left)
+                if bt != null and (bt.kind == STYPE_PTR or bt.kind == STYPE_REF or bt.kind == STYPE_OPT or bt.kind == STYPE_SLICE) {
+                    return 0
+                }
+                cur = sh_saf_unwrap_cast(cur.left)
+            } else {
+                break
+            }
+        }
+        if cur != null and cur.kind == EXPR_IDENT {
+            let v = sh_saf_find(ctx, cur.name)
             if v != null and v.is_local { return v.scope_depth }
         }
     } elif u.kind == EXPR_IDENT {
@@ -622,12 +634,15 @@ fn sh_saf_check_call_expr(ctx: *ShSafetyCtx, e: *ShExpr) {
         return
     }
     sh_saf_check_expr(ctx, e.left, false)
+    let prev_ca = ctx.in_call_arg
+    ctx.in_call_arg = true
     mut i: u64 = 0
     while i < e.arg_count {
         let arg = *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
         sh_saf_check_expr(ctx, arg, false)
         i += 1
     }
+    ctx.in_call_arg = prev_ca
     if fname != null {
         let sum = sh_saf_find_summary(ctx, fname)
         if sum != null {
@@ -793,16 +808,16 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
                     if v.state == VSTATE_FREED or v.state == VSTATE_MAYBE_FREED {
                         sh_saf_err_ex(ctx, e.line, e.col, "R0101", "Use-after-free hatasi: serbest birakilmis degiskenin adresi aliniyor", "Serbest birakilan degiskenin adresini almayin")
                     }
-                    // &s fonksiyon cagrilarinda (init/out-param) disaridan degistirilebilir -> aralik bilgisi sifirlanmali!
+                    // &s sadece fonksiyon cagrilarinda (init/out-param) baslatilmis sayilir; tek basina &x baslatmaz!
                     sh_iv_unknown(&v.iv)
-                    if v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT {
+                    if ctx.in_call_arg and (v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT) {
                         v.state = VSTATE_INIT
                         v.field_init_mask = 0xFFFFFFFFFFFFFFFF
                     }
                 }
             } elif e.left != null and e.left.kind == EXPR_INDEX and e.left.left != null and e.left.left.kind == EXPR_IDENT {
                 let v = sh_saf_find(ctx, e.left.left.name)
-                if v != null and (v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT) {
+                if ctx.in_call_arg and v != null and (v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT) {
                     v.state = VSTATE_INIT
                 }
                 sh_saf_check_expr(ctx, e.left, false)

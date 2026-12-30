@@ -146,17 +146,30 @@ pub fn sh_compile_ex(
     res.func_count = ir_mod.func_count
     res.opt_changes = sh_opt_module(ir_mod, opts.opt_level as i32)
 
+    mut cg_ovf: bool = false
     let target = opts.target as i32
     if target == TARGET_X64_BIN {
         res.out_len = sh_mc_x64_compile_bin(ir_mod, out_buf, out_cap, true)
+        cg_ovf = sh_mc_x64_had_overflow()
     } elif target == TARGET_X64_ELF64 {
         res.out_len = sh_mc_x64_emit_elf64_cfg(ir_mod, out_buf, out_cap, code_scratch, code_cap, opts.enable_canary)
+        cg_ovf = sh_mc_x64_had_overflow()
     } elif target == TARGET_X64_COFF {
         res.out_len = sh_mc_x64_emit_coff(ir_mod, out_buf, out_cap, code_scratch, code_cap)
+        cg_ovf = sh_mc_x64_had_overflow()
     } elif target == TARGET_ARM64_BIN {
         res.out_len = sh_mc_arm64_compile_bin(ir_mod, out_buf, out_cap)
+        cg_ovf = sh_mc_arm64_had_overflow()
     } else {
         res.out_len = sh_mc_arm64_emit_elf64(ir_mod, out_buf, out_cap, code_scratch, code_cap)
+        cg_ovf = sh_mc_arm64_had_overflow()
+    }
+    if cg_ovf {
+        res.err_stage = 4
+        res.err_code = "R0400"
+        res.err_msg = "Kod uretimi tablo veya tampon kapasitesi asildi (sembol/etiket/reloc/tampon tasmasi)"
+        res.err_hint = "Modulu daha kucuk parcalara bolun veya tampon kapasitesini artirin"
+        return false
     }
     res.ok = true
     return true
@@ -367,24 +380,37 @@ fn sh_join_file_path(dir: *u8, fname: *u8, out_path: *u8, cap: u64) {
     *((out_path as u64 + p) as *u8) = 0
 }
 
-fn sh_join_mod_path(dir: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) {
+fn sh_mod_to_relpath(mod_name: *u8, mod_len: u64, out_rel: *u8, cap: u64) {
     mut p: u64 = 0
-    let dlen = sh_strlen(dir)
-    if dlen + 1 < cap {
-        sh_memcpy(out_path, dir, dlen)
-        p = dlen
-    }
-    if p + 1 < cap { *((out_path as u64 + p) as *u8) = 47; p += 1 }
-    if p + mod_len < cap {
-        sh_memcpy((out_path as u64 + p) as *u8, mod_name, mod_len)
-        p += mod_len
+    mut i: u64 = 0
+    while i < mod_len and p + 5 < cap {
+        mut c = *((mod_name as u64 + i) as *u8)
+        if c == 46 { c = 47 } // '.' -> '/'
+        *((out_rel as u64 + p) as *u8) = c
+        p += 1
+        i += 1
     }
     let ext = ".rca"
     if p + 5 < cap {
-        sh_memcpy((out_path as u64 + p) as *u8, ext, 4)
+        sh_memcpy((out_rel as u64 + p) as *u8, ext, 4)
         p += 4
     }
-    *((out_path as u64 + p) as *u8) = 0
+    *((out_rel as u64 + p) as *u8) = 0
+}
+
+fn sh_join_mod_path(dir: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) {
+    mut rel: [256]u8
+    sh_mod_to_relpath(mod_name, mod_len, &rel[0], 256)
+    sh_join_file_path(dir, &rel[0], out_path, cap)
+}
+
+fn sh_build_lib_path(prefix: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) {
+    mut b: ShBuf
+    sh_buf_init(&b, out_path, cap)
+    sh_buf_push_str(&b, prefix)
+    sh_buf_push_bytes(&b, mod_name, mod_len)
+    sh_buf_push_str(&b, "/src/lib.rca")
+    sh_buf_push_u8(&b, 0)
 }
 
 fn sh_apply_pkg_policy(input_path: *u8, opts: *ShCompileOptions) -> bool {
@@ -446,6 +472,33 @@ fn sh_mark_mod_loaded(name: *u8, len: u64) {
     g_loaded_count += 1
 }
 
+fn sh_resolve_and_load_mod(dir: *u8, mod_name: *u8, mod_len: u64, out: *ShBuf, depth: i32) -> bool {
+    mut mpath: [512]u8
+    // 1. Ayni dizinde (orn. selfhost/src/mem.rca veya alt dizin)
+    sh_join_mod_path(dir, mod_name, mod_len, &mpath[0], 512)
+    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+
+    // 2. Calisma dizininden nokta->slash yolu (orn. std/core/mem.rca)
+    mut rel: [256]u8
+    sh_mod_to_relpath(mod_name, mod_len, &rel[0], 256)
+    if sh_load_with_imports(&rel[0], out, depth) { return true }
+
+    // 3. libs/<mod>/src/lib.rca (orn. rocaui)
+    sh_build_lib_path("libs/", mod_name, mod_len, &mpath[0], 512)
+    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+
+    // 4. Ust dizinlerde std/ veya libs/ aramasi
+    sh_join_file_path("..", &rel[0], &mpath[0], 512)
+    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+    sh_join_file_path("../..", &rel[0], &mpath[0], 512)
+    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+    sh_build_lib_path("../libs/", mod_name, mod_len, &mpath[0], 512)
+    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+    sh_build_lib_path("../../libs/", mod_name, mod_len, &mpath[0], 512)
+    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+    return false
+}
+
 fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
     if depth > 16 { return false }
     let tmp = malloc(262144)
@@ -473,7 +526,7 @@ fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
             mut mend = mstart
             while mend < line_len {
                 let c = *((line_ptr as u64 + mend) as *u8)
-                if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 {
+                if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 46 {
                     mend += 1
                 } else {
                     break
@@ -482,9 +535,7 @@ fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
             let mlen = mend - mstart
             if mlen > 0 and not sh_is_mod_loaded((line_ptr as u64 + mstart) as *u8, mlen) {
                 sh_mark_mod_loaded((line_ptr as u64 + mstart) as *u8, mlen)
-                mut mpath: [512]u8
-                sh_join_mod_path(&dir[0], (line_ptr as u64 + mstart) as *u8, mlen, &mpath[0], 512)
-                if not sh_load_with_imports(&mpath[0], out, depth + 1) {
+                if not sh_resolve_and_load_mod(&dir[0], (line_ptr as u64 + mstart) as *u8, mlen, out, depth + 1) {
                     free(tmp)
                     return false
                 }
