@@ -94,6 +94,17 @@ pub const TOK_RBRACE: i32       = 80
 pub const TOK_LBRACKET: i32     = 81
 pub const TOK_RBRACKET: i32     = 82
 
+// v0.2 Guvenlik anahtar kelimeleri ve operatorleri
+pub const TOK_UNSAFE: i32       = 83
+pub const TOK_SECRET: i32       = 84
+pub const TOK_QUESTION: i32     = 85
+pub const TOK_PLUS_WRAP: i32    = 86
+pub const TOK_MINUS_WRAP: i32   = 87
+pub const TOK_STAR_WRAP: i32    = 88
+pub const TOK_PLUS_SAT: i32     = 89
+pub const TOK_MINUS_SAT: i32    = 90
+pub const TOK_STAR_SAT: i32     = 91
+
 pub struct ShToken {
     pub kind: i32
     pub line: i32
@@ -198,5 +209,14 @@ pub fn sh_token_kind_name(kind: i32) -> *u8 {
     if kind == TOK_RBRACE { return "RBRACE" }
     if kind == TOK_LBRACKET { return "LBRACKET" }
     if kind == TOK_RBRACKET { return "RBRACKET" }
+    if kind == TOK_UNSAFE { return "UNSAFE" }
+    if kind == TOK_SECRET { return "SECRET" }
+    if kind == TOK_QUESTION { return "QUESTION" }
+    if kind == TOK_PLUS_WRAP { return "PLUS_WRAP" }
+    if kind == TOK_MINUS_WRAP { return "MINUS_WRAP" }
+    if kind == TOK_STAR_WRAP { return "STAR_WRAP" }
+    if kind == TOK_PLUS_SAT { return "PLUS_SAT" }
+    if kind == TOK_MINUS_SAT { return "MINUS_SAT" }
+    if kind == TOK_STAR_SAT { return "STAR_SAT" }
     return "UNKNOWN"
 }

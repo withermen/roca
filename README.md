@@ -1,53 +1,52 @@
-# Roca Programlama Dili (`v0.1.0`)
+# Roca Programlama Dili (`v0.2.0`)
 
-**Roca** (`.rca`), Python okunabilirliğinde, sıfır çöp toplayıcılı (GC-free), **doğrudan makine kodu** üreten (hiçbir `.s` assembly ara dosyası yok), **x86_64 (AMD64)** ve **ARM64 (AArch64)** hedefli, **Arctian OS** çekirdeği dahil düşük seviye sistem programlama için tasarlanmış derlenen ve **kendi kendini derleyebilen (Stage-3 self-hosted)** bir programlama dilidir.
+**Roca** (`.rca`), Python okunabilirliğinde, sıfır çöp toplayıcılı (GC-free), **doğrudan makine kodu** üreten (hiçbir `.s` assembly ara dosyası yok), **x86_64 (AMD64)** ve **ARM64 (AArch64)** hedefli, **Arctian OS** çekirdeği dahil düşük seviye sistem programlama için tasarlanmış, **güvenlik-öncelikli** ve **bit-düzeyinde tekrarlanabilir (Stage-3 self-hosted)** bir programlama dilidir.
 
-* **Doğrudan Makine Kodu (Zero-Assembly):** LLVM veya harici assembler (`as` / `nasm`) kullanmadan doğrudan **ELF64 `.o`** (`.text`, `.rodata`, `.data`, `.bss`, `.symtab`, `.strtab`, `.rela.text`, **DWARF v2 `.debug_line`**), **Windows PE/COFF `.obj`** ve ham **`.bin`** üretir.
-* **Çift Mimari:** Tek derleyiciyle **AMD64** (`host`, `arctian-x64`, `linux-x64`, `win-x64`) ve **AArch64** (`arctian-arm64`, AAPCS64) hedefleri.
-* **Stage-3 Self-Hosted:** Derleyicinin tamamı saf Roca ile [`selfhost/src/`](selfhost/src/) altında yeniden yazılmıştır ve **Stage-1 → Stage-2 → Stage-3** bootstrap zincirini geçmiştir.
-* **Derleme Zamanı Bellek Güvenliği:** Sıfır runtime maliyetiyle UAF, double-free, dangling `&local`, null deref, başlatılmamış değişken, sabit sıfıra bölme/mod ve dizi sınır aşımı (OOB) denetimleri.
-* **Bare-Metal & `libc`'siz (`--freestanding`):** Çekirdekler için `std/core`, `std/mobile` ve OS-bağımsız CSS benzeri `rocaui` kütüphaneleri ile gelir.
+* **Sıfır C Kodu Felsefesi (`v0.2.0`):** `v0.2.0` sürümündeki tüm güvenlik, tip sistemi, kanıtlama, kriptografi ve sertleştirme özellikleri yalnızca saf Roca derleyicisinde ([`selfhost/src/`](selfhost/src/)) geliştirilmiş ve eski `v0.1` derleyicisiyle Stage-1 → Stage-2 → Stage-3 olarak önyüklenip **bit-düzeyinde özdeş (`Stage-2 == Stage-3`)** çıktılarla doğrulanmıştır.
+* **Doğrudan Makine Kodu + İkili Sertleştirme:** Harici assembler olmadan **ELF64 `.o`** (`.note.GNU-stack` NX yığın, Intel CET `endbr64`, ARM64 `bti c`, Linux x64 `%fs:0x28` stack canary, DWARF `.debug_line`), **PE/COFF `.obj`** ve ham **`.bin`** üretir.
+* **Sıkı `safe` / `unsafe` Sınırı & Sound Güvenlik Motoru:** Ham `*T`, `int as *T`, `asm`, `extern`, `union` ve `static mut` yalnızca açık `unsafe` içinde; `--forbid-unsafe` ve `roca.pkg` (`allow_unsafe = false`) ile sıfır-unsafe modüller zorlanabilir.
+* **Sıfır Sessiz UB + Değer Aralığı Kanıtlayıcı:** Varsayılan taşma kontrollü `+`/`-`/`*` (açık sarma `+%`/`-%`/`*%` ve doyurma `+|`/`-|`/`*|`), dinamik sınır/bölme tuzakları (`ud2` / `brk #0`), `u64[0..7]` / `i64 != 0` / `for i in 0..N` ile sıfır-maliyetli statik kanıt (`--strict-proof`).
+* **Sabit-Zamanlı Kriptografi (`secret T`):** Gizli veride dallanma, dizi indeksleme, bölme ve örtük deklassifikasyon derleme hatasıdır; kapsam çıkışında `rep stosb` ile otomatik bellek sıfırlama yapılır.
+* **Resmi Spesifikasyon:** Tüm güvenlik ve bellek kuralları için [SPEC.md](SPEC.md) dosyasına bakın.
 
 ---
 
 ## Hızlı Başlangıç
 
-### 1. Derleyiciyi Derleme
-**Windows (PowerShell + MinGW GCC):**
-```powershell
-.\build.ps1
-```
-**Linux:**
+### 1. Saf Roca `v0.2.0` Derleyicisini (`Stage-1` → `Stage-2` → `Stage-3`) Derleme
 ```bash
-make
+# Stage-1: Donmus saf Roca v0.1 bootstrap -> v0.2 Stage-1
+./build/roca_v01_bootstrap build selfhost/src/main.rca --target linux-x64 -O2 -o build/roca_v02_s1.o
+gcc -no-pie build/roca_v02_s1.o -o build/roca_v02_stage1
+
+# Stage-2: v0.2 Stage-1 kendi kendini derler (sifir linker uyarisi!)
+./build/roca_v02_stage1 build selfhost/src/main.rca --legacy-unsafe --target linux-x64 -O2 -o build/roca_v02_s2.o
+gcc -no-pie build/roca_v02_s2.o -o build/roca_v02_stage2
+
+# Stage-3: v0.2 Stage-2 tekrar kendi kendini derler ve Stage-2 == Stage-3 bit-ozdesligini kanitlar
+./build/roca_v02_stage2 build selfhost/src/main.rca --legacy-unsafe --target linux-x64 -O2 -o build/roca_v02_s3.o
+gcc -no-pie build/roca_v02_s3.o -o build/roca_v02_stage3
+./build/roca_v02_stage3              # Dahili v0.2 guvenlik + SHA-256 + ELF64 self-test
+sha256sum build/roca_v02_s2.o build/roca_v02_s3.o
 ```
-**Grafiksel / Sistem Kurulum Araçları:** Windows (`roca-setup-win64.exe`), Debian (`.deb`) ve Arch Linux (`PKGBUILD`) paketleri için [installer/README.md](installer/README.md) dosyasına bakın.
 
-### 2. İlk Proje
-```powershell
-.\build\roca.exe new merhaba_roca
-.\build\roca.exe run merhaba_roca\src\main.rca
-```
+### 2. Güvenli Roca `v0.2` Kodu Kontrol Etme ve Derleme
+```bash
+# %100 guvenli (sifir-unsafe) kontrol + statik kanit telemetrisi
+./build/roca_v02_stage3 check std/core/result.rca --forbid-unsafe
 
-### 3. Self-Hosted Roca Derleyicisini (`Stage-1` → `Stage-2` → `Stage-3`) Derleme
-```powershell
-# Stage-1: C11 bootstrap -> saf Roca derleyicisi
-.\build\roca.exe build selfhost\src\main.rca -O2 -o build\roca_stage1.exe
+# Guvenli ELF64 nesne dosyasi uretimi ve baglama (sifir NX uyarisi)
+./build/roca_v02_stage3 build program.rca --target linux-x64 -O2 -o program.o
+gcc -no-pie program.o -o program
 
-# Stage-2: roca_stage1.exe kendi kendini derler
-.\build\roca_stage1.exe build selfhost\src\main.rca --target win-x64 -O2 -o build\roca_stage2.obj
-gcc build\roca_stage2.obj -o build\roca_stage2.exe
-
-# Stage-3: roca_stage2.exe tekrar kendi kendini derler ve self-test'i gecer
-.\build\roca_stage2.exe build selfhost\src\main.rca --target win-x64 -O2 -o build\roca_stage3.obj
-gcc build\roca_stage3.obj -o build\roca_stage3.exe
-.\build\roca_stage3.exe
+# Saf Roca SHA-256 ozeti (roca.pkg butunluk kilidi icin)
+./build/roca_v02_stage3 hash program.rca
 ```
 
 ---
 
 ## İçindekiler
-1. [CLI Kullanımı ve Paket Yöneticisi](#cli-kullanımı-ve-paket-yöneticisi)
+1. [CLI Kullanımı ve Güvenlik Politikaları](#cli-kullanımı-ve-güvenlik-politikaları)
 2. [Dil Referansı](#dil-referansı)
    - [Değişkenler, `static`, Sabitler ve Tip Takma Adları](#değişkenler-static-sabitler-ve-tip-takma-adları)
    - [Veri Tipleri](#veri-tipleri)
@@ -65,40 +64,35 @@ gcc build\roca_stage3.obj -o build\roca_stage3.exe
 
 ---
 
-## CLI Kullanımı ve Paket Yöneticisi
+## CLI Kullanımı ve Güvenlik Politikaları
 
 ```text
-roca new [--lib] <ad>              Yeni uygulama veya kütüphane projesi oluşturur
-roca install [--local] <yol>       Bare-metal Roca kütüphanesini kurar
-roca libs | list                   Kurulu kütüphaneleri listeler
-roca remove [--local] <ad>         Kurulu kütüphaneyi kaldırır
-roca fmt <dosya.rca>               Kaynak dosyasını biçimlendirir
-roca check <dosya.rca>             Kod üretmeden sözdizimi/tip/güvenlik kontrolü yapar
-roca build <dosya.rca> [seçenek]   Makine kodu (.exe / .o / .obj / .bin) üretir
-roca run <dosya.rca>               Derler ve çalıştırır
+roca build <dosya.rca> [seçenek]   Sertleştirilmiş makine kodu (.o / .obj / .bin) üretir
+roca check <dosya.rca> [seçenek]   Kod üretmeden tip/güvenlik/kanıt analizi yapar
+roca hash  <dosya>                 Saf Roca FIPS 180-4 SHA-256 özeti yazdırır
 roca help | --help | -h            Yardım bilgisini gösterir
-roca --version                     Sürüm bilgisini gösterir
+roca --version                     Sürüm bilgisini gösterir (roca-selfhost 0.2.0)
 ```
 
 | Seçenek | Açıklama |
 | :--- | :--- |
 | `-o <çıktı>` | Çıktı dosya adını belirler |
-| `-c` | Yalnızca nesne dosyası (`.o` / `.obj`) üretir |
-| `--freestanding` | `libc` olmadan bare-metal / çekirdek modunda derler |
-| `--target <hedef>` | `host`, `arctian-x64`, `arctian-arm64`, `linux-x64`, `win-x64` |
+| `--target <hedef>` | `linux-x64`, `arctian-x64`, `arctian-arm64`, `linux-arm64`, `win-x64`, `host` |
+| `--forbid-unsafe` | Tüm `unsafe` bloklarını, `unsafe fn` ve `extern` bildirimlerini yasaklar (`R0100`) |
+| `--strict-proof` | Statik kanıtlanamayan dinamik sınır/bölme erişimlerini derleme hatası yapar (`R0121`/`R0123`) |
+| `--freestanding` / `--no-canary` | Bare-metal çekirdekler için TLS `%fs:0x28` stack canary kodunu devre dışı bırakır |
+| `--legacy-unsafe` | Eski `v0.1` bootstrap kaynaklarıyla geriye dönük uyumluluk modu |
 | `--emit-bin` | Doğrudan ham makine kodu (`.bin`) üretir |
-| `--emit-ir` | Optimizasyon sonrası Roca IR çıktısını yazdırır |
-| `--no-safety` | Derleme zamanı güvenlik analizini devre dışı bırakır |
-| `--strict-pub` | `pub` olmayan sembollerin modül dışı kullanımını denetler |
+| `--no-safety` | Derleme/çalışma zamanı güvenlik kontrollerini kapatır (yalnızca kıyaslama amaçlı) |
 | `-O0` / `-O1` / `-O2` | Optimizasyon seviyesi (varsayılan `-O2`) |
 
 **Örnekler:**
-```powershell
-# Arctian OS x86_64 çekirdek nesne dosyası
-.\build\roca.exe build examples\arctian_kernel\gdt.rca --freestanding --target arctian-x64 -o build\gdt.o
+```bash
+# Arctian OS x86_64 bare-metal çekirdek nesne dosyası
+./build/roca_v02_stage3 build examples/arctian_kernel/gdt.rca --freestanding --legacy-unsafe --target arctian-x64 -o build/gdt.o
 
-# Arctian OS ARM64 (AArch64) çekirdek nesne dosyası
-.\build\roca.exe build tests\qemu_arm64\kernel.rca --freestanding --target arctian-arm64 -o build\kernel_arm64.o
+# Arctian OS ARM64 (AArch64) çekirdek nesne dosyası (.note.GNU-stack + bti c)
+./build/roca_v02_stage3 build tests/qemu_arm64/kernel.rca --freestanding --legacy-unsafe --target arctian-arm64 -o build/kernel_arm64.o
 ```
 
 ---

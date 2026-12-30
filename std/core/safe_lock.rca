@@ -1,0 +1,51 @@
+// Roca v0.2 Standart Cekirdek Kutuphanesi - Veriye Bagli Lineer Kilit (SafeMutex)
+// @linear MutexGuardI64 tipi derleme zamaninda kilidin mutlaka acilmasini zorunlu kilar:
+// guard degiskenini safe_mutex_unlock() ile tuketmeden fonksiyondan cikmak [R0105] derleme hatasidir!
+
+pub struct SafeMutexI64 {
+    pub next: u32
+    pub owner: u32
+    pub data: i64
+}
+
+@linear
+pub struct MutexGuardI64 {
+    pub lock: *SafeMutexI64
+}
+
+pub fn safe_mutex_init(m: &mut SafeMutexI64, initial: i64) {
+    m.next = 0 as u32
+    m.owner = 0 as u32
+    m.data = initial
+}
+
+@must_use
+pub fn safe_mutex_lock(m: &mut SafeMutexI64) -> MutexGuardI64 {
+    unsafe {
+        let p = m as *SafeMutexI64
+        let ticket: u32 = atomic_add_u32(&p.next, 1 as u32)
+        while atomic_load_u32(&p.owner) != ticket {
+            asm { "pause" }
+        }
+        return MutexGuardI64 { lock: p }
+    }
+}
+
+pub fn safe_mutex_read(g: &MutexGuardI64) -> i64 {
+    unsafe {
+        return (*g.lock).data
+    }
+}
+
+pub fn safe_mutex_write(g: &mut MutexGuardI64, val: i64) {
+    unsafe {
+        (*g.lock).data = val
+    }
+}
+
+pub fn safe_mutex_unlock(g: MutexGuardI64) {
+    unsafe {
+        let p = g.lock
+        atomic_add_u32(&p.owner, 1 as u32)
+    }
+}

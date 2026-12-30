@@ -12,17 +12,28 @@ pub const ATTR_VOLATILE: u32 = 4
 pub const ATTR_EXPORT: u32   = 8
 pub const ATTR_LIKELY: u32   = 16
 pub const ATTR_UNLIKELY: u32 = 32
+pub const ATTR_MUST_USE: u32 = 64
+pub const ATTR_LINEAR: u32   = 128
+pub const ATTR_UNSAFE: u32   = 256
 
 pub struct ShAttrs {
     pub flags: u32
     pub align: u32
     pub section_name: *u8
+    pub req_exprs: **ShExpr
+    pub req_count: u64
+    pub ens_exprs: **ShExpr
+    pub ens_count: u64
 }
 
 pub fn sh_attrs_copy(dst: *ShAttrs, src: *ShAttrs) {
     dst.flags = src.flags
     dst.align = src.align
     dst.section_name = src.section_name
+    dst.req_exprs = src.req_exprs
+    dst.req_count = src.req_count
+    dst.ens_exprs = src.ens_exprs
+    dst.ens_count = src.ens_count
 }
 
 // ============================================================
@@ -46,14 +57,23 @@ pub const TYPE_ARRAY: i32 = 14
 pub const TYPE_SLICE: i32 = 15
 pub const TYPE_FN: i32    = 16
 pub const TYPE_NAMED: i32 = 17
+pub const TYPE_REF: i32   = 18 // &T veya &mut T (null olamaz)
+pub const TYPE_OPT: i32   = 19 // ?T (acikca null olabilir)
 
 pub struct ShTypeNode {
     pub kind: i32
     pub line: i32
     pub col: i32
     pub is_volatile: bool
+    pub is_mut_ref: bool
+    pub is_secret: bool
+    pub has_range: bool
+    pub range_inclusive: bool
+    pub is_nonzero: bool
     pub elem: *ShTypeNode
     pub array_size: *ShExpr
+    pub range_lo: *ShExpr
+    pub range_hi: *ShExpr
     pub param_types: **ShTypeNode
     pub param_count: u64
     pub ret_type: *ShTypeNode
@@ -81,25 +101,32 @@ pub const EXPR_ALIGNOF: i32    = 14
 pub const EXPR_STRUCT_LIT: i32 = 15
 pub const EXPR_ARRAY_LIT: i32  = 16
 pub const EXPR_IF: i32         = 17
+pub const EXPR_ENUM_INIT: i32  = 18
 
-pub const BIN_ADD: i32     = 0
-pub const BIN_SUB: i32     = 1
-pub const BIN_MUL: i32     = 2
-pub const BIN_DIV: i32     = 3
-pub const BIN_MOD: i32     = 4
-pub const BIN_BIT_AND: i32 = 5
-pub const BIN_BIT_OR: i32  = 6
-pub const BIN_BIT_XOR: i32 = 7
-pub const BIN_SHL: i32     = 8
-pub const BIN_SHR: i32     = 9
-pub const BIN_EQ: i32      = 10
-pub const BIN_NEQ: i32     = 11
-pub const BIN_LT: i32      = 12
-pub const BIN_LE: i32      = 13
-pub const BIN_GT: i32      = 14
-pub const BIN_GE: i32      = 15
-pub const BIN_AND: i32     = 16
-pub const BIN_OR: i32      = 17
+pub const BIN_ADD: i32      = 0
+pub const BIN_SUB: i32      = 1
+pub const BIN_MUL: i32      = 2
+pub const BIN_DIV: i32      = 3
+pub const BIN_MOD: i32      = 4
+pub const BIN_BIT_AND: i32  = 5
+pub const BIN_BIT_OR: i32   = 6
+pub const BIN_BIT_XOR: i32  = 7
+pub const BIN_SHL: i32      = 8
+pub const BIN_SHR: i32      = 9
+pub const BIN_EQ: i32       = 10
+pub const BIN_NEQ: i32      = 11
+pub const BIN_LT: i32       = 12
+pub const BIN_LE: i32       = 13
+pub const BIN_GT: i32       = 14
+pub const BIN_GE: i32       = 15
+pub const BIN_AND: i32      = 16
+pub const BIN_OR: i32       = 17
+pub const BIN_ADD_WRAP: i32 = 18
+pub const BIN_SUB_WRAP: i32 = 19
+pub const BIN_MUL_WRAP: i32 = 20
+pub const BIN_ADD_SAT: i32  = 21
+pub const BIN_SUB_SAT: i32  = 22
+pub const BIN_MUL_SAT: i32  = 23
 
 pub const UN_NEG: i32     = 0
 pub const UN_NOT: i32     = 1
@@ -118,6 +145,9 @@ pub struct ShExpr {
     pub col: i32
     pub op: i32
     pub bool_val: bool
+    pub bounds_proven: bool
+    pub div_proven: bool
+    pub overflow_proven: bool
     pub int_val: u64
     pub float_val: f64
     pub str_data: *u8
@@ -149,6 +179,7 @@ pub const STMT_CONTINUE: i32  = 9
 pub const STMT_DEFER: i32     = 10
 pub const STMT_ASM: i32       = 11
 pub const STMT_EXPR: i32      = 12
+pub const STMT_UNSAFE: i32    = 13
 
 pub const ASSIGN_EQ: i32     = 0
 pub const ASSIGN_ADD_EQ: i32 = 1
@@ -166,6 +197,7 @@ pub struct ShElifBranch {
 
 pub struct ShMatchArm {
     pub pattern: *ShExpr
+    pub bind_name: *u8
     pub body: *ShStmt
 }
 
@@ -221,6 +253,7 @@ pub struct ShStructField {
 pub struct ShEnumVariant {
     pub name: *u8
     pub value: *ShExpr
+    pub payload_type: *ShTypeNode
 }
 
 pub struct ShDecl {
@@ -231,6 +264,7 @@ pub struct ShDecl {
     pub is_mut: bool
     pub is_static: bool
     pub is_extern: bool
+    pub is_unsafe: bool
     pub attrs: ShAttrs
     pub name: *u8
     pub extern_abi: *u8
@@ -303,6 +337,31 @@ pub fn sh_ast_type_named(a: *ShArena, name: *u8, line: i32, col: i32) -> *ShType
     if t == null { return null }
     t.name = name
     return t
+}
+
+pub fn sh_ast_type_ref(a: *ShArena, elem: *ShTypeNode, is_mut_ref: bool, line: i32, col: i32) -> *ShTypeNode {
+    let t = sh_ast_type(a, TYPE_REF, line, col)
+    if t == null { return null }
+    t.elem = elem
+    t.is_mut_ref = is_mut_ref
+    return t
+}
+
+pub fn sh_ast_type_opt(a: *ShArena, elem: *ShTypeNode, line: i32, col: i32) -> *ShTypeNode {
+    let t = sh_ast_type(a, TYPE_OPT, line, col)
+    if t == null { return null }
+    t.elem = elem
+    return t
+}
+
+pub fn sh_ast_expr_enum_init(a: *ShArena, enum_name: *u8, var_name: *u8, payload: *ShExpr, line: i32, col: i32) -> *ShExpr {
+    let e = sh_ast_expr(a, EXPR_ENUM_INIT, line, col)
+    if e != null {
+        e.str_data = enum_name
+        e.name = var_name
+        e.left = payload
+    }
+    return e
 }
 
 pub fn sh_ast_expr(a: *ShArena, kind: i32, line: i32, col: i32) -> *ShExpr {

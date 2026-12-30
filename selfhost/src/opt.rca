@@ -75,7 +75,7 @@ fn sh_opt_is_inlinable(f: *ShIRFunc) -> bool {
     while i < f.instr_count {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if ins.dead { i += 1; continue }
-        if ins.op == IR_CALL or ins.op == IR_CALL_INDIRECT or ins.op == IR_ASM {
+        if ins.op == IR_CALL or ins.op == IR_CALL_INDIRECT or ins.op == IR_ASM or ins.op == IR_TRAP or ins.op == IR_ZEROIZE {
             return false
         }
         i += 1
@@ -158,6 +158,7 @@ fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
         mut dst_op: ShIROperand
         sh_op_copy(&dst_op, &ins.dst)
         mut arg_ops: [16]ShIROperand
+        sh_memset(&arg_ops[0] as *u8, 0, 16 * sizeof(ShIROperand))
         mut ai: u64 = 0
         while ai < ins.arg_count and ai < 16 {
             let ap = (ins.args as u64 + ai * sizeof(ShIROperand)) as *ShIROperand
@@ -336,8 +337,9 @@ fn sh_opt_const_copy_prop(f: *ShIRFunc) -> i64 {
     mut changed: i64 = 0
     mut has_const: [512]bool
     mut const_val: [512]i64
+    sh_memset(&has_const[0] as *u8, 0, 512)
+    sh_memset(&const_val[0] as *u8, 0, 512 * 8)
     mut i: u64 = 0
-    while i < 512 { has_const[i] = false; i += 1 }
 
     i = 0
     while i < f.instr_count {
@@ -345,7 +347,7 @@ fn sh_opt_const_copy_prop(f: *ShIRFunc) -> i64 {
         if ins.dead { i += 1; continue }
         let op = ins.op
 
-        if op == IR_LABEL or op == IR_CALL or op == IR_CALL_INDIRECT {
+        if op == IR_LABEL or op == IR_CALL or op == IR_CALL_INDIRECT or op == IR_TRAP or op == IR_ZEROIZE {
             mut k: u64 = 0
             while k < 512 { has_const[k] = false; k += 1 }
             i += 1
@@ -429,7 +431,7 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
                     changed += 1
                 }
             }
-            if ins.op == IR_MOD and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 2 {
+            if ins.op == IR_MOD and (ins.ty == IR_U8 or ins.ty == IR_U16 or ins.ty == IR_U32 or ins.ty == IR_U64) and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 2 {
                 ins.op = IR_AND; ins.src2.imm_int = 1
                 changed += 1
             }
@@ -456,13 +458,12 @@ fn sh_opt_dce(f: *ShIRFunc) -> i64 {
         if ins.op == IR_LABEL { unreachable = false; i += 1; continue }
         if ins.dead { i += 1; continue }
         if unreachable { ins.dead = true; changed += 1; i += 1; continue }
-        if ins.op == IR_JMP or ins.op == IR_RET { unreachable = true }
+        if ins.op == IR_JMP or ins.op == IR_RET or ins.op == IR_TRAP { unreachable = true }
         i += 1
     }
 
     mut uses: [512]i32
-    i = 0
-    while i < 512 { uses[i] = 0; i += 1 }
+    sh_memset(&uses[0] as *u8, 0, 512 * 4)
     i = 0
     while i < f.instr_count {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
@@ -486,7 +487,7 @@ fn sh_opt_dce(f: *ShIRFunc) -> i64 {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if ins.dead or ins.is_volatile { i += 1; continue }
         let op = ins.op
-        if op == IR_CALL or op == IR_CALL_INDIRECT or op == IR_ASM or op == IR_STORE or op == IR_LABEL or op == IR_JMP or op == IR_JZ or op == IR_JNZ or op == IR_RET {
+        if op == IR_CALL or op == IR_CALL_INDIRECT or op == IR_ASM or op == IR_STORE or op == IR_LABEL or op == IR_JMP or op == IR_JZ or op == IR_JNZ or op == IR_RET or op == IR_TRAP or op == IR_ZEROIZE or op == IR_ADD_OVF or op == IR_SUB_OVF or op == IR_MUL_OVF {
             i += 1
             continue
         }

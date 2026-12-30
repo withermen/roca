@@ -13,7 +13,7 @@ import tempfile
 from urllib.parse import unquote, urlparse
 
 DIAG_RE = re.compile(
-    r"^(Hata|Sema Hatasi|Guvenlik Hatasi|Guvenlik Uyarisi)\s+\[(\d+):(\d+)\]:\s*(.+)$"
+    r"^(Hata|Sema Hatasi|Guvenlik Hatasi|Guvenlik Uyarisi)\s+(?:\[([A-Z]\d{4})\]\s+)?\[(\d+):(\d+)\]:\s*(.+)$"
 )
 
 
@@ -55,11 +55,15 @@ def find_roca_bin() -> str:
     env_bin = os.environ.get("ROCA_BIN")
     if env_bin:
         return env_bin
-    repo_bin = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "..", "build", "roca.exe" if os.name == "nt" else "roca")
-    )
-    if os.path.exists(repo_bin):
-        return repo_bin
+    build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "build"))
+    candidates = [
+        "roca_v02_stage3",
+        "roca.exe" if os.name == "nt" else "roca",
+    ]
+    for name in candidates:
+        p = os.path.join(build_dir, name)
+        if os.path.exists(p):
+            return p
     return "roca"
 
 
@@ -80,16 +84,16 @@ def run_check(uri: str, text: str = None):
             timeout=5,
         )
         diags = []
-        for raw_line in (proc.stderr or "").splitlines():
-            m = DIAG_RE.match(raw_line.strip())
-            if not m:
-                continue
-            kind, line_s, col_s, msg = m.groups()
-            line_no = max(0, int(line_s) - 1)
-            col_no = max(0, int(col_s) - 1)
-            severity = 2 if "Uyarisi" in kind else 1
-            diags.append(
-                {
+        combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
+        for raw_line in combined:
+            stripped = raw_line.strip()
+            m = DIAG_RE.match(stripped)
+            if m:
+                kind, code, line_s, col_s, msg = m.groups()
+                line_no = max(0, int(line_s) - 1)
+                col_no = max(0, int(col_s) - 1)
+                severity = 2 if "Uyarisi" in kind else 1
+                diag = {
                     "range": {
                         "start": {"line": line_no, "character": col_no},
                         "end": {"line": line_no, "character": col_no + 1},
@@ -98,7 +102,11 @@ def run_check(uri: str, text: str = None):
                     "source": "roca",
                     "message": msg,
                 }
-            )
+                if code:
+                    diag["code"] = code
+                diags.append(diag)
+            elif stripped.startswith("ipucu:") and diags:
+                diags[-1]["message"] += "\n" + stripped
         send_message(
             {
                 "jsonrpc": "2.0",
@@ -140,7 +148,7 @@ def main():
                         "capabilities": {
                             "textDocumentSync": 1,
                         },
-                        "serverInfo": {"name": "roca-lsp", "version": "0.1.0"},
+                        "serverInfo": {"name": "roca-lsp", "version": "0.2.0"},
                     },
                 }
             )

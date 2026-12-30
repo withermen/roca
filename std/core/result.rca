@@ -1,0 +1,53 @@
+// Roca v0.2 Standart Cekirdek Kutuphanesi - Zorunlu Kontrollu Result ve Option (Freestanding, %100 Guvenli)
+// @must_use etiketli yuklu (tagged) enum'lar ve tuketici (exhaustive) match yardimcilari.
+
+pub enum ResultI64 {
+    Ok(i64)
+    Err(i64)
+}
+
+pub enum OptionI64 {
+    Some(i64)
+    None
+}
+
+@must_use
+pub fn result_ok_i64(v: i64) -> ResultI64 {
+    return ResultI64::Ok(v)
+}
+
+@must_use
+pub fn result_err_i64(code: i64) -> ResultI64 {
+    return ResultI64::Err(code)
+}
+
+pub fn result_unwrap_or_i64(r: ResultI64, fallback: i64) -> i64 {
+    match r {
+        ResultI64::Ok(v) => { return v }
+        ResultI64::Err(e) => { return fallback }
+    }
+}
+
+pub fn result_is_ok_i64(r: ResultI64) -> bool {
+    match r {
+        ResultI64::Ok(v) => { return true }
+        ResultI64::Err(e) => { return false }
+    }
+}
+
+@must_use
+pub fn option_some_i64(v: i64) -> OptionI64 {
+    return OptionI64::Some(v)
+}
+
+@must_use
+pub fn option_none_i64() -> OptionI64 {
+    return OptionI64::None
+}
+
+pub fn option_unwrap_or_i64(o: OptionI64, fallback: i64) -> i64 {
+    match o {
+        OptionI64::Some(v) => { return v }
+        OptionI64::None => { return fallback }
+    }
+}

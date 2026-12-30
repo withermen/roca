@@ -114,6 +114,8 @@ fn sh_lookup_keyword(start: *u8, len: u64) -> i32 {
     if sh_streq_n(start, len, "sizeof") { return TOK_SIZEOF }
     if sh_streq_n(start, len, "alignof") { return TOK_ALIGNOF }
     if sh_streq_n(start, len, "volatile") { return TOK_VOLATILE }
+    if sh_streq_n(start, len, "unsafe") { return TOK_UNSAFE }
+    if sh_streq_n(start, len, "secret") { return TOK_SECRET }
     return TOK_IDENT
 }
 
@@ -139,28 +141,45 @@ fn sh_parse_escape(lx: *ShLexer, out_ch: *u64) -> bool {
     return false
 }
 
+fn sh_bits_to_f64(bits: u64) -> f64 {
+    mut b: u64 = bits
+    return *(((&b) as u64) as *f64)
+}
+
+fn sh_u64_to_f64_exact(n: u64) -> f64 {
+    if n == 0 { return sh_bits_to_f64(0) }
+    mut msb: u64 = 63
+    while msb > 0 and ((n >> msb) & 1) == 0 { msb -= 1 }
+    mut mant: u64 = 0
+    if msb <= 52 { mant = (n << (52 - msb)) & 0x000FFFFFFFFFFFFF }
+    else { mant = (n >> (msb - 52)) & 0x000FFFFFFFFFFFFF }
+    return sh_bits_to_f64(((1023 + msb) << 52) | mant)
+}
+
 fn sh_parse_f64(start: *u8, len: u64) -> f64 {
+    let ten = sh_bits_to_f64(0x4024000000000000)      // 10.0
+    let tenth = sh_bits_to_f64(0x3FB999999999999A)    // 0.1
     mut i: u64 = 0
-    mut val: f64 = 0.0
+    mut val: f64 = sh_bits_to_f64(0)
     while i < len {
         let c = *((start as u64 + i) as *u8)
         if c == 95 { i += 1; continue }
         if c == 46 or c == 101 or c == 69 { break }
         if sh_is_digit(c) {
-            val = val * 10.0 + ((c - 48) as f64)
+            val = val * ten + sh_u64_to_f64_exact((c - 48) as u64)
         }
         i += 1
     }
     if i < len and *((start as u64 + i) as *u8) == 46 {
         i += 1
-        mut scale: f64 = 0.1
+        mut scale: f64 = tenth
         while i < len {
             let c = *((start as u64 + i) as *u8)
             if c == 95 { i += 1; continue }
             if c == 101 or c == 69 { break }
             if sh_is_digit(c) {
-                val = val + ((c - 48) as f64) * scale
-                scale = scale * 0.1
+                val = val + sh_u64_to_f64_exact((c - 48) as u64) * scale
+                scale = scale * tenth
             }
             i += 1
         }
@@ -184,7 +203,7 @@ fn sh_parse_f64(start: *u8, len: u64) -> f64 {
         }
         mut k: i32 = 0
         while k < exp {
-            if neg { val = val * 0.1 } else { val = val * 10.0 }
+            if neg { val = val * tenth } else { val = val * ten }
             k += 1
         }
     }
@@ -477,20 +496,27 @@ pub fn sh_lexer_next(lx: *ShLexer, out: *ShToken) -> i32 {
     if c == 41 { return sh_set_tok(out, TOK_RPAREN, start, 1, line, col) }
     if c == 123 { return sh_set_tok(out, TOK_LBRACE, start, 1, line, col) }
     if c == 125 { return sh_set_tok(out, TOK_RBRACE, start, 1, line, col) }
+    if c == 63 { return sh_set_tok(out, TOK_QUESTION, start, 1, line, col) }
     if c == 91 { return sh_set_tok(out, TOK_LBRACKET, start, 1, line, col) }
     if c == 93 { return sh_set_tok(out, TOK_RBRACKET, start, 1, line, col) }
 
     if c == 43 { // '+'
         if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_PLUS_EQ, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 37 { sh_advance(lx); return sh_set_tok(out, TOK_PLUS_WRAP, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 124 { sh_advance(lx); return sh_set_tok(out, TOK_PLUS_SAT, start, 2, line, col) }
         return sh_set_tok(out, TOK_PLUS, start, 1, line, col)
     }
     if c == 45 { // '-'
         if sh_peek_at(lx, 0) == 62 { sh_advance(lx); return sh_set_tok(out, TOK_ARROW, start, 2, line, col) }
         if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_MINUS_EQ, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 37 { sh_advance(lx); return sh_set_tok(out, TOK_MINUS_WRAP, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 124 { sh_advance(lx); return sh_set_tok(out, TOK_MINUS_SAT, start, 2, line, col) }
         return sh_set_tok(out, TOK_MINUS, start, 1, line, col)
     }
     if c == 42 { // '*'
         if sh_peek_at(lx, 0) == 61 { sh_advance(lx); return sh_set_tok(out, TOK_STAR_EQ, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 37 { sh_advance(lx); return sh_set_tok(out, TOK_STAR_WRAP, start, 2, line, col) }
+        if sh_peek_at(lx, 0) == 124 { sh_advance(lx); return sh_set_tok(out, TOK_STAR_SAT, start, 2, line, col) }
         return sh_set_tok(out, TOK_STAR, start, 1, line, col)
     }
     if c == 47 { // '/'

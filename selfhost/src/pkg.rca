@@ -1,19 +1,23 @@
-// Roca Self-Host Derleyici - Paket Manifest Yardimcilari (src/pkg.c karsiligi)
-// Saf Roca, Zero-Libc, Freestanding uyumlu
+// Roca Self-Host Derleyici - Paket Guvenlik Manifesti ve Saf Roca SHA-256 (v0.2)
+// Saf Roca, Zero-Libc, Freestanding uyumlu (FIPS 180-4 SHA-256 + roca.pkg politika motoru)
 import mem
 
 pub struct ShPkgManifest {
-    pub name: *u8
-    pub version: *u8
-    pub entry: *u8
+    pub name: [64]u8
+    pub version: [32]u8
+    pub entry: [128]u8
+    pub expected_sha256: [65]u8
     pub is_lib: bool
+    pub allow_unsafe: bool
+    pub has_allow_unsafe: bool
+    pub strict_proof: bool
+    pub has_sha256: bool
+    pub valid: bool
 }
 
-pub fn sh_pkg_init(m: *ShPkgManifest, name: *u8, version: *u8, entry: *u8, is_lib: bool) {
-    m.name = name
-    m.version = version
-    m.entry = entry
-    m.is_lib = is_lib
+pub fn sh_pkg_init_default(m: *ShPkgManifest) {
+    sh_memset(m as *u8, 0, sizeof(ShPkgManifest))
+    m.allow_unsafe = true
 }
 
 pub fn sh_pkg_validate_name(name: *u8) -> bool {
@@ -28,4 +32,295 @@ pub fn sh_pkg_validate_name(name: *u8) -> bool {
         i += 1
     }
     return true
+}
+
+fn sh_pkg_copy_field(dst: *u8, cap: u64, src: *u8, len: u64) {
+    if cap == 0 { return }
+    mut n = len
+    if n >= cap { n = cap - 1 }
+    if n > 0 { sh_memcpy(dst, src, n) }
+    *((dst as u64 + n) as *u8) = 0
+}
+
+fn sh_pkg_trim_span(base: *u8, start_p: *u64, end_p: *u64) {
+    mut s = *start_p
+    mut e = *end_p
+    while s < e {
+        let c = *((base as u64 + s) as *u8)
+        if c == 32 or c == 9 or c == 13 { s += 1 } else { break }
+    }
+    while e > s {
+        let c = *((base as u64 + e - 1) as *u8)
+        if c == 32 or c == 9 or c == 13 { e -= 1 } else { break }
+    }
+    *start_p = s
+    *end_p = e
+}
+
+pub fn sh_pkg_parse_manifest(text: *u8, len: u64, out: *ShPkgManifest) -> bool {
+    sh_pkg_init_default(out)
+    if text == null or len == 0 { return false }
+
+    mut pos: u64 = 0
+    while pos < len {
+        let ls = pos
+        while pos < len and *((text as u64 + pos) as *u8) != 10 { pos += 1 }
+        let le = pos
+        if pos < len { pos += 1 }
+
+        mut s = ls
+        mut e = le
+        sh_pkg_trim_span(text, &s, &e)
+        if s >= e { continue }
+        let first = *((text as u64 + s) as *u8)
+        if first == 35 or first == 91 { continue } // '#' yorum veya '[section]'
+        if first == 47 and s + 1 < e and *((text as u64 + s + 1) as *u8) == 47 { continue }
+
+        // '=' bul
+        mut eq: u64 = s
+        while eq < e and *((text as u64 + eq) as *u8) != 61 { eq += 1 }
+        if eq >= e { continue }
+
+        mut ks = s
+        mut ke = eq
+        sh_pkg_trim_span(text, &ks, &ke)
+        mut vs = eq + 1
+        mut ve = e
+        sh_pkg_trim_span(text, &vs, &ve)
+        // Tirnaklari soy
+        if ve >= vs + 2 and *((text as u64 + vs) as *u8) == 34 and *((text as u64 + ve - 1) as *u8) == 34 {
+            vs += 1
+            ve -= 1
+        }
+        let kptr = (text as u64 + ks) as *u8
+        let klen = ke - ks
+        let vptr = (text as u64 + vs) as *u8
+        let vlen = ve - vs
+
+        if sh_streq_n(kptr, klen, "name") {
+            sh_pkg_copy_field(&out.name[0], 64, vptr, vlen)
+        } elif sh_streq_n(kptr, klen, "version") {
+            sh_pkg_copy_field(&out.version[0], 32, vptr, vlen)
+        } elif sh_streq_n(kptr, klen, "entry") {
+            sh_pkg_copy_field(&out.entry[0], 128, vptr, vlen)
+        } elif sh_streq_n(kptr, klen, "type") {
+            if sh_streq_n(vptr, vlen, "lib") { out.is_lib = true }
+            else { out.is_lib = false }
+        } elif sh_streq_n(kptr, klen, "allow_unsafe") {
+            out.has_allow_unsafe = true
+            if sh_streq_n(vptr, vlen, "false") or sh_streq_n(vptr, vlen, "0") {
+                out.allow_unsafe = false
+            } else {
+                out.allow_unsafe = true
+            }
+        } elif sh_streq_n(kptr, klen, "strict_proof") {
+            if sh_streq_n(vptr, vlen, "true") or sh_streq_n(vptr, vlen, "1") {
+                out.strict_proof = true
+            } else {
+                out.strict_proof = false
+            }
+        } elif sh_streq_n(kptr, klen, "sha256") {
+            if vlen == 64 {
+                sh_pkg_copy_field(&out.expected_sha256[0], 65, vptr, 64)
+                out.has_sha256 = true
+            }
+        }
+    }
+    if out.name[0] != 0 {
+        out.valid = sh_pkg_validate_name(&out.name[0])
+    } else {
+        out.valid = true
+    }
+    return out.valid
+}
+
+// ============================================================
+// Saf Roca FIPS 180-4 SHA-256 (0 C, 0 libc, v0.1/v0.2 uyumlu)
+// ============================================================
+// Not: 64-bit maskeli kaydirma kullanarak v0.1/v0.2 isaretli/isaretsiz farkindan bagimsizdir.
+fn sh_sha_rotr(x: u64, n: u64) -> u64 {
+    let v = x & 0xFFFFFFFF
+    return ((v >> n) | ((v << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+}
+
+fn sh_sha_shr(x: u64, n: u64) -> u64 {
+    return (x & 0xFFFFFFFF) >> n
+}
+
+fn sh_sha_load_be32(p: *u8) -> u64 {
+    let b0 = *((p as u64) as *u8) as u64
+    let b1 = *((p as u64 + 1) as *u8) as u64
+    let b2 = *((p as u64 + 2) as *u8) as u64
+    let b3 = *((p as u64 + 3) as *u8) as u64
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn sh_sha_store_be32(p: *u8, v: u64) {
+    *((p as u64) as *u8) = ((v >> 24) & 0xFF) as u8
+    *((p as u64 + 1) as *u8) = ((v >> 16) & 0xFF) as u8
+    *((p as u64 + 2) as *u8) = ((v >> 8) & 0xFF) as u8
+    *((p as u64 + 3) as *u8) = (v & 0xFF) as u8
+}
+
+fn sh_sha256_fill_k(k: *u64) {
+    *((k as u64 + 0 * 8) as *u64) = 0x428a2f98; *((k as u64 + 1 * 8) as *u64) = 0x71374491
+    *((k as u64 + 2 * 8) as *u64) = 0xb5c0fbcf; *((k as u64 + 3 * 8) as *u64) = 0xe9b5dba5
+    *((k as u64 + 4 * 8) as *u64) = 0x3956c25b; *((k as u64 + 5 * 8) as *u64) = 0x59f111f1
+    *((k as u64 + 6 * 8) as *u64) = 0x923f82a4; *((k as u64 + 7 * 8) as *u64) = 0xab1c5ed5
+    *((k as u64 + 8 * 8) as *u64) = 0xd807aa98; *((k as u64 + 9 * 8) as *u64) = 0x12835b01
+    *((k as u64 + 10 * 8) as *u64) = 0x243185be; *((k as u64 + 11 * 8) as *u64) = 0x550c7dc3
+    *((k as u64 + 12 * 8) as *u64) = 0x72be5d74; *((k as u64 + 13 * 8) as *u64) = 0x80deb1fe
+    *((k as u64 + 14 * 8) as *u64) = 0x9bdc06a7; *((k as u64 + 15 * 8) as *u64) = 0xc19bf174
+    *((k as u64 + 16 * 8) as *u64) = 0xe49b69c1; *((k as u64 + 17 * 8) as *u64) = 0xefbe4786
+    *((k as u64 + 18 * 8) as *u64) = 0x0fc19dc6; *((k as u64 + 19 * 8) as *u64) = 0x240ca1cc
+    *((k as u64 + 20 * 8) as *u64) = 0x2de92c6f; *((k as u64 + 21 * 8) as *u64) = 0x4a7484aa
+    *((k as u64 + 22 * 8) as *u64) = 0x5cb0a9dc; *((k as u64 + 23 * 8) as *u64) = 0x76f988da
+    *((k as u64 + 24 * 8) as *u64) = 0x983e5152; *((k as u64 + 25 * 8) as *u64) = 0xa831c66d
+    *((k as u64 + 26 * 8) as *u64) = 0xb00327c8; *((k as u64 + 27 * 8) as *u64) = 0xbf597fc7
+    *((k as u64 + 28 * 8) as *u64) = 0xc6e00bf3; *((k as u64 + 29 * 8) as *u64) = 0xd5a79147
+    *((k as u64 + 30 * 8) as *u64) = 0x06ca6351; *((k as u64 + 31 * 8) as *u64) = 0x14292967
+    *((k as u64 + 32 * 8) as *u64) = 0x27b70a85; *((k as u64 + 33 * 8) as *u64) = 0x2e1b2138
+    *((k as u64 + 34 * 8) as *u64) = 0x4d2c6dfc; *((k as u64 + 35 * 8) as *u64) = 0x53380d13
+    *((k as u64 + 36 * 8) as *u64) = 0x650a7354; *((k as u64 + 37 * 8) as *u64) = 0x766a0abb
+    *((k as u64 + 38 * 8) as *u64) = 0x81c2c92e; *((k as u64 + 39 * 8) as *u64) = 0x92722c85
+    *((k as u64 + 40 * 8) as *u64) = 0xa2bfe8a1; *((k as u64 + 41 * 8) as *u64) = 0xa81a664b
+    *((k as u64 + 42 * 8) as *u64) = 0xc24b8b70; *((k as u64 + 43 * 8) as *u64) = 0xc76c51a3
+    *((k as u64 + 44 * 8) as *u64) = 0xd192e819; *((k as u64 + 45 * 8) as *u64) = 0xd6990624
+    *((k as u64 + 46 * 8) as *u64) = 0xf40e3585; *((k as u64 + 47 * 8) as *u64) = 0x106aa070
+    *((k as u64 + 48 * 8) as *u64) = 0x19a4c116; *((k as u64 + 49 * 8) as *u64) = 0x1e376c08
+    *((k as u64 + 50 * 8) as *u64) = 0x2748774c; *((k as u64 + 51 * 8) as *u64) = 0x34b0bcb5
+    *((k as u64 + 52 * 8) as *u64) = 0x391c0cb3; *((k as u64 + 53 * 8) as *u64) = 0x4ed8aa4a
+    *((k as u64 + 54 * 8) as *u64) = 0x5b9cca4f; *((k as u64 + 55 * 8) as *u64) = 0x682e6ff3
+    *((k as u64 + 56 * 8) as *u64) = 0x748f82ee; *((k as u64 + 57 * 8) as *u64) = 0x78a5636f
+    *((k as u64 + 58 * 8) as *u64) = 0x84c87814; *((k as u64 + 59 * 8) as *u64) = 0x8cc70208
+    *((k as u64 + 60 * 8) as *u64) = 0x90befffa; *((k as u64 + 61 * 8) as *u64) = 0xa4506ceb
+    *((k as u64 + 62 * 8) as *u64) = 0xbef9a3f7; *((k as u64 + 63 * 8) as *u64) = 0xc67178f2
+}
+
+fn sh_sha256_compress(h: *u64, block: *u8, ktab: *u64) {
+    mut w: [64]u64
+    sh_memset(&w[0] as *u8, 0, 64 * 8)
+    mut i: u64 = 0
+    while i < 16 {
+        w[i] = sh_sha_load_be32((block as u64 + i * 4) as *u8)
+        i += 1
+    }
+    while i < 64 {
+        let s0 = sh_sha_rotr(w[i - 15], 7) ^ sh_sha_rotr(w[i - 15], 18) ^ sh_sha_shr(w[i - 15], 3)
+        let s1 = sh_sha_rotr(w[i - 2], 17) ^ sh_sha_rotr(w[i - 2], 19) ^ sh_sha_shr(w[i - 2], 10)
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF
+        i += 1
+    }
+
+    mut a = *((h as u64 + 0 * 8) as *u64)
+    mut b = *((h as u64 + 1 * 8) as *u64)
+    mut c = *((h as u64 + 2 * 8) as *u64)
+    mut d = *((h as u64 + 3 * 8) as *u64)
+    mut e = *((h as u64 + 4 * 8) as *u64)
+    mut f = *((h as u64 + 5 * 8) as *u64)
+    mut g = *((h as u64 + 6 * 8) as *u64)
+    mut hv = *((h as u64 + 7 * 8) as *u64)
+
+    i = 0
+    while i < 64 {
+        let S1 = sh_sha_rotr(e, 6) ^ sh_sha_rotr(e, 11) ^ sh_sha_rotr(e, 25)
+        let ch = (e & f) ^ ((~e & 0xFFFFFFFF) & g)
+        let ki = *((ktab as u64 + i * 8) as *u64)
+        let temp1 = (hv + S1 + ch + ki + w[i]) & 0xFFFFFFFF
+        let S0 = sh_sha_rotr(a, 2) ^ sh_sha_rotr(a, 13) ^ sh_sha_rotr(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = (S0 + maj) & 0xFFFFFFFF
+
+        hv = g
+        g = f
+        f = e
+        e = (d + temp1) & 0xFFFFFFFF
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & 0xFFFFFFFF
+        i += 1
+    }
+
+    *((h as u64 + 0 * 8) as *u64) = (*((h as u64 + 0 * 8) as *u64) + a) & 0xFFFFFFFF
+    *((h as u64 + 1 * 8) as *u64) = (*((h as u64 + 1 * 8) as *u64) + b) & 0xFFFFFFFF
+    *((h as u64 + 2 * 8) as *u64) = (*((h as u64 + 2 * 8) as *u64) + c) & 0xFFFFFFFF
+    *((h as u64 + 3 * 8) as *u64) = (*((h as u64 + 3 * 8) as *u64) + d) & 0xFFFFFFFF
+    *((h as u64 + 4 * 8) as *u64) = (*((h as u64 + 4 * 8) as *u64) + e) & 0xFFFFFFFF
+    *((h as u64 + 5 * 8) as *u64) = (*((h as u64 + 5 * 8) as *u64) + f) & 0xFFFFFFFF
+    *((h as u64 + 6 * 8) as *u64) = (*((h as u64 + 6 * 8) as *u64) + g) & 0xFFFFFFFF
+    *((h as u64 + 7 * 8) as *u64) = (*((h as u64 + 7 * 8) as *u64) + hv) & 0xFFFFFFFF
+}
+
+pub fn sh_sha256(data: *u8, len: u64, out_hash: *u8) {
+    mut h: [8]u64
+    h[0] = 0x6a09e667; h[1] = 0xbb67ae85; h[2] = 0x3c6ef372; h[3] = 0xa54ff53a
+    h[4] = 0x510e527f; h[5] = 0x9b05688c; h[6] = 0x1f83d9ab; h[7] = 0x5be0cd19
+
+    mut ktab: [64]u64
+    sh_sha256_fill_k(&ktab[0])
+
+    mut pos: u64 = 0
+    while pos + 64 <= len {
+        sh_sha256_compress(&h[0], (data as u64 + pos) as *u8, &ktab[0])
+        pos += 64
+    }
+
+    mut tail: [128]u8
+    sh_memset(&tail[0], 0, 128)
+    let rem = len - pos
+    if rem > 0 {
+        sh_memcpy(&tail[0], (data as u64 + pos) as *u8, rem)
+    }
+    tail[rem] = 0x80
+    mut total_tail: u64 = 64
+    if rem >= 56 { total_tail = 128 }
+    let bit_len = len * 8
+    sh_sha_store_be32(&tail[total_tail - 8], (bit_len >> 32) & 0xFFFFFFFF)
+    sh_sha_store_be32(&tail[total_tail - 4], bit_len & 0xFFFFFFFF)
+
+    sh_sha256_compress(&h[0], &tail[0], &ktab[0])
+    if total_tail == 128 {
+        sh_sha256_compress(&h[0], &tail[64], &ktab[0])
+    }
+
+    mut i: u64 = 0
+    while i < 8 {
+        sh_sha_store_be32((out_hash as u64 + i * 4) as *u8, h[i])
+        i += 1
+    }
+}
+
+pub fn sh_sha256_hex(data: *u8, len: u64, out_hex: *u8) {
+    mut digest: [32]u8
+    sh_sha256(data, len, &digest[0])
+    let hex_chars = "0123456789abcdef"
+    mut i: u64 = 0
+    while i < 32 {
+        let b = digest[i] as u64
+        let hi = (b >> 4) & 0xF
+        let lo = b & 0xF
+        *((out_hex as u64 + i * 2) as *u8) = *((hex_chars as u64 + hi) as *u8)
+        *((out_hex as u64 + i * 2 + 1) as *u8) = *((hex_chars as u64 + lo) as *u8)
+        i += 1
+    }
+    *((out_hex as u64 + 64) as *u8) = 0
+}
+
+// Sabit-zamanli (constant-time) SHA-256 hex dogrulama
+pub fn sh_pkg_verify_sha256(data: *u8, len: u64, expected_hex: *u8) -> bool {
+    if expected_hex == null { return false }
+    if sh_strlen(expected_hex) != 64 { return false }
+    mut got: [65]u8
+    sh_sha256_hex(data, len, &got[0])
+    mut diff: u64 = 0
+    mut i: u64 = 0
+    while i < 64 {
+        let a = got[i] as u64
+        mut b = *((expected_hex as u64 + i) as *u8) as u64
+        if b >= 65 and b <= 70 { b += 32 } // A-F -> a-f
+        diff = diff | (a ^ b)
+        i += 1
+    }
+    return diff == 0
 }

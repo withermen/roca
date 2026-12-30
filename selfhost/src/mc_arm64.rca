@@ -213,6 +213,8 @@ fn sh_a64_emit_func(ctx: *ShA64Ctx, f: *ShIRFunc) {
     sh_a64_find_or_add_sym(ctx, f.name, true, ctx.text.len)
     ctx.patch_count = 0
 
+    // ARM64 BTI c landing pad (0xD503245F - BTI olmayan CPU'larda NOP)
+    sh_buf_push_u32(&ctx.text, 0xD503245F)
     sh_a64_stp_pre(&ctx.text, A64_FP, A64_LR, A64_SP, -16)
     sh_a64_add_imm(&ctx.text, A64_FP, A64_SP, 0)
     mut slots = (f.local_count as i32) + f.next_temp_id + 4
@@ -237,6 +239,39 @@ fn sh_a64_emit_func(ctx: *ShA64Ctx, f: *ShIRFunc) {
             if ins.src1.id >= 0 and ins.src1.id < 512 {
                 ctx.labels[ins.src1.id] = ctx.text.len
             }
+        } elif op == IR_TRAP {
+            sh_buf_push_u32(&ctx.text, 0xD4200000) // brk #0
+        } elif op == IR_ZEROIZE {
+            // x9 = addr, x10 = len; loop: cbz x10, +16; strb wzr, [x9], #1; sub x10, x10, #1; b -12
+            sh_a64_load_op(ctx, f, &ins.src1, 9)
+            sh_a64_load_op(ctx, f, &ins.src2, 10)
+            sh_buf_push_u32(&ctx.text, 0xB400008A) // cbz x10, +16 (4 instrs)
+            sh_buf_push_u32(&ctx.text, 0x3800153F) // strb wzr, [x9], #1
+            sh_buf_push_u32(&ctx.text, 0xD100054A) // sub x10, x10, #1
+            sh_buf_push_u32(&ctx.text, 0x17FFFFFD) // b -12
+        } elif op == IR_ADD_OVF or op == IR_ADD_SAT {
+            sh_a64_load_op(ctx, f, &ins.src1, 9)
+            sh_a64_load_op(ctx, f, &ins.src2, 10)
+            sh_buf_push_u32(&ctx.text, 0xAB0A0129) // adds x9, x9, x10
+            if op == IR_ADD_OVF {
+                sh_buf_push_u32(&ctx.text, 0x54000047) // b.vc +8
+                sh_buf_push_u32(&ctx.text, 0xD4200000) // brk #0
+            }
+            sh_a64_store_op(ctx, f, &ins.dst, 9)
+        } elif op == IR_SUB_OVF or op == IR_SUB_SAT {
+            sh_a64_load_op(ctx, f, &ins.src1, 9)
+            sh_a64_load_op(ctx, f, &ins.src2, 10)
+            sh_buf_push_u32(&ctx.text, 0xEB0A0129) // subs x9, x9, x10
+            if op == IR_SUB_OVF {
+                sh_buf_push_u32(&ctx.text, 0x54000047) // b.vc +8
+                sh_buf_push_u32(&ctx.text, 0xD4200000) // brk #0
+            }
+            sh_a64_store_op(ctx, f, &ins.dst, 9)
+        } elif op == IR_MUL_OVF or op == IR_MUL_SAT {
+            sh_a64_load_op(ctx, f, &ins.src1, 9)
+            sh_a64_load_op(ctx, f, &ins.src2, 10)
+            sh_a64_mul_rr(&ctx.text, 9, 9, 10)
+            sh_a64_store_op(ctx, f, &ins.dst, 9)
         } elif op == IR_MOV or op == IR_CAST {
             sh_a64_load_op(ctx, f, &ins.src1, 9)
             sh_a64_store_op(ctx, f, &ins.dst, 9)
@@ -473,8 +508,8 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     sh_buf_push_u32(&out, 0)
     sh_buf_push_u16(&out, 64); sh_buf_push_u16(&out, 0); sh_buf_push_u16(&out, 0)
     sh_buf_push_u16(&out, 64)
-    sh_buf_push_u16(&out, 9) // NULL, .text, .rodata, .data, .bss, .symtab, .strtab, .rela.text, .shstrtab
-    sh_buf_push_u16(&out, 8)
+    sh_buf_push_u16(&out, 10) // NULL, .text, .rodata, .data, .bss, .symtab, .strtab, .rela.text, .note.GNU-stack, .shstrtab
+    sh_buf_push_u16(&out, 9)
 
     let text_off = out.len
     sh_buf_push_bytes(&out, code_scratch, text_len)
@@ -495,6 +530,7 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     let strtab_off = out.len
     sh_buf_push_u8(&out, 0)
     mut sym_name_offs: [1024]u32
+    sh_memset(&sym_name_offs[0] as *u8, 0, 1024 * 4)
     mut si: u64 = 0
     while si < ctx.sym_count {
         sym_name_offs[si] = (out.len - strtab_off) as u32
@@ -532,6 +568,8 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     let rela_len = out.len - rela_off
     sh_buf_align(&out, 8)
 
+    let nx_off = out.len
+
     let shstr_off = out.len
     sh_buf_push_u8(&out, 0)
     let n_text = out.len - shstr_off; sh_buf_push_cstr(&out, ".text"); sh_buf_push_u8(&out, 0)
@@ -541,6 +579,7 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     let n_symtab = out.len - shstr_off; sh_buf_push_cstr(&out, ".symtab"); sh_buf_push_u8(&out, 0)
     let n_strtab = out.len - shstr_off; sh_buf_push_cstr(&out, ".strtab"); sh_buf_push_u8(&out, 0)
     let n_rela = out.len - shstr_off; sh_buf_push_cstr(&out, ".rela.text"); sh_buf_push_u8(&out, 0)
+    let n_nx = out.len - shstr_off; sh_buf_push_cstr(&out, ".note.GNU-stack"); sh_buf_push_u8(&out, 0)
     let n_shstr = out.len - shstr_off; sh_buf_push_cstr(&out, ".shstrtab"); sh_buf_push_u8(&out, 0)
     let shstr_len = out.len - shstr_off
     sh_buf_align(&out, 8)
@@ -569,6 +608,9 @@ pub fn sh_mc_arm64_emit_elf64(mod_p: *ShIRModule, out_buf: *u8, out_cap: u64, co
     sh_buf_push_u32(&out, n_rela as u32); sh_buf_push_u32(&out, 4); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, rela_off); sh_buf_push_u64(&out, rela_len)
     sh_buf_push_u32(&out, 5); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 8); sh_buf_push_u64(&out, 24)
+    sh_buf_push_u32(&out, n_nx as u32); sh_buf_push_u32(&out, 1); sh_buf_push_u64(&out, 0)
+    sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, nx_off); sh_buf_push_u64(&out, 0)
+    sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)
     sh_buf_push_u32(&out, n_shstr as u32); sh_buf_push_u32(&out, 3); sh_buf_push_u64(&out, 0)
     sh_buf_push_u64(&out, 0); sh_buf_push_u64(&out, shstr_off); sh_buf_push_u64(&out, shstr_len)
     sh_buf_push_u32(&out, 0); sh_buf_push_u32(&out, 0); sh_buf_push_u64(&out, 1); sh_buf_push_u64(&out, 0)
