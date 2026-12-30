@@ -400,7 +400,7 @@ fn main() -> i64 {
     expect_sigill("Compound += signed overflow traps", "fn main() -> i64 { mut x: i64 = 9223372036854775807; x += 1; return x }")
     expect_sigill("Compound -= signed underflow traps", "fn main() -> i64 { mut x: i64 = -9223372036854775807 - 1; x -= 1; return x }")
     expect_sigill("Compound *= signed overflow traps", "fn main() -> i64 { mut x: i64 = 4611686018427387904; x *= 4; return x }")
-    expect_sigill("Compound /= div-by-zero traps", "fn main() -> i64 { mut x: i64 = 10; mut d: i64 = 0; x /= d; return x }")
+    expect_sigill("Compound /= div-by-zero traps", "fn div_eq(a: i64, d: i64) -> i64 { mut x: i64 = a; x /= d; return x }\nfn main() -> i64 { return div_eq(10, 0) }")
 
     print("\n=== #10: Narrow Signed Overflow & Signed IR_MUL_SAT ===")
     expect_sigill("Narrow i8 signed overflow (100 + 100) traps", "fn main() -> i64 { mut a: i8 = 100 as i8; mut b: i8 = 100 as i8; let c: i8 = a + b; return c as i64 }")

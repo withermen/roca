@@ -57,11 +57,40 @@ fn sh_pkg_trim_span(base: *u8, start_p: *u64, end_p: *u64) {
     *end_p = e
 }
 
+fn sh_pkg_is_hex(c: u8) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+}
+
+fn sh_pkg_strip_inline_comment(base: *u8, start: u64, end_p: *u64) {
+    mut i = start
+    let e = *end_p
+    mut in_q: bool = false
+    while i < e {
+        let c = *((base as u64 + i) as *u8)
+        if c == 34 {
+            in_q = not in_q
+            i += 1
+            continue
+        }
+        if not in_q {
+            if c == 35 { *end_p = i; return } // '#'
+            if c == 47 and i + 1 < e and *((base as u64 + i + 1) as *u8) == 47 {
+                *end_p = i
+                return
+            }
+        }
+        i += 1
+    }
+}
+
 pub fn sh_pkg_parse_manifest(text: *u8, len: u64, out: *ShPkgManifest) -> bool {
     sh_pkg_init_default(out)
     if text == null or len == 0 { return false }
 
     mut pos: u64 = 0
+    mut in_root_sec: bool = true
+    mut parse_ok: bool = true
+    mut kv_count: u64 = 0
     while pos < len {
         let ls = pos
         while pos < len and *((text as u64 + pos) as *u8) != 10 { pos += 1 }
@@ -73,13 +102,39 @@ pub fn sh_pkg_parse_manifest(text: *u8, len: u64, out: *ShPkgManifest) -> bool {
         sh_pkg_trim_span(text, &s, &e)
         if s >= e { continue }
         let first = *((text as u64 + s) as *u8)
-        if first == 35 or first == 91 { continue } // '#' yorum veya '[section]'
+        if first == 35 { continue } // '#' yorum
         if first == 47 and s + 1 < e and *((text as u64 + s + 1) as *u8) == 47 { continue }
+        if first == 91 { // '[section]'
+            mut se = e
+            sh_pkg_strip_inline_comment(text, s, &se)
+            sh_pkg_trim_span(text, &s, &se)
+            if se >= s + 2 and *((text as u64 + se - 1) as *u8) == 93 {
+                let sname = (text as u64 + s + 1) as *u8
+                let slen = se - s - 2
+                if sh_streq_n(sname, slen, "package") or sh_streq_n(sname, slen, "security") {
+                    in_root_sec = true
+                } else {
+                    in_root_sec = false
+                }
+            } else {
+                parse_ok = false
+            }
+            continue
+        }
+
+        if not in_root_sec { continue }
+
+        sh_pkg_strip_inline_comment(text, s, &e)
+        sh_pkg_trim_span(text, &s, &e)
+        if s >= e { continue }
 
         // '=' bul
         mut eq: u64 = s
         while eq < e and *((text as u64 + eq) as *u8) != 61 { eq += 1 }
-        if eq >= e { continue }
+        if eq >= e {
+            parse_ok = false
+            continue
+        }
 
         mut ks = s
         mut ke = eq
@@ -96,35 +151,60 @@ pub fn sh_pkg_parse_manifest(text: *u8, len: u64, out: *ShPkgManifest) -> bool {
         let klen = ke - ks
         let vptr = (text as u64 + vs) as *u8
         let vlen = ve - vs
+        kv_count += 1
 
         if sh_streq_n(kptr, klen, "name") {
-            sh_pkg_copy_field(&out.name[0], 64, vptr, vlen)
+            if vlen == 0 or vlen >= 64 {
+                parse_ok = false
+            } else {
+                sh_pkg_copy_field(&out.name[0], 64, vptr, vlen)
+            }
         } elif sh_streq_n(kptr, klen, "version") {
             sh_pkg_copy_field(&out.version[0], 32, vptr, vlen)
         } elif sh_streq_n(kptr, klen, "entry") {
             sh_pkg_copy_field(&out.entry[0], 128, vptr, vlen)
-        } elif sh_streq_n(kptr, klen, "type") {
+        } elif sh_streq_n(kptr, klen, "type") or sh_streq_n(kptr, klen, "kind") {
             if sh_streq_n(vptr, vlen, "lib") { out.is_lib = true }
             else { out.is_lib = false }
         } elif sh_streq_n(kptr, klen, "allow_unsafe") {
             out.has_allow_unsafe = true
             if sh_streq_n(vptr, vlen, "false") or sh_streq_n(vptr, vlen, "0") {
                 out.allow_unsafe = false
-            } else {
+            } elif sh_streq_n(vptr, vlen, "true") or sh_streq_n(vptr, vlen, "1") {
                 out.allow_unsafe = true
+            } else {
+                parse_ok = false
             }
         } elif sh_streq_n(kptr, klen, "strict_proof") {
             if sh_streq_n(vptr, vlen, "true") or sh_streq_n(vptr, vlen, "1") {
                 out.strict_proof = true
-            } else {
+            } elif sh_streq_n(vptr, vlen, "false") or sh_streq_n(vptr, vlen, "0") {
                 out.strict_proof = false
+            } else {
+                parse_ok = false
             }
         } elif sh_streq_n(kptr, klen, "sha256") {
-            if vlen == 64 {
-                sh_pkg_copy_field(&out.expected_sha256[0], 65, vptr, 64)
-                out.has_sha256 = true
+            if vlen != 64 {
+                parse_ok = false
+            } else {
+                mut hi: u64 = 0
+                mut hex_ok: bool = true
+                while hi < 64 {
+                    if not sh_pkg_is_hex(*((vptr as u64 + hi) as *u8)) { hex_ok = false; break }
+                    hi += 1
+                }
+                if not hex_ok {
+                    parse_ok = false
+                } else {
+                    sh_pkg_copy_field(&out.expected_sha256[0], 65, vptr, 64)
+                    out.has_sha256 = true
+                }
             }
         }
+    }
+    if not parse_ok or kv_count == 0 {
+        out.valid = false
+        return false
     }
     if out.name[0] != 0 {
         out.valid = sh_pkg_validate_name(&out.name[0])

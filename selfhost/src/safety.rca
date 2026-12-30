@@ -69,6 +69,7 @@ struct ShVarTrack {
     is_secret: bool
     has_defer_free: bool
     escaped: bool
+    addr_taken: bool
     alias_group: i32
     local_ref_depth: i32 // >0 ise bu pointer bir yerel degiskenin adresini tasiyor
     scope_depth: i32
@@ -96,13 +97,14 @@ struct ShSafetyCtx {
     rep: *ShSafetyReport
     vars: [512]ShVarTrack
     var_count: u64
-    summaries: [512]ShFnSummary
+    summaries: [2048]ShFnSummary
     summary_count: u64
     scope_depth: i32
     unsafe_depth: i32
     next_alias_id: i32
     in_defer: bool
     in_call_arg: bool
+    in_loop_prepass: bool
     suppress_errors: bool
     current_fn: *ShDecl
 }
@@ -198,8 +200,21 @@ fn sh_saf_new_alias(ctx: *ShSafetyCtx) -> i32 {
     return ctx.next_alias_id
 }
 
+fn sh_saf_invalidate_addr_taken_ivs(ctx: *ShSafetyCtx) {
+    mut i: u64 = 0
+    while i < ctx.var_count {
+        if ctx.vars[i].addr_taken {
+            sh_iv_from_type(&ctx.vars[i].iv, ctx.vars[i].type_info)
+        }
+        i += 1
+    }
+}
+
 fn sh_saf_add(ctx: *ShSafetyCtx, name: *u8, state: i32, is_local: bool, is_param: bool, ty: *ShSemaType, line: i32, col: i32) -> *ShVarTrack {
-    if ctx.var_count >= 512 { return null }
+    if ctx.var_count >= 512 {
+        sh_saf_err_ex(ctx, line, col, "R0199", "Guvenlik motoru yerel degisken siniri (512) asildi", "Fonksiyonu kucuk parcalara bolun")
+        return null
+    }
     let v = &ctx.vars[ctx.var_count]
     sh_memset(v as *u8, 0, sizeof(ShVarTrack))
     v.name = name
@@ -262,10 +277,17 @@ fn sh_saf_is_unsafe_builtin(name: *u8) -> bool {
     if name == null { return false }
     if sh_streq(name, "inb") or sh_streq(name, "inw") or sh_streq(name, "inl") { return true }
     if sh_streq(name, "outb") or sh_streq(name, "outw") or sh_streq(name, "outl") { return true }
+    if sh_streq(name, "read_cr0") or sh_streq(name, "read_cr2") or sh_streq(name, "read_cr3") or sh_streq(name, "read_cr4") { return true }
     if sh_streq(name, "write_cr0") or sh_streq(name, "write_cr3") or sh_streq(name, "write_cr4") { return true }
-    if sh_streq(name, "invlpg") or sh_streq(name, "lgdt") or sh_streq(name, "lidt") or sh_streq(name, "ltr") { return true }
-    if sh_streq(name, "swapgs") or sh_streq(name, "wrmsr") or sh_streq(name, "wrfsbase") or sh_streq(name, "xsetbv") { return true }
-    if sh_streq(name, "irq_restore") { return true }
+    if sh_streq(name, "invlpg") or sh_streq(name, "lgdt") or sh_streq(name, "lidt") or sh_streq(name, "ltr") or sh_streq(name, "sgdt") or sh_streq(name, "sidt") { return true }
+    if sh_streq(name, "swapgs") or sh_streq(name, "rdmsr") or sh_streq(name, "wrmsr") or sh_streq(name, "rdfsbase") or sh_streq(name, "wrfsbase") { return true }
+    if sh_streq(name, "xgetbv") or sh_streq(name, "xsetbv") or sh_streq(name, "fxsave") or sh_streq(name, "fxrstor") { return true }
+    if sh_streq(name, "irq_save") or sh_streq(name, "irq_restore") { return true }
+    if sh_streq(name, "atomic_load_u32") or sh_streq(name, "atomic_load_u64") { return true }
+    if sh_streq(name, "atomic_store_u32") or sh_streq(name, "atomic_store_u64") { return true }
+    if sh_streq(name, "atomic_add_u32") or sh_streq(name, "atomic_add_u64") { return true }
+    if sh_streq(name, "atomic_sub_u32") or sh_streq(name, "atomic_sub_u64") { return true }
+    if sh_streq(name, "atomic_cas_u32") or sh_streq(name, "atomic_cas_u64") { return true }
     return false
 }
 
@@ -285,22 +307,11 @@ fn sh_saf_unwrap_cast(e: *ShExpr) -> *ShExpr {
     return cur
 }
 
-fn sh_saf_collect_summary_stmt(ctx: *ShSafetyCtx, fn_d: *ShDecl, s: *ShStmt, sum: *ShFnSummary) {
-    if s == null { return }
-    let k = s.kind
-    if k == STMT_BLOCK {
-        mut i: u64 = 0
-        while i < s.stmt_count {
-            let st = *((s.stmts as u64 + i * sizeof(*ShStmt)) as **ShStmt)
-            sh_saf_collect_summary_stmt(ctx, fn_d, st, sum)
-            i += 1
-        }
-    } elif k == STMT_UNSAFE or k == STMT_DEFER {
-        sh_saf_collect_summary_stmt(ctx, fn_d, s.body1, sum)
-    } elif k == STMT_EXPR and s.expr1 != null and s.expr1.kind == EXPR_CALL {
-        let ce = s.expr1
-        if ce.left != null and ce.left.kind == EXPR_IDENT and ce.arg_count >= 1 {
-            let cname = ce.left.name
+fn sh_saf_collect_summary_expr(ctx: *ShSafetyCtx, fn_d: *ShDecl, e: *ShExpr, sum: *ShFnSummary) {
+    if e == null { return }
+    if e.kind == EXPR_CALL {
+        if e.left != null and e.left.kind == EXPR_IDENT and e.arg_count >= 1 {
+            let cname = e.left.name
             mut frees_mask: u64 = 0
             if sh_saf_is_free_fn(cname) {
                 frees_mask = 1
@@ -310,9 +321,9 @@ fn sh_saf_collect_summary_stmt(ctx: *ShSafetyCtx, fn_d: *ShDecl, s: *ShStmt, sum
             }
             if frees_mask != 0 {
                 mut ai: u64 = 0
-                while ai < ce.arg_count and ai < 64 {
+                while ai < e.arg_count and ai < 64 {
                     if (frees_mask & (1 << ai)) != 0 {
-                        let a = sh_saf_unwrap_cast(*((ce.args as u64 + ai * sizeof(*ShExpr)) as **ShExpr))
+                        let a = sh_saf_unwrap_cast(*((e.args as u64 + ai * sizeof(*ShExpr)) as **ShExpr))
                         if a != null and a.kind == EXPR_IDENT {
                             mut pi: u64 = 0
                             while pi < fn_d.param_count and pi < 64 {
@@ -328,7 +339,60 @@ fn sh_saf_collect_summary_stmt(ctx: *ShSafetyCtx, fn_d: *ShDecl, s: *ShStmt, sum
                 }
             }
         }
+        mut i: u64 = 0
+        while i < e.arg_count {
+            sh_saf_collect_summary_expr(ctx, fn_d, *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr), sum)
+            i += 1
+        }
+    } elif e.kind == EXPR_BINARY {
+        sh_saf_collect_summary_expr(ctx, fn_d, e.left, sum)
+        sh_saf_collect_summary_expr(ctx, fn_d, e.right, sum)
+    } elif e.kind == EXPR_UNARY or e.kind == EXPR_CAST or e.kind == EXPR_FIELD or e.kind == EXPR_ENUM_INIT {
+        sh_saf_collect_summary_expr(ctx, fn_d, e.left, sum)
+    } elif e.kind == EXPR_IF {
+        sh_saf_collect_summary_expr(ctx, fn_d, e.left, sum)
+        sh_saf_collect_summary_expr(ctx, fn_d, e.right, sum)
+        sh_saf_collect_summary_expr(ctx, fn_d, e.extra, sum)
+    }
+}
+
+fn sh_saf_collect_summary_stmt(ctx: *ShSafetyCtx, fn_d: *ShDecl, s: *ShStmt, sum: *ShFnSummary) {
+    if s == null { return }
+    let k = s.kind
+    if k == STMT_BLOCK {
+        mut i: u64 = 0
+        while i < s.stmt_count {
+            let st = *((s.stmts as u64 + i * sizeof(*ShStmt)) as **ShStmt)
+            sh_saf_collect_summary_stmt(ctx, fn_d, st, sum)
+            i += 1
+        }
+    } elif k == STMT_UNSAFE or k == STMT_DEFER or k == STMT_WHILE or k == STMT_FOR_RANGE {
+        sh_saf_collect_summary_expr(ctx, fn_d, s.expr1, sum)
+        sh_saf_collect_summary_stmt(ctx, fn_d, s.body1, sum)
+    } elif k == STMT_IF {
+        sh_saf_collect_summary_expr(ctx, fn_d, s.expr1, sum)
+        sh_saf_collect_summary_stmt(ctx, fn_d, s.body1, sum)
+        mut ei: u64 = 0
+        while ei < s.elif_count {
+            let br = (s.elifs as u64 + ei * sizeof(ShElifBranch)) as *ShElifBranch
+            sh_saf_collect_summary_expr(ctx, fn_d, br.cond, sum)
+            sh_saf_collect_summary_stmt(ctx, fn_d, br.block, sum)
+            ei += 1
+        }
+        sh_saf_collect_summary_stmt(ctx, fn_d, s.body2, sum)
+    } elif k == STMT_MATCH {
+        sh_saf_collect_summary_expr(ctx, fn_d, s.expr1, sum)
+        mut ai: u64 = 0
+        while ai < s.arm_count {
+            let arm = (s.arms as u64 + ai * sizeof(ShMatchArm)) as *ShMatchArm
+            sh_saf_collect_summary_stmt(ctx, fn_d, arm.body, sum)
+            ai += 1
+        }
+    } elif k == STMT_EXPR or k == STMT_LET or k == STMT_ASSIGN {
+        sh_saf_collect_summary_expr(ctx, fn_d, s.expr1, sum)
+        sh_saf_collect_summary_expr(ctx, fn_d, s.expr2, sum)
     } elif k == STMT_RETURN and s.expr1 != null {
+        sh_saf_collect_summary_expr(ctx, fn_d, s.expr1, sum)
         let rv = sh_saf_unwrap_cast(s.expr1)
         if rv != null and rv.kind == EXPR_CALL and rv.left != null and rv.left.kind == EXPR_IDENT {
             if sh_saf_is_alloc_fn(rv.left.name) {
@@ -345,7 +409,7 @@ fn sh_saf_build_summaries(ctx: *ShSafetyCtx, prog: *ShProgram) {
     mut i: u64 = 0
     while i < prog.count {
         let d = *((prog.decls as u64 + i * sizeof(*ShDecl)) as **ShDecl)
-        if d.kind == DECL_FN and ctx.summary_count < 512 {
+        if d.kind == DECL_FN and ctx.summary_count < 2048 {
             let sum = &ctx.summaries[ctx.summary_count]
             sh_memset(sum as *u8, 0, sizeof(ShFnSummary))
             sum.name = d.name
@@ -355,9 +419,9 @@ fn sh_saf_build_summaries(ctx: *ShSafetyCtx, prog: *ShProgram) {
         }
         i += 1
     }
-    // 2 gecisli ozet toplama (sarmalayici free/alloc fonksiyonlari icin)
+    // 4 gecisli ozet toplama (derin sarmalayici free/alloc fonksiyonlari icin)
     mut pass: i32 = 0
-    while pass < 2 {
+    while pass < 4 {
         i = 0
         while i < ctx.summary_count {
             let d = ctx.summaries[i].decl
@@ -383,7 +447,23 @@ fn sh_saf_expr_is_secret(ctx: *ShSafetyCtx, e: *ShExpr) -> bool {
         return sh_saf_expr_is_secret(ctx, e.left)
     } elif e.kind == EXPR_INDEX {
         return sh_saf_expr_is_secret(ctx, e.left)
+    } elif e.kind == EXPR_IF {
+        return sh_saf_expr_is_secret(ctx, e.right) or sh_saf_expr_is_secret(ctx, e.extra)
     }
+    return false
+}
+
+fn sh_saf_type_bounds(t: *ShSemaType, out_lo: *i64, out_hi: *i64) -> bool {
+    if t == null { return false }
+    let k = t.kind
+    if k == STYPE_I8 { *out_lo = -128; *out_hi = 127; return true }
+    if k == STYPE_I16 { *out_lo = -32768; *out_hi = 32767; return true }
+    if k == STYPE_I32 { *out_lo = -2147483648; *out_hi = 2147483647; return true }
+    if k == STYPE_I64 or k == STYPE_UNTYPED_INT { *out_lo = -4000000000000000000; *out_hi = 4000000000000000000; return true }
+    if k == STYPE_U8 { *out_lo = 0; *out_hi = 255; return true }
+    if k == STYPE_U16 { *out_lo = 0; *out_hi = 65535; return true }
+    if k == STYPE_U32 { *out_lo = 0; *out_hi = 4294967295; return true }
+    if k == STYPE_U64 or k == STYPE_USIZE { *out_lo = 0; *out_hi = 4000000000000000000; return true }
     return false
 }
 
@@ -391,7 +471,7 @@ fn sh_saf_eval_interval(ctx: *ShSafetyCtx, e: *ShExpr, out: *ShInterval) {
     sh_iv_unknown(out)
     if e == null { return }
     mut cv: i64 = 0
-    if sh_sema_eval_const_int(ctx.sema, e, &cv) {
+    if e.kind != EXPR_CAST and sh_sema_eval_const_int(ctx.sema, e, &cv) {
         sh_iv_exact(out, cv)
         return
     }
@@ -406,11 +486,25 @@ fn sh_saf_eval_interval(ctx: *ShSafetyCtx, e: *ShExpr, out: *ShInterval) {
         return
     }
     if e.kind == EXPR_CAST {
-        sh_saf_eval_interval(ctx, e.left, out)
+        mut inner: ShInterval
+        sh_saf_eval_interval(ctx, e.left, &inner)
         let dt = sh_sema_get_expr_type(ctx.sema, e)
-        if dt != null and dt.has_range {
-            sh_iv_range(out, dt.range_min, dt.range_max)
+        let st = sh_sema_get_expr_type(ctx.sema, e.left)
+        // Yalnizca deger hedef tipin sinirlari icindeyse araligi koru (daraltma/isaret degisimi tasmasi engellenir)
+        mut tlo: i64 = 0
+        mut thi: i64 = 0
+        if inner.known and dt != null and sh_saf_type_bounds(dt, &tlo, &thi) {
+            if inner.lo >= tlo and inner.hi <= thi {
+                out.known = true; out.lo = inner.lo; out.hi = inner.hi; out.nonzero = inner.nonzero
+                return
+            }
         }
+        // Ayni isaretli genisletmede nonzero korunabilir
+        if dt != null and st != null and sh_sema_is_int(dt) and sh_sema_is_int(st) and dt.size >= st.size and sh_sema_is_signed(dt) == sh_sema_is_signed(st) {
+            out.known = inner.known; out.lo = inner.lo; out.hi = inner.hi; out.nonzero = inner.nonzero
+            return
+        }
+        sh_iv_from_type(out, dt)
         return
     }
     if e.kind == EXPR_BINARY {
@@ -430,30 +524,34 @@ fn sh_saf_eval_interval(ctx: *ShSafetyCtx, e: *ShExpr, out: *ShInterval) {
             // Tasmayi onlemek icin guvenli sinir araliginda hesapla (-1e15..1e15)
             let lim: i64 = 1000000000000000
             if lv.lo > -lim and lv.hi < lim and rv.lo > -lim and rv.hi < lim {
+                mut rlo: i64 = 0
+                mut rhi: i64 = 0
+                mut valid: bool = false
                 if e.op == BIN_ADD or e.op == BIN_ADD_WRAP {
-                    sh_iv_range(out, lv.lo + rv.lo, lv.hi + rv.hi)
+                    rlo = lv.lo + rv.lo; rhi = lv.hi + rv.hi; valid = true
                 } elif e.op == BIN_SUB or e.op == BIN_SUB_WRAP {
-                    sh_iv_range(out, lv.lo - rv.hi, lv.hi - rv.lo)
+                    rlo = lv.lo - rv.hi; rhi = lv.hi - rv.lo; valid = true
                 } elif (e.op == BIN_MUL or e.op == BIN_MUL_WRAP) and lv.lo >= 0 and rv.lo >= 0 and lv.hi < 10000000 and rv.hi < 10000000 {
-                    sh_iv_range(out, lv.lo * rv.lo, lv.hi * rv.hi)
+                    rlo = lv.lo * rv.lo; rhi = lv.hi * rv.hi; valid = true
+                }
+                if valid {
+                    // Sarma (+%, -%, *%) islemlerinde sonuc tip sinirini asarsa aralik gecerli degildir!
+                    if e.op == BIN_ADD_WRAP or e.op == BIN_SUB_WRAP or e.op == BIN_MUL_WRAP {
+                        let et = sh_sema_get_expr_type(ctx.sema, e)
+                        mut tlo: i64 = 0
+                        mut thi: i64 = 0
+                        if et != null and sh_saf_type_bounds(et, &tlo, &thi) and rlo >= tlo and rhi <= thi {
+                            sh_iv_range(out, rlo, rhi)
+                        } else {
+                            sh_iv_from_type(out, et)
+                        }
+                    } else {
+                        sh_iv_range(out, rlo, rhi)
+                    }
                 }
             }
         }
     }
-}
-
-fn sh_saf_type_bounds(t: *ShSemaType, out_lo: *i64, out_hi: *i64) -> bool {
-    if t == null { return false }
-    let k = t.kind
-    if k == STYPE_I8 { *out_lo = -128; *out_hi = 127; return true }
-    if k == STYPE_I16 { *out_lo = -32768; *out_hi = 32767; return true }
-    if k == STYPE_I32 { *out_lo = -2147483648; *out_hi = 2147483647; return true }
-    if k == STYPE_I64 or k == STYPE_UNTYPED_INT { *out_lo = -4000000000000000000; *out_hi = 4000000000000000000; return true }
-    if k == STYPE_U8 { *out_lo = 0; *out_hi = 255; return true }
-    if k == STYPE_U16 { *out_lo = 0; *out_hi = 65535; return true }
-    if k == STYPE_U32 { *out_lo = 0; *out_hi = 4294967295; return true }
-    if k == STYPE_U64 or k == STYPE_USIZE { *out_lo = 0; *out_hi = 4000000000000000000; return true }
-    return false
 }
 
 fn sh_saf_require_unsafe(ctx: *ShSafetyCtx, line: i32, col: i32, code: *u8, msg: *u8) {
@@ -466,6 +564,10 @@ fn sh_saf_require_unsafe(ctx: *ShSafetyCtx, line: i32, col: i32, code: *u8, msg:
 fn sh_saf_free_alias_group(ctx: *ShSafetyCtx, v: *ShVarTrack, line: i32, col: i32) {
     if v == null { return }
     if ctx.in_defer {
+        if v.has_defer_free or v.state == VSTATE_FREED or v.state == VSTATE_MAYBE_FREED {
+            sh_saf_err_ex(ctx, line, col, "R0102", "Cift serbest birakma (double-free): defer icinde zaten serbest birakilmis/planlanmis kaynak", "Ayni kaynagi iki kez free/defer free etmeyin")
+            return
+        }
         let grp = v.alias_group
         mut i: u64 = 0
         while i < ctx.var_count {
@@ -474,8 +576,8 @@ fn sh_saf_free_alias_group(ctx: *ShSafetyCtx, v: *ShVarTrack, line: i32, col: i3
         }
         return
     }
-    if v.state == VSTATE_FREED or v.state == VSTATE_MAYBE_FREED {
-        sh_saf_err_ex(ctx, line, col, "R0102", "Cift serbest birakma (double-free) veya olasi double-free hatasi", "Kaynak daha once (veya bir dalda/dongu turunda) serbest birakildi")
+    if v.state == VSTATE_FREED or v.state == VSTATE_MAYBE_FREED or v.has_defer_free {
+        sh_saf_err_ex(ctx, line, col, "R0102", "Cift serbest birakma (double-free) veya olasi double-free hatasi", "Kaynak daha once (veya bir dalda/dongu turunda/defer'de) serbest birakildi")
         return
     }
     let grp = v.alias_group
@@ -512,6 +614,33 @@ fn sh_saf_is_local_addr(ctx: *ShSafetyCtx, e: *ShExpr) -> i32 {
     } elif u.kind == EXPR_IDENT {
         let v = sh_saf_find(ctx, u.name)
         if v != null and v.local_ref_depth > 0 { return v.local_ref_depth }
+    } elif u.kind == EXPR_IF {
+        let d1 = sh_saf_is_local_addr(ctx, u.right)
+        let d2 = sh_saf_is_local_addr(ctx, u.extra)
+        if d1 > d2 { return d1 }
+        return d2
+    } elif u.kind == EXPR_STRUCT_LIT {
+        mut mx: i32 = 0
+        mut i: u64 = 0
+        while i < u.field_count {
+            let fi = (u.fields as u64 + i * sizeof(ShFieldInit)) as *ShFieldInit
+            let d = sh_saf_is_local_addr(ctx, fi.value)
+            if d > mx { mx = d }
+            i += 1
+        }
+        return mx
+    } elif u.kind == EXPR_ARRAY_LIT {
+        mut mx: i32 = 0
+        mut i: u64 = 0
+        while i < u.arg_count {
+            let el = *((u.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
+            let d = sh_saf_is_local_addr(ctx, el)
+            if d > mx { mx = d }
+            i += 1
+        }
+        return mx
+    } elif u.kind == EXPR_ENUM_INIT {
+        return sh_saf_is_local_addr(ctx, u.left)
     }
     return 0
 }
@@ -534,15 +663,16 @@ fn sh_saf_apply_cond_narrow(ctx: *ShSafetyCtx, cond: *ShExpr, truthy: bool) {
     }
     if cond.kind != EXPR_BINARY { return }
 
-    let l = sh_saf_unwrap_cast(cond.left)
-    let r = sh_saf_unwrap_cast(cond.right)
+    // Daraltici veya isaret degistiren cast'lari asla acma (orn. (x as u8) == 1 x'i daraltamaz!)
     let op = cond.op
 
     // Null daraltma: p == null / p != null
-    if (op == BIN_EQ or op == BIN_NEQ) and l != null and r != null {
+    if (op == BIN_EQ or op == BIN_NEQ) and cond.left != null and cond.right != null {
+        let nl = cond.left
+        let nr = cond.right
         mut vname: *u8 = null
-        if l.kind == EXPR_IDENT and r.kind == EXPR_NULL { vname = l.name }
-        elif r.kind == EXPR_IDENT and l.kind == EXPR_NULL { vname = r.name }
+        if nl.kind == EXPR_IDENT and nr.kind == EXPR_NULL { vname = nl.name }
+        elif nr.kind == EXPR_IDENT and nl.kind == EXPR_NULL { vname = nr.name }
         if vname != null {
             let cv = sh_saf_find(ctx, vname)
             if cv != null and cv.state != VSTATE_FREED and cv.state != VSTATE_MAYBE_FREED {
@@ -554,11 +684,14 @@ fn sh_saf_apply_cond_narrow(ctx: *ShSafetyCtx, cond: *ShExpr, truthy: bool) {
         }
     }
 
-    // Aralik ve sifir-degil daraltma: x < C, x <= C, x > C, x >= C, x != 0, x == C
-    if l != null and l.kind == EXPR_IDENT {
-        let v = sh_saf_find(ctx, l.name)
+    // Aralik ve sifir-degil daraltma: yalnizca dogrudan degisken (EXPR_IDENT) uzerinde!
+    if cond.left != null and cond.left.kind == EXPR_IDENT {
+        let v = sh_saf_find(ctx, cond.left.name)
         mut cval: i64 = 0
-        if v != null and sh_sema_eval_const_int(ctx.sema, r, &cval) {
+        if v != null and cond.right != null and cond.right.kind != EXPR_CAST and sh_sema_eval_const_int(ctx.sema, cond.right, &cval) {
+            // Isaretsiz tiplerde negatif sabit veya cok buyuk sabitlerle isaretli daraltma yapma
+            if v.type_info != null and not sh_sema_is_signed(v.type_info) and cval < 0 { return }
+            if cval <= -4000000000000000000 or cval >= 4000000000000000000 { return }
             mut eff_op = op
             if not truthy {
                 if op == BIN_LT { eff_op = BIN_GE }
@@ -568,6 +701,9 @@ fn sh_saf_apply_cond_narrow(ctx: *ShSafetyCtx, cond: *ShExpr, truthy: bool) {
                 elif op == BIN_EQ { eff_op = BIN_NEQ }
                 elif op == BIN_NEQ { eff_op = BIN_EQ }
             }
+            mut base_lo: i64 = -4000000000000000000
+            mut base_hi: i64 = 4000000000000000000
+            if v.type_info != null { sh_saf_type_bounds(v.type_info, &base_lo, &base_hi) }
             if eff_op == BIN_NEQ and cval == 0 {
                 v.iv.nonzero = true
             } elif eff_op == BIN_EQ {
@@ -576,28 +712,28 @@ fn sh_saf_apply_cond_narrow(ctx: *ShSafetyCtx, cond: *ShExpr, truthy: bool) {
                 if v.iv.known {
                     if cval - 1 < v.iv.hi { v.iv.hi = cval - 1 }
                 } else {
-                    v.iv.known = true; v.iv.lo = -4000000000000000000; v.iv.hi = cval - 1
+                    v.iv.known = true; v.iv.lo = base_lo; v.iv.hi = cval - 1
                 }
                 if v.iv.hi < 0 { v.iv.nonzero = true }
             } elif eff_op == BIN_LE {
                 if v.iv.known {
                     if cval < v.iv.hi { v.iv.hi = cval }
                 } else {
-                    v.iv.known = true; v.iv.lo = -4000000000000000000; v.iv.hi = cval
+                    v.iv.known = true; v.iv.lo = base_lo; v.iv.hi = cval
                 }
                 if v.iv.hi < 0 { v.iv.nonzero = true }
             } elif eff_op == BIN_GT {
                 if v.iv.known {
                     if cval + 1 > v.iv.lo { v.iv.lo = cval + 1 }
                 } else {
-                    v.iv.known = true; v.iv.lo = cval + 1; v.iv.hi = 4000000000000000000
+                    v.iv.known = true; v.iv.lo = cval + 1; v.iv.hi = base_hi
                 }
                 if v.iv.lo > 0 { v.iv.nonzero = true }
             } elif eff_op == BIN_GE {
                 if v.iv.known {
                     if cval > v.iv.lo { v.iv.lo = cval }
                 } else {
-                    v.iv.known = true; v.iv.lo = cval; v.iv.hi = 4000000000000000000
+                    v.iv.known = true; v.iv.lo = cval; v.iv.hi = base_hi
                 }
                 if v.iv.lo > 0 { v.iv.nonzero = true }
             }
@@ -607,7 +743,8 @@ fn sh_saf_apply_cond_narrow(ctx: *ShSafetyCtx, cond: *ShExpr, truthy: bool) {
 
 fn sh_saf_stmt_terminates(s: *ShStmt) -> bool {
     if s == null { return false }
-    if s.kind == STMT_RETURN or s.kind == STMT_BREAK or s.kind == STMT_CONTINUE { return true }
+    // Yalnizca STMT_RETURN kesin fonksiyon cikisidir; break/continue dongu sonrasi/basina aktarir!
+    if s.kind == STMT_RETURN { return true }
     if s.kind == STMT_UNSAFE { return sh_saf_stmt_terminates(s.body1) }
     if s.kind == STMT_BLOCK and s.stmt_count > 0 {
         let last = *((s.stmts as u64 + (s.stmt_count - 1) * sizeof(*ShStmt)) as **ShStmt)
@@ -616,24 +753,44 @@ fn sh_saf_stmt_terminates(s: *ShStmt) -> bool {
     return false
 }
 
+fn sh_saf_consume_linear_expr(ctx: *ShSafetyCtx, e: *ShExpr, line: i32) {
+    let u = sh_saf_unwrap_cast(e)
+    if u != null and u.kind == EXPR_IDENT {
+        let v = sh_saf_find(ctx, u.name)
+        if v != null and v.is_linear {
+            v.state = VSTATE_FREED
+            v.free_line = line
+        }
+    }
+}
+
 fn sh_saf_check_call_expr(ctx: *ShSafetyCtx, e: *ShExpr) {
     mut fname: *u8 = null
     if e.left != null and e.left.kind == EXPR_IDENT { fname = e.left.name }
     if fname != null and sh_saf_is_unsafe_builtin(fname) {
-        sh_saf_require_unsafe(ctx, e.line, e.col, "R0116", "Donanim / CPU ayricalikli intrinsic cagrisi 'unsafe' gerektirir")
+        sh_saf_require_unsafe(ctx, e.line, e.col, "R0116", "Donanim / CPU ayricalikli veya ham bellek intrinsic cagrisi 'unsafe' gerektirir")
     }
     if fname != null and sh_saf_is_free_fn(fname) {
         sh_saf_require_unsafe(ctx, e.line, e.col, "R0113", "Ham free/kfree cagrisi 'unsafe' gerektirir")
         if e.arg_count >= 1 {
-            let a0 = sh_saf_unwrap_cast(*((e.args as u64) as **ShExpr))
+            let raw_a0 = *((e.args as u64) as **ShExpr)
+            let a0 = sh_saf_unwrap_cast(raw_a0)
             if a0 != null and a0.kind == EXPR_IDENT {
                 let v = sh_saf_find(ctx, a0.name)
                 sh_saf_free_alias_group(ctx, v, e.line, e.col)
+            } else {
+                sh_saf_check_expr(ctx, raw_a0, false)
             }
         }
         return
     }
     sh_saf_check_expr(ctx, e.left, false)
+    // Dolayli fonksiyon isaretcisi veya >2048 fonksiyon durumunda tip uzerinden unsafe/extern kontrolu
+    let callee_t = sh_sema_get_expr_type(ctx.sema, e.left)
+    if callee_t != null and callee_t.kind == STYPE_FN and (callee_t.is_unsafe_fn or callee_t.is_extern) {
+        sh_saf_require_unsafe(ctx, e.line, e.col, "R0113", "'unsafe fn' veya 'extern \"C\"' fonksiyon cagrisi 'unsafe' blogu gerektirir")
+    }
+
     let prev_ca = ctx.in_call_arg
     ctx.in_call_arg = true
     mut i: u64 = 0
@@ -643,6 +800,7 @@ fn sh_saf_check_call_expr(ctx: *ShSafetyCtx, e: *ShExpr) {
         i += 1
     }
     ctx.in_call_arg = prev_ca
+
     if fname != null {
         let sum = sh_saf_find_summary(ctx, fname)
         if sum != null {
@@ -663,7 +821,7 @@ fn sh_saf_check_call_expr(ctx: *ShSafetyCtx, e: *ShExpr) {
                                 if aiv.lo < pty.range_min or aiv.hi > pty.range_max {
                                     sh_saf_err_ex(ctx, arg.line, arg.col, "R0125", "Arguman parametre deger araligini ihlal ediyor", "Parametrenin bekledigi aralik sinirlarini saglayin")
                                 }
-                            } elif ctx.cfg.strict_proof {
+                            } else {
                                 sh_saf_err_ex(ctx, arg.line, arg.col, "R0125", "Argumanin parametre deger araliginda oldugu kanitlanamadi", "Aralik kontrolu ekleyin")
                             }
                         }
@@ -676,11 +834,7 @@ fn sh_saf_check_call_expr(ctx: *ShSafetyCtx, e: *ShExpr) {
                         }
                     }
                     if pty != null and pty.kind == STYPE_STRUCT and pty.struct_info != null and pty.struct_info.is_linear {
-                        let au = sh_saf_unwrap_cast(arg)
-                        if au != null and au.kind == EXPR_IDENT {
-                            let av = sh_saf_find(ctx, au.name)
-                            if av != null { av.state = VSTATE_FREED; av.free_line = e.line }
-                        }
+                        sh_saf_consume_linear_expr(ctx, arg, e.line)
                     }
                     pi += 1
                 }
@@ -700,6 +854,8 @@ fn sh_saf_check_call_expr(ctx: *ShSafetyCtx, e: *ShExpr) {
             }
         }
     }
+    // Adresi alinmis herhangi bir yerel degisken fonksiyon cagrisiyla degismis olabilir
+    sh_saf_invalidate_addr_taken_ivs(ctx)
 }
 
 fn sh_saf_check_short_circuit(ctx: *ShSafetyCtx, e: *ShExpr) {
@@ -715,7 +871,23 @@ fn sh_saf_check_short_circuit(ctx: *ShSafetyCtx, e: *ShExpr) {
     else { sh_saf_apply_cond_narrow(ctx, e.left, false) }
     sh_saf_check_expr(ctx, e.right, false)
     if saved != null and nvars > 0 {
-        sh_memcpy((&ctx.vars[0]) as *u8, saved as *u8, snap_sz)
+        // Sag taraf kosullu calistigi icin yan etkileri (free/linear) koru, daraltmalari geri al
+        mut si: u64 = 0
+        while si < nvars {
+            let sv = (saved as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
+            let rhs_st = ctx.vars[si].state
+            let rhs_df = ctx.vars[si].has_defer_free
+            let rhs_esc = ctx.vars[si].escaped
+            let rhs_at = ctx.vars[si].addr_taken
+            sh_memcpy((&ctx.vars[si]) as *u8, sv as *u8, sizeof(ShVarTrack))
+            if rhs_st == VSTATE_FREED or rhs_st == VSTATE_MAYBE_FREED {
+                ctx.vars[si].state = sh_saf_merge_state(sv.state, rhs_st)
+            }
+            ctx.vars[si].has_defer_free = sv.has_defer_free and rhs_df
+            ctx.vars[si].escaped = sv.escaped and rhs_esc
+            ctx.vars[si].addr_taken = sv.addr_taken or rhs_at
+            si += 1
+        }
     }
 }
 
@@ -763,11 +935,11 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
             if riv.known and riv.lo == 0 and riv.hi == 0 {
                 sh_saf_err_ex(ctx, e.line, e.col, "R0122", "Sifira bolme/mod alma hatasi: bolen kesinlikle 0", "Bolenin sifir olmadigini garanti edin")
             } elif riv.nonzero {
-                if not e.div_proven {
+                if not ctx.in_loop_prepass and not e.div_proven {
                     e.div_proven = true
                     ctx.rep.proven_div_count += 1
                 }
-            } elif ctx.cfg.strict_proof {
+            } elif not ctx.in_loop_prepass and ctx.cfg.strict_proof {
                 sh_saf_err_ex(ctx, e.line, e.col, "R0123", "Strict-proof hatasi: bolenin sifir olmadigi statik olarak kanitlanamadi", "'i64 != 0' tipi veya 'if d != 0' korumasi ekleyin")
             }
         }
@@ -787,7 +959,7 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
             sh_saf_eval_interval(ctx, e, &res_iv)
             if res_iv.known and sh_saf_type_bounds(et, &tlo, &thi) {
                 if res_iv.lo >= tlo and res_iv.hi <= thi {
-                    if not e.overflow_proven {
+                    if not ctx.in_loop_prepass and not e.overflow_proven {
                         e.overflow_proven = true
                         ctx.rep.proven_overflow_count += 1
                     }
@@ -808,15 +980,23 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
                     if v.state == VSTATE_FREED or v.state == VSTATE_MAYBE_FREED {
                         sh_saf_err_ex(ctx, e.line, e.col, "R0101", "Use-after-free hatasi: serbest birakilmis degiskenin adresi aliniyor", "Serbest birakilan degiskenin adresini almayin")
                     }
-                    // &s sadece fonksiyon cagrilarinda (init/out-param) baslatilmis sayilir; tek basina &x baslatmaz!
-                    sh_iv_unknown(&v.iv)
+                    v.addr_taken = true
+                    sh_iv_from_type(&v.iv, v.type_info)
                     if ctx.in_call_arg and (v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT) {
                         v.state = VSTATE_INIT
                         v.field_init_mask = 0xFFFFFFFFFFFFFFFF
+                    } elif not ctx.in_call_arg and (v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT) {
+                        sh_saf_err_ex(ctx, e.line, e.col, "R0103", "Baslatilmamis degiskenin adresi (&x) aliniyor", "Once degiskene ilk deger atayin")
+                    }
+                } else {
+                    let gsym = sh_sema_lookup_global(ctx.sema, e.left.name)
+                    if gsym != null and gsym.kind == SYM_VAR and gsym.is_global and gsym.is_mut {
+                        sh_saf_require_unsafe(ctx, e.line, e.col, "R0115", "Degistirilebilir global (static mut) adresini alma 'unsafe' gerektirir")
                     }
                 }
             } elif e.left != null and e.left.kind == EXPR_INDEX and e.left.left != null and e.left.left.kind == EXPR_IDENT {
                 let v = sh_saf_find(ctx, e.left.left.name)
+                if v != null { v.addr_taken = true }
                 if ctx.in_call_arg and v != null and (v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT) {
                     v.state = VSTATE_INIT
                 }
@@ -831,8 +1011,8 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
         sh_saf_check_expr(ctx, e.left, is_deref_target)
         let st = sh_sema_get_expr_type(ctx.sema, e.left)
         let dt = sh_sema_get_expr_type(ctx.sema, e)
-        if dt != null and dt.kind == STYPE_PTR and st != null and sh_sema_is_int(st) {
-            sh_saf_require_unsafe(ctx, e.line, e.col, "R0111", "Tamsayidan ham pointer'a donusum (int as *T) 'unsafe' gerektirir")
+        if dt != null and (dt.kind == STYPE_PTR or dt.kind == STYPE_REF or dt.kind == STYPE_OPT or dt.kind == STYPE_FN) and st != null and sh_sema_is_int(st) {
+            sh_saf_require_unsafe(ctx, e.line, e.col, "R0111", "Tamsayidan isaretciye donusum (int as *T) 'unsafe' gerektirir")
         }
     } elif k == EXPR_INDEX {
         let tt = sh_sema_get_expr_type(ctx.sema, e.left)
@@ -855,15 +1035,19 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
                 if iiv.hi < 0 or iiv.lo >= alen {
                     sh_saf_err_ex(ctx, e.line, e.col, "R0120", "Dizi sinir asimi (out-of-bounds): indeks kesinlikle dizi sinirlari disinda", "Indeks [0..N) araliginda olmalidir")
                 } elif iiv.lo >= 0 and iiv.hi < alen {
-                    if not e.bounds_proven {
+                    if not ctx.in_loop_prepass and not e.bounds_proven {
                         e.bounds_proven = true
                         ctx.rep.proven_bounds_count += 1
                     }
-                } elif ctx.cfg.strict_proof {
+                } elif not ctx.in_loop_prepass and ctx.cfg.strict_proof {
                     sh_saf_err_ex(ctx, e.line, e.col, "R0121", "Strict-proof hatasi: dizi indeksinin [0..N) icinde oldugu statik kanitlanamadi", "Aralik tipi (usize[0..N]) veya 'if i >= 0 and i < N' korumasi ekleyin")
                 }
-            } elif ctx.cfg.strict_proof {
+            } elif not ctx.in_loop_prepass and ctx.cfg.strict_proof {
                 sh_saf_err_ex(ctx, e.line, e.col, "R0121", "Strict-proof hatasi: dinamik dizi indeksi sinir icinde kanitlanamadi", "Indeksi aralik tipi veya if kosulu ile sinirlandirin")
+            }
+        } elif tt != null and tt.kind == STYPE_SLICE {
+            if not ctx.in_loop_prepass and ctx.cfg.strict_proof {
+                sh_saf_err_ex(ctx, e.line, e.col, "R0121", "Strict-proof hatasi: dinamik slice indeksi statik olarak kanitlanamadi", "Sabit boyutlu dizi veya acik sinir kontrolu kullanin")
             }
         }
     } elif k == EXPR_FIELD {
@@ -909,6 +1093,7 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
         while i < e.field_count {
             let fi = (e.fields as u64 + i * sizeof(ShFieldInit)) as *ShFieldInit
             sh_saf_check_expr(ctx, fi.value, false)
+            sh_saf_consume_linear_expr(ctx, fi.value, e.line)
             i += 1
         }
     } elif k == EXPR_ARRAY_LIT {
@@ -916,10 +1101,14 @@ fn sh_saf_check_expr(ctx: *ShSafetyCtx, e: *ShExpr, is_deref_target: bool) {
         while i < e.arg_count {
             let el = *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr)
             sh_saf_check_expr(ctx, el, false)
+            sh_saf_consume_linear_expr(ctx, el, e.line)
             i += 1
         }
     } elif k == EXPR_ENUM_INIT {
-        if e.left != null { sh_saf_check_expr(ctx, e.left, false) }
+        if e.left != null {
+            sh_saf_check_expr(ctx, e.left, false)
+            sh_saf_consume_linear_expr(ctx, e.left, e.line)
+        }
     } elif k == EXPR_IF {
         sh_saf_check_expr(ctx, e.left, false)
         if sh_saf_expr_is_secret(ctx, e.left) {
@@ -952,18 +1141,47 @@ fn sh_saf_pop_scope(ctx: *ShSafetyCtx, saved: u64) {
     }
 }
 
+fn sh_saf_merge_var_into(dst: *ShVarTrack, src: *ShVarTrack) {
+    dst.state = sh_saf_merge_state(dst.state, src.state)
+    mut miv: ShInterval
+    sh_iv_merge(&dst.iv, &src.iv, &miv)
+    dst.iv.known = miv.known; dst.iv.lo = miv.lo; dst.iv.hi = miv.hi; dst.iv.nonzero = miv.nonzero
+    dst.escaped = dst.escaped and src.escaped
+    dst.has_defer_free = dst.has_defer_free and src.has_defer_free
+    dst.field_init_mask = dst.field_init_mask & src.field_init_mask
+    if src.local_ref_depth > dst.local_ref_depth { dst.local_ref_depth = src.local_ref_depth }
+    dst.addr_taken = dst.addr_taken or src.addr_taken
+    dst.is_secret = dst.is_secret or src.is_secret
+}
+
 fn sh_saf_merge_snaps(ctx: *ShSafetyCtx, snap: *ShVarTrack, nvars: u64) {
     mut si: u64 = 0
     while si < nvars {
         let ts = (snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
-        ctx.vars[si].state = sh_saf_merge_state(ctx.vars[si].state, ts.state)
-        mut miv: ShInterval
-        sh_iv_merge(&ctx.vars[si].iv, &ts.iv, &miv)
-        ctx.vars[si].iv.known = miv.known; ctx.vars[si].iv.lo = miv.lo; ctx.vars[si].iv.hi = miv.hi; ctx.vars[si].iv.nonzero = miv.nonzero
-        ctx.vars[si].escaped = ctx.vars[si].escaped and ts.escaped
-        ctx.vars[si].has_defer_free = ctx.vars[si].has_defer_free and ts.has_defer_free
+        sh_saf_merge_var_into(&ctx.vars[si], ts)
         si += 1
     }
+}
+
+fn sh_saf_struct_lit_init_mask(st: *ShSemaStruct, e: *ShExpr) -> u64 {
+    if st == null or e == null or e.kind != EXPR_STRUCT_LIT { return 0xFFFFFFFFFFFFFFFF }
+    if st.field_count == 0 or st.field_count > 64 { return 0xFFFFFFFFFFFFFFFF }
+    mut mask: u64 = 0
+    mut i: u64 = 0
+    while i < e.field_count {
+        let fi = (e.fields as u64 + i * sizeof(ShFieldInit)) as *ShFieldInit
+        mut j: u64 = 0
+        while j < st.field_count and j < 64 {
+            let sf = (st.fields as u64 + j * sizeof(ShSemaField)) as *ShSemaField
+            if sh_streq(sf.name, fi.name) {
+                mask = mask | (1 << j)
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return mask
 }
 
 fn sh_saf_check_let_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
@@ -983,12 +1201,25 @@ fn sh_saf_check_let_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
     }
     let vt = sh_saf_add(ctx, s.name, st, not s.is_static, false, vtype, s.line, s.col)
     if vt != null and s.expr1 != null {
-        vt.field_init_mask = 0xFFFFFFFFFFFFFFFF
+        if vtype != null and vtype.kind == STYPE_STRUCT and vtype.struct_info != null and s.expr1.kind == EXPR_STRUCT_LIT {
+            vt.field_init_mask = sh_saf_struct_lit_init_mask(vtype.struct_info, s.expr1)
+        } else {
+            vt.field_init_mask = 0xFFFFFFFFFFFFFFFF
+        }
         mut eiv: ShInterval
         sh_saf_eval_interval(ctx, s.expr1, &eiv)
         if vtype != null and vtype.has_range {
-            if eiv.known and (eiv.lo < vtype.range_min or eiv.hi > vtype.range_max) {
-                sh_saf_err_ex(ctx, s.line, s.col, "R0125", "Ilk deger degiskenin deger araligini asiyor", "Deger araligi sinirlari icinde deger atayin")
+            if eiv.known {
+                if eiv.lo < vtype.range_min or eiv.hi > vtype.range_max {
+                    sh_saf_err_ex(ctx, s.line, s.col, "R0125", "Ilk deger degiskenin deger araligini asiyor", "Deger araligi sinirlari icinde deger atayin")
+                }
+            } else {
+                sh_saf_err_ex(ctx, s.line, s.col, "R0125", "Ilk degerin aralik sinirlarinda oldugu kanitlanamadi", "Aralik kontrolu ekleyin")
+            }
+        }
+        if vtype != null and vtype.is_nonzero {
+            if not eiv.nonzero {
+                sh_saf_err_ex(ctx, s.line, s.col, "R0122", "Sifir olamayan (!= 0) degiskene sifir olabilecek deger ataniyor", "Once 'if x != 0' ile daraltin")
             }
         }
         if eiv.known {
@@ -999,8 +1230,14 @@ fn sh_saf_check_let_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
         if u != null and u.kind == EXPR_IDENT {
             let src_v = sh_saf_find(ctx, u.name)
             if src_v != null {
+                if vtype != null and vtype.kind == STYPE_STRUCT {
+                    vt.field_init_mask = src_v.field_init_mask
+                }
                 if vtype != null and (vtype.kind == STYPE_PTR or vtype.kind == STYPE_REF or vtype.kind == STYPE_OPT) {
                     vt.alias_group = src_v.alias_group
+                    if src_v.state == VSTATE_NULL or src_v.state == VSTATE_MAYBE_NULL {
+                        vt.state = src_v.state
+                    }
                 }
                 if src_v.state == VSTATE_OWNED {
                     src_v.escaped = true
@@ -1018,6 +1255,18 @@ fn sh_saf_check_let_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
 
 fn sh_saf_check_assign_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
     sh_saf_check_expr(ctx, s.expr2, false)
+    if s.op == ASSIGN_DIV_EQ {
+        if sh_saf_expr_is_secret(ctx, s.expr1) or sh_saf_expr_is_secret(ctx, s.expr2) {
+            sh_saf_err_ex(ctx, s.line, s.col, "R0132", "Sabit-zamanli ihlal: 'secret' deger ile '/=' bolme islemi yasaktir", "Sabit-zamanli islem kullanin")
+        }
+        mut div_iv: ShInterval
+        sh_saf_eval_interval(ctx, s.expr2, &div_iv)
+        if div_iv.known and div_iv.lo == 0 and div_iv.hi == 0 {
+            sh_saf_err_ex(ctx, s.line, s.col, "R0122", "Bilesik bolme (/=) sifira bolme hatasi", "Bolen 0 olamaz")
+        } elif not div_iv.nonzero and not ctx.in_loop_prepass and ctx.cfg.strict_proof {
+            sh_saf_err_ex(ctx, s.line, s.col, "R0123", "Strict-proof hatasi: '/=' boleninin sifir olmadigi kanitlanamadi", "'if d != 0' korumasi ekleyin")
+        }
+    }
     let tgt = s.expr1
     if tgt != null and tgt.kind == EXPR_IDENT {
         let v = sh_saf_find(ctx, tgt.name)
@@ -1028,14 +1277,22 @@ fn sh_saf_check_assign_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
                 } elif v.state == VSTATE_FREED or v.state == VSTATE_MAYBE_FREED {
                     sh_saf_err_ex(ctx, tgt.line, tgt.col, "R0101", "Use-after-free: serbest birakilmis degiskene bilesik atama", "Serbest birakilan bellegi kullanmayin")
                 }
-                sh_iv_unknown(&v.iv)
+                sh_iv_from_type(&v.iv, v.type_info)
             } else {
+                // Tuketilmemis @linear kaynagin uzerine yazmak kaynak sizintisidir!
+                if v.is_linear and v.state != VSTATE_FREED and v.state != VSTATE_UNINIT and not v.escaped and not v.has_defer_free {
+                    sh_saf_err_ex(ctx, s.line, s.col, "R0105", "Lineer kaynak sizintisi: tuketilmemis @linear degiskenin uzerine yeni deger ataniyor", "Once mevcut kaynagi tuketin")
+                }
                 let u = sh_saf_unwrap_cast(s.expr2)
                 if u != null and u.kind == EXPR_NULL { v.state = VSTATE_NULL }
                 elif sh_saf_is_alloc_expr(ctx, s.expr2) { v.state = VSTATE_OWNED }
                 else { v.state = VSTATE_INIT }
                 v.free_line = 0
-                v.field_init_mask = 0xFFFFFFFFFFFFFFFF
+                if v.type_info != null and v.type_info.kind == STYPE_STRUCT and v.type_info.struct_info != null and s.expr2 != null and s.expr2.kind == EXPR_STRUCT_LIT {
+                    v.field_init_mask = sh_saf_struct_lit_init_mask(v.type_info.struct_info, s.expr2)
+                } else {
+                    v.field_init_mask = 0xFFFFFFFFFFFFFFFF
+                }
                 v.alias_group = sh_saf_new_alias(ctx)
                 v.local_ref_depth = sh_saf_is_local_addr(ctx, s.expr2)
                 if v.local_ref_depth > v.scope_depth {
@@ -1046,13 +1303,24 @@ fn sh_saf_check_assign_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
                     if sv != null and v.type_info != null and (v.type_info.kind == STYPE_PTR or v.type_info.kind == STYPE_REF or v.type_info.kind == STYPE_OPT) {
                         v.alias_group = sv.alias_group
                     }
+                    if sv != null and sv.is_linear {
+                        sv.state = VSTATE_FREED
+                        sv.free_line = s.line
+                    }
                 }
                 mut eiv: ShInterval
                 sh_saf_eval_interval(ctx, s.expr2, &eiv)
-                if v.type_info != null and v.type_info.has_range and eiv.known {
-                    if eiv.lo < v.type_info.range_min or eiv.hi > v.type_info.range_max {
-                        sh_saf_err_ex(ctx, s.line, s.col, "R0125", "Atanan deger degiskenin deger araligini asiyor", "Deger araligi sinirlarini koruyun")
+                if v.type_info != null and v.type_info.has_range {
+                    if eiv.known {
+                        if eiv.lo < v.type_info.range_min or eiv.hi > v.type_info.range_max {
+                            sh_saf_err_ex(ctx, s.line, s.col, "R0125", "Atanan deger degiskenin deger araligini asiyor", "Deger araligi sinirlarini koruyun")
+                        }
+                    } else {
+                        sh_saf_err_ex(ctx, s.line, s.col, "R0125", "Atanan degerin aralik sinirlarinda oldugu kanitlanamadi", "Aralik kontrolu ekleyin")
                     }
+                }
+                if v.type_info != null and v.type_info.is_nonzero and not eiv.nonzero {
+                    sh_saf_err_ex(ctx, s.line, s.col, "R0122", "Sifir olamayan (!= 0) degiskene sifir olabilecek deger ataniyor", "Once 'if x != 0' ile daraltin")
                 }
                 if eiv.known { v.iv.known = true; v.iv.lo = eiv.lo; v.iv.hi = eiv.hi; v.iv.nonzero = eiv.nonzero }
                 else { sh_iv_from_type(&v.iv, v.type_info) }
@@ -1080,27 +1348,52 @@ fn sh_saf_check_assign_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
                 fi += 1
             }
             if v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT { v.state = VSTATE_INIT }
+            let ld = sh_saf_is_local_addr(ctx, s.expr2)
+            if ld > v.local_ref_depth { v.local_ref_depth = ld }
+            if ld > v.scope_depth {
+                sh_saf_err_ex(ctx, s.line, s.col, "R0106", "Sarkan isaretci: ic kapsam yerel adresi dis struct alanina yaziliyor", "Kisa omurlu yerel adresi disari kacirmayin")
+            }
         } else {
             sh_saf_check_expr(ctx, tgt, false)
+            if sh_saf_is_local_addr(ctx, s.expr2) > 0 {
+                sh_saf_err_ex(ctx, s.line, s.col, "R0106", "Sarkan isaretci: yerel degisken adresi dis isaretci/global alanina yaziliyor", "Yerel stack adresini disari kacirmayin")
+            }
+            sh_saf_invalidate_addr_taken_ivs(ctx)
         }
     } elif tgt != null and (tgt.kind == EXPR_INDEX or tgt.kind == EXPR_FIELD) {
         mut root = tgt
         while root != null and (root.kind == EXPR_INDEX or root.kind == EXPR_FIELD) {
             root = root.left
         }
+        mut is_local_val: bool = false
         if root != null and root.kind == EXPR_IDENT {
             let v = sh_saf_find(ctx, root.name)
-            if v != null and v.type_info != null and (v.type_info.kind == STYPE_ARRAY or v.type_info.kind == STYPE_STRUCT) and (v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT) {
-                v.state = VSTATE_INIT
+            if v != null and v.type_info != null and (v.type_info.kind == STYPE_ARRAY or v.type_info.kind == STYPE_STRUCT) {
+                is_local_val = true
+                if v.state == VSTATE_UNINIT or v.state == VSTATE_MAYBE_UNINIT {
+                    v.state = VSTATE_INIT
+                }
+                let ld = sh_saf_is_local_addr(ctx, s.expr2)
+                if ld > v.local_ref_depth { v.local_ref_depth = ld }
+                if ld > v.scope_depth {
+                    sh_saf_err_ex(ctx, s.line, s.col, "R0106", "Sarkan isaretci: ic kapsam yerel adresi dis dizi/struct icine yaziliyor", "Kisa omurlu yerel adresi disari kacirmayin")
+                }
             }
         }
         sh_saf_check_expr(ctx, tgt, false)
+        if not is_local_val {
+            if sh_saf_is_local_addr(ctx, s.expr2) > 0 {
+                sh_saf_err_ex(ctx, s.line, s.col, "R0106", "Sarkan isaretci: yerel degisken adresi dis bellege yaziliyor", "Yerel stack adresini disari kacirmayin")
+            }
+            sh_saf_invalidate_addr_taken_ivs(ctx)
+        }
     } else {
         sh_saf_check_expr(ctx, tgt, false)
         if tgt != null and tgt.kind == EXPR_UNARY and tgt.op == UN_DEREF {
             if sh_saf_is_local_addr(ctx, s.expr2) > 0 {
                 sh_saf_err_ex(ctx, s.line, s.col, "R0106", "Sarkan isaretci (dangling pointer): yerel adres dis isaretciye (*out = &local) yaziliyor", "Yerel stack adresini disari kacirmayin")
             }
+            sh_saf_invalidate_addr_taken_ivs(ctx)
         }
     }
 }
@@ -1123,9 +1416,12 @@ fn sh_saf_check_if_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
     sh_saf_apply_cond_narrow(ctx, s.expr1, true)
     sh_saf_check_stmt(ctx, s.body1)
     let then_term = sh_saf_stmt_terminates(s.body1)
+    mut any_nonterm: bool = not then_term
 
     if nvars > 0 {
-        sh_memcpy(then_snap as *u8, (&ctx.vars[0]) as *u8, snap_sz)
+        if any_nonterm {
+            sh_memcpy(then_snap as *u8, (&ctx.vars[0]) as *u8, snap_sz)
+        }
         sh_memcpy((&ctx.vars[0]) as *u8, base_snap as *u8, snap_sz)
     }
     sh_saf_apply_cond_narrow(ctx, s.expr1, false)
@@ -1146,14 +1442,16 @@ fn sh_saf_check_if_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
             sh_saf_apply_cond_narrow(ctx, br.cond, true)
             sh_saf_check_stmt(ctx, br.block)
             if not sh_saf_stmt_terminates(br.block) and nvars > 0 {
-                mut si: u64 = 0
-                while si < nvars {
-                    let ts = (then_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
-                    ts.state = sh_saf_merge_state(ts.state, ctx.vars[si].state)
-                    mut miv: ShInterval
-                    sh_iv_merge(&ts.iv, &ctx.vars[si].iv, &miv)
-                    ts.iv.known = miv.known; ts.iv.lo = miv.lo; ts.iv.hi = miv.hi; ts.iv.nonzero = miv.nonzero
-                    si += 1
+                if not any_nonterm {
+                    sh_memcpy(then_snap as *u8, (&ctx.vars[0]) as *u8, snap_sz)
+                    any_nonterm = true
+                } else {
+                    mut si: u64 = 0
+                    while si < nvars {
+                        let ts = (then_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
+                        sh_saf_merge_var_into(ts, &ctx.vars[si])
+                        si += 1
+                    }
                 }
             }
             if nvars > 0 { sh_memcpy((&ctx.vars[0]) as *u8, esnap as *u8, snap_sz) }
@@ -1163,15 +1461,15 @@ fn sh_saf_check_if_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
         if s.body2 != null {
             sh_saf_check_stmt(ctx, s.body2)
             let else_term = sh_saf_stmt_terminates(s.body2)
-            if not then_term and else_term and nvars > 0 {
+            if any_nonterm and else_term and nvars > 0 {
                 sh_memcpy((&ctx.vars[0]) as *u8, then_snap as *u8, snap_sz)
-            } elif not then_term and not else_term and nvars > 0 {
+            } elif any_nonterm and not else_term and nvars > 0 {
                 sh_saf_merge_snaps(ctx, then_snap, nvars)
             }
-        } elif not then_term and nvars > 0 {
+        } elif any_nonterm and nvars > 0 {
             sh_saf_merge_snaps(ctx, then_snap, nvars)
         }
-    } elif not then_term and nvars > 0 {
+    } elif any_nonterm and nvars > 0 {
         sh_saf_merge_snaps(ctx, then_snap, nvars)
     }
 }
@@ -1217,7 +1515,7 @@ fn sh_saf_check_match_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
                 mut si: u64 = 0
                 while si < nvars {
                     let ms = (merged_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
-                    ms.state = sh_saf_merge_state(ms.state, ctx.vars[si].state)
+                    sh_saf_merge_var_into(ms, &ctx.vars[si])
                     si += 1
                 }
             }
@@ -1229,11 +1527,90 @@ fn sh_saf_check_match_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
     }
 }
 
+fn sh_saf_pre_invalidate_loop_expr(ctx: *ShSafetyCtx, e: *ShExpr, skip_name: *u8) {
+    if e == null { return }
+    if e.kind == EXPR_UNARY and e.op == UN_ADDR and e.left != null and e.left.kind == EXPR_IDENT {
+        let v = sh_saf_find(ctx, e.left.name)
+        if v != null {
+            v.addr_taken = true
+            sh_iv_from_type(&v.iv, v.type_info)
+        }
+        return
+    }
+    if e.kind == EXPR_BINARY {
+        sh_saf_pre_invalidate_loop_expr(ctx, e.left, skip_name)
+        sh_saf_pre_invalidate_loop_expr(ctx, e.right, skip_name)
+    } elif e.kind == EXPR_UNARY or e.kind == EXPR_CAST or e.kind == EXPR_FIELD or e.kind == EXPR_ENUM_INIT {
+        sh_saf_pre_invalidate_loop_expr(ctx, e.left, skip_name)
+    } elif e.kind == EXPR_INDEX {
+        sh_saf_pre_invalidate_loop_expr(ctx, e.left, skip_name)
+        sh_saf_pre_invalidate_loop_expr(ctx, e.right, skip_name)
+    } elif e.kind == EXPR_CALL {
+        mut i: u64 = 0
+        while i < e.arg_count {
+            sh_saf_pre_invalidate_loop_expr(ctx, *((e.args as u64 + i * sizeof(*ShExpr)) as **ShExpr), skip_name)
+            i += 1
+        }
+    } elif e.kind == EXPR_IF {
+        sh_saf_pre_invalidate_loop_expr(ctx, e.left, skip_name)
+        sh_saf_pre_invalidate_loop_expr(ctx, e.right, skip_name)
+        sh_saf_pre_invalidate_loop_expr(ctx, e.extra, skip_name)
+    }
+}
+
+fn sh_saf_pre_invalidate_loop_stmt(ctx: *ShSafetyCtx, s: *ShStmt, skip_name: *u8) {
+    if s == null { return }
+    let k = s.kind
+    if k == STMT_BLOCK {
+        mut i: u64 = 0
+        while i < s.stmt_count {
+            sh_saf_pre_invalidate_loop_stmt(ctx, *((s.stmts as u64 + i * sizeof(*ShStmt)) as **ShStmt), skip_name)
+            i += 1
+        }
+    } elif k == STMT_UNSAFE or k == STMT_DEFER or k == STMT_WHILE or k == STMT_FOR_RANGE {
+        sh_saf_pre_invalidate_loop_expr(ctx, s.expr1, skip_name)
+        sh_saf_pre_invalidate_loop_stmt(ctx, s.body1, skip_name)
+    } elif k == STMT_IF {
+        sh_saf_pre_invalidate_loop_expr(ctx, s.expr1, skip_name)
+        sh_saf_pre_invalidate_loop_stmt(ctx, s.body1, skip_name)
+        mut ei: u64 = 0
+        while ei < s.elif_count {
+            let br = (s.elifs as u64 + ei * sizeof(ShElifBranch)) as *ShElifBranch
+            sh_saf_pre_invalidate_loop_expr(ctx, br.cond, skip_name)
+            sh_saf_pre_invalidate_loop_stmt(ctx, br.block, skip_name)
+            ei += 1
+        }
+        sh_saf_pre_invalidate_loop_stmt(ctx, s.body2, skip_name)
+    } elif k == STMT_MATCH {
+        sh_saf_pre_invalidate_loop_expr(ctx, s.expr1, skip_name)
+        mut ai: u64 = 0
+        while ai < s.arm_count {
+            let arm = (s.arms as u64 + ai * sizeof(ShMatchArm)) as *ShMatchArm
+            sh_saf_pre_invalidate_loop_stmt(ctx, arm.body, skip_name)
+            ai += 1
+        }
+    } elif k == STMT_ASSIGN {
+        if s.expr1 != null and s.expr1.kind == EXPR_IDENT {
+            if skip_name == null or not sh_streq(s.expr1.name, skip_name) {
+                let v = sh_saf_find(ctx, s.expr1.name)
+                if v != null { sh_iv_from_type(&v.iv, v.type_info) }
+            }
+        }
+        sh_saf_pre_invalidate_loop_expr(ctx, s.expr1, skip_name)
+        sh_saf_pre_invalidate_loop_expr(ctx, s.expr2, skip_name)
+    } elif k == STMT_LET or k == STMT_EXPR or k == STMT_RETURN {
+        sh_saf_pre_invalidate_loop_expr(ctx, s.expr1, skip_name)
+    }
+}
+
 fn sh_saf_check_while_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
     sh_saf_check_expr(ctx, s.expr1, false)
     if sh_saf_expr_is_secret(ctx, s.expr1) {
         sh_saf_err_ex(ctx, s.line, s.col, "R0130", "Sabit-zamanli ihlal: 'secret' kosul uzerinde 'while' dongusu yasaktir", "Sabit tekrar sayili dongu kullanin")
     }
+    // Dongu icinde degisen degiskenlerin dongu oncesi araliklarini gecersiz kil (yanlis 1. gecis kanitini engeller!)
+    sh_saf_pre_invalidate_loop_stmt(ctx, s.body1, null)
+
     let nvars = ctx.var_count
     let snap_sz = nvars * sizeof(ShVarTrack)
     mut pre_snap: *ShVarTrack = null
@@ -1241,31 +1618,38 @@ fn sh_saf_check_while_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
         pre_snap = sh_arena_alloc(ctx.sema.arena, snap_sz) as *ShVarTrack
         sh_memcpy(pre_snap as *u8, (&ctx.vars[0]) as *u8, snap_sz)
     }
-    sh_saf_apply_cond_narrow(ctx, s.expr1, true)
-    sh_saf_check_stmt(ctx, s.body1)
 
-    mut changed: bool = false
-    mut si: u64 = 0
-    while si < nvars {
-        let ps = (pre_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
-        let ms = sh_saf_merge_state(ps.state, ctx.vars[si].state)
-        if ms != ps.state { changed = true }
-        ctx.vars[si].state = ms
-        sh_iv_unknown(&ctx.vars[si].iv)
-        si += 1
-    }
-    if changed {
+    // Tek adimli sabit-nokta on-gecisi + aninda genisletme (ic ice dongulerde ustel patlamayi onler)
+    if not ctx.in_loop_prepass {
+        let prev_sup = ctx.suppress_errors
+        ctx.in_loop_prepass = true
+        ctx.suppress_errors = true
         sh_saf_apply_cond_narrow(ctx, s.expr1, true)
-        sh_saf_check_expr(ctx, s.expr1, false)
         sh_saf_check_stmt(ctx, s.body1)
-        si = 0
-        while si < nvars {
-            let ps = (pre_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
-            ctx.vars[si].state = sh_saf_merge_state(ps.state, ctx.vars[si].state)
-            sh_iv_unknown(&ctx.vars[si].iv)
-            si += 1
+        if pre_snap != null {
+            mut si: u64 = 0
+            while si < nvars {
+                let ps = (pre_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
+                let iv_changed = (ctx.vars[si].iv.known != ps.iv.known or ctx.vars[si].iv.lo != ps.iv.lo or ctx.vars[si].iv.hi != ps.iv.hi)
+                sh_saf_merge_var_into(&ctx.vars[si], ps)
+                if iv_changed {
+                    sh_iv_from_type(&ctx.vars[si].iv, ctx.vars[si].type_info)
+                }
+                si += 1
+            }
         }
+        ctx.in_loop_prepass = false
+        ctx.suppress_errors = prev_sup
     }
+    // Son dogrulama gecisi: yakinsamis sabit-nokta ile kanit bayraklarini (bounds/div/overflow_proven) guvenle ata
+    sh_saf_apply_cond_narrow(ctx, s.expr1, true)
+    sh_saf_check_expr(ctx, s.expr1, false)
+    sh_saf_check_stmt(ctx, s.body1)
+    if nvars > 0 and pre_snap != null {
+        sh_saf_merge_snaps(ctx, pre_snap, nvars)
+        sh_saf_pre_invalidate_loop_stmt(ctx, s.body1, null)
+    }
+    sh_saf_apply_cond_narrow(ctx, s.expr1, false)
 }
 
 fn sh_saf_check_for_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
@@ -1274,12 +1658,17 @@ fn sh_saf_check_for_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
     if sh_saf_expr_is_secret(ctx, s.expr1) or sh_saf_expr_is_secret(ctx, s.expr2) {
         sh_saf_err_ex(ctx, s.line, s.col, "R0130", "Sabit-zamanli ihlal: 'secret' deger dongu siniri olamaz", "Sabit dongu siniri kullanin")
     }
+    // Dongu govdesinde degisen dis degiskenlerin araliklarini gecersiz kil
+    sh_saf_pre_invalidate_loop_stmt(ctx, s.body1, s.name)
+
     let nvars = ctx.var_count
     let snap_sz = nvars * sizeof(ShVarTrack)
     mut pre_snap: *ShVarTrack = null
     if nvars > 0 {
         pre_snap = sh_arena_alloc(ctx.sema.arena, snap_sz) as *ShVarTrack
-        sh_memcpy(pre_snap as *u8, (&ctx.vars[0]) as *u8, snap_sz)
+        if pre_snap != null {
+            sh_memcpy(pre_snap as *u8, (&ctx.vars[0]) as *u8, snap_sz)
+        }
     }
     let saved = ctx.var_count
     ctx.scope_depth += 1
@@ -1295,24 +1684,31 @@ fn sh_saf_check_for_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
             if siv.lo <= hi { sh_iv_range(&lv.iv, siv.lo, hi) }
         }
     }
-    sh_saf_check_stmt(ctx, s.body1)
-    mut changed: bool = false
-    mut si: u64 = 0
-    while si < nvars {
-        let ps = (pre_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
-        let ms = sh_saf_merge_state(ps.state, ctx.vars[si].state)
-        if ms != ps.state { changed = true }
-        ctx.vars[si].state = ms
-        si += 1
-    }
-    if changed {
+    // Tek adimli sabit-nokta on-gecisi + genisletme
+    if not ctx.in_loop_prepass {
+        let prev_sup = ctx.suppress_errors
+        ctx.in_loop_prepass = true
+        ctx.suppress_errors = true
         sh_saf_check_stmt(ctx, s.body1)
-        si = 0
-        while si < nvars {
-            let ps = (pre_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
-            ctx.vars[si].state = sh_saf_merge_state(ps.state, ctx.vars[si].state)
-            si += 1
+        if pre_snap != null {
+            mut si: u64 = 0
+            while si < nvars {
+                let ps = (pre_snap as u64 + si * sizeof(ShVarTrack)) as *ShVarTrack
+                let iv_changed = (ctx.vars[si].iv.known != ps.iv.known or ctx.vars[si].iv.lo != ps.iv.lo or ctx.vars[si].iv.hi != ps.iv.hi)
+                sh_saf_merge_var_into(&ctx.vars[si], ps)
+                if iv_changed {
+                    sh_iv_from_type(&ctx.vars[si].iv, ctx.vars[si].type_info)
+                }
+                si += 1
+            }
         }
+        ctx.in_loop_prepass = false
+        ctx.suppress_errors = prev_sup
+    }
+    sh_saf_check_stmt(ctx, s.body1)
+    if nvars > 0 and pre_snap != null {
+        sh_saf_merge_snaps(ctx, pre_snap, nvars)
+        sh_saf_pre_invalidate_loop_stmt(ctx, s.body1, s.name)
     }
     ctx.scope_depth -= 1
     sh_saf_pop_scope(ctx, saved)
@@ -1355,6 +1751,7 @@ fn sh_saf_check_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
     } elif k == STMT_FOR_RANGE {
         sh_saf_check_for_stmt(ctx, s)
     } elif k == STMT_RETURN {
+        mut ret_var: *ShVarTrack = null
         if s.expr1 != null {
             if sh_saf_is_local_addr(ctx, s.expr1) > 0 {
                 sh_saf_err_ex(ctx, s.line, s.col, "R0106", "Sarkan isaretci (dangling pointer): yerel degisken adresi (veya onu tutan pointer) fonksiyondan dondurulemez", "Degeri deger olarak dondurun veya cagirandan buffer alin")
@@ -1362,12 +1759,21 @@ fn sh_saf_check_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
             sh_saf_check_expr(ctx, s.expr1, false)
             let u = sh_saf_unwrap_cast(s.expr1)
             if u != null and u.kind == EXPR_IDENT {
-                let v = sh_saf_find(ctx, u.name)
-                if v != null {
-                    v.escaped = true
-                    if v.is_linear { v.state = VSTATE_FREED }
+                ret_var = sh_saf_find(ctx, u.name)
+                if ret_var != null {
+                    ret_var.escaped = true
+                    if ret_var.is_linear { ret_var.state = VSTATE_FREED }
                 }
             }
+        }
+        // Erken return yolunda tuketilmemis @linear kaynaklari yakala!
+        mut li: u64 = 0
+        while li < ctx.var_count {
+            let lv = &ctx.vars[li]
+            if lv != ret_var and lv.is_linear and lv.state != VSTATE_FREED and lv.state != VSTATE_UNINIT and not lv.has_defer_free and not lv.escaped {
+                sh_saf_err_ex(ctx, s.line, s.col, "R0105", "Erken return yolunda @linear kaynak sizintisi", "Fonksiyondan cikmadan once lineer kaynagi tuketin")
+            }
+            li += 1
         }
     } elif k == STMT_DEFER {
         let prev = ctx.in_defer
@@ -1389,6 +1795,43 @@ fn sh_saf_check_stmt(ctx: *ShSafetyCtx, s: *ShStmt) {
 
 mut g_saf_ctx: ShSafetyCtx
 
+fn sh_saf_analyze_fn_decl(ctx: *ShSafetyCtx, d: *ShDecl, sema_ctx: *ShSemaContext) {
+    if d.is_extern and ctx.cfg.forbid_unsafe {
+        sh_saf_err_ex(ctx, d.line, d.col, "R0100", "Paket politikasi (allow_unsafe = false) nedeniyle 'extern' bildirimi yasaktir", "Saf Roca kodu kullanin")
+    }
+    if d.body != null and not d.is_extern {
+        if d.is_unsafe and ctx.cfg.forbid_unsafe {
+            sh_saf_err_ex(ctx, d.line, d.col, "R0100", "Paket politikasi (allow_unsafe = false) nedeniyle 'unsafe fn' yasaktir", "Fonksiyonu guvenli olarak yazin")
+        }
+        ctx.current_fn = d
+        ctx.var_count = 0
+        ctx.scope_depth = 1
+        ctx.unsafe_depth = 0
+        if d.is_unsafe { ctx.unsafe_depth = 1 }
+
+        mut pi: u64 = 0
+        while pi < d.param_count {
+            let dp = (d.params as u64 + pi * sizeof(ShParam)) as *ShParam
+            let pty = sh_sema_resolve_type(sema_ctx, dp.type_node)
+            // Parametreler de stack cercevesinde yasar: &param dondurmek R0106 sarkan isaretcidir!
+            let pv = sh_saf_add(ctx, dp.name, VSTATE_INIT, true, true, pty, d.line, d.col)
+            if pv != null { pv.field_init_mask = 0xFFFFFFFFFFFFFFFF }
+            pi += 1
+        }
+        // @requires onkosullari (ayrica ir.rca giriste calisma zamani tuzagi uretir)
+        mut ri: u64 = 0
+        while ri < d.attrs.req_count {
+            let re = *((d.attrs.req_exprs as u64 + ri * sizeof(*ShExpr)) as **ShExpr)
+            sh_saf_apply_cond_narrow(ctx, re, true)
+            ri += 1
+        }
+
+        sh_saf_check_stmt(ctx, d.body)
+        sh_saf_pop_scope(ctx, 0)
+        ctx.current_fn = null
+    }
+}
+
 pub fn sh_safety_analyze_cfg(prog: *ShProgram, sema_ctx: *ShSemaContext, cfg: *ShSafetyConfig, rep: *ShSafetyReport) -> bool {
     sh_memset(rep as *u8, 0, sizeof(ShSafetyReport))
     let ctx = &g_saf_ctx
@@ -1406,38 +1849,20 @@ pub fn sh_safety_analyze_cfg(prog: *ShProgram, sema_ctx: *ShSemaContext, cfg: *S
     while i < prog.count {
         let d = *((prog.decls as u64 + i * sizeof(*ShDecl)) as **ShDecl)
         if d.kind == DECL_FN {
-            if d.is_extern and ctx.cfg.forbid_unsafe {
-                sh_saf_err_ex(ctx, d.line, d.col, "R0100", "Paket politikasi (allow_unsafe = false) nedeniyle 'extern' bildirimi yasaktir", "Saf Roca kodu kullanin")
+            sh_saf_analyze_fn_decl(ctx, d, sema_ctx)
+        } elif d.kind == DECL_STRUCT or d.kind == DECL_UNION {
+            mut mi: u64 = 0
+            while mi < d.method_count {
+                let md = *((d.methods as u64 + mi * sizeof(*ShDecl)) as **ShDecl)
+                if md != null { sh_saf_analyze_fn_decl(ctx, md, sema_ctx) }
+                mi += 1
             }
-            if d.body != null and not d.is_extern {
-                if d.is_unsafe and ctx.cfg.forbid_unsafe {
-                    sh_saf_err_ex(ctx, d.line, d.col, "R0100", "Paket politikasi (allow_unsafe = false) nedeniyle 'unsafe fn' yasaktir", "Fonksiyonu guvenli olarak yazin")
-                }
-                ctx.current_fn = d
+        } elif d.kind == DECL_GLOBAL {
+            if d.expr != null {
                 ctx.var_count = 0
-                ctx.scope_depth = 1
+                ctx.scope_depth = 0
                 ctx.unsafe_depth = 0
-                if d.is_unsafe { ctx.unsafe_depth = 1 }
-
-                mut pi: u64 = 0
-                while pi < d.param_count {
-                    let dp = (d.params as u64 + pi * sizeof(ShParam)) as *ShParam
-                    let pty = sh_sema_resolve_type(sema_ctx, dp.type_node)
-                    let pv = sh_saf_add(ctx, dp.name, VSTATE_INIT, false, true, pty, d.line, d.col)
-                    if pv != null { pv.field_init_mask = 0xFFFFFFFFFFFFFFFF }
-                    pi += 1
-                }
-                // @requires onkosullarini baslangic aralik/null bilgisi olarak uygula!
-                mut ri: u64 = 0
-                while ri < d.attrs.req_count {
-                    let re = *((d.attrs.req_exprs as u64 + ri * sizeof(*ShExpr)) as **ShExpr)
-                    sh_saf_apply_cond_narrow(ctx, re, true)
-                    ri += 1
-                }
-
-                sh_saf_check_stmt(ctx, d.body)
-                sh_saf_pop_scope(ctx, 0)
-                ctx.current_fn = null
+                sh_saf_check_expr(ctx, d.expr, false)
             }
         }
         i += 1

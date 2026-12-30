@@ -27,54 +27,93 @@ fn sh_opt_is_unsigned(ty: i32) -> bool {
     return ty == IR_U8 or ty == IR_U16 or ty == IR_U32 or ty == IR_U64 or ty == IR_PTR or ty == IR_BOOL
 }
 
+fn sh_opt_is_fp(ty: i32) -> bool {
+    return ty == IR_F32 or ty == IR_F64
+}
+
+fn sh_opt_trunc_val(v: i64, ty: i32) -> i64 {
+    if ty == IR_U8 { return v & 0xFF }
+    if ty == IR_U16 { return v & 0xFFFF }
+    if ty == IR_U32 { return v & 0xFFFFFFFF }
+    if ty == IR_I8 {
+        let x = v & 0xFF
+        if (x & 0x80) != 0 { return x | (-256) }
+        return x
+    }
+    if ty == IR_I16 {
+        let x = v & 0xFFFF
+        if (x & 0x8000) != 0 { return x | (-65536) }
+        return x
+    }
+    if ty == IR_I32 {
+        let x = v & 0xFFFFFFFF
+        if (x & 0x80000000) != 0 { return x | (-4294967296) }
+        return x
+    }
+    if ty == IR_BOOL {
+        if v != 0 { return 1 }
+        return 0
+    }
+    return v
+}
+
 fn sh_opt_fold_bin(op: i32, ty: i32, cmp_unsigned: bool, a: i64, b: i64, out: *i64) -> bool {
+    if sh_opt_is_fp(ty) { return false }
     let is_u = sh_opt_is_unsigned(ty)
-    if op == IR_ADD { *out = a + b; return true }
-    if op == IR_SUB { *out = a - b; return true }
-    if op == IR_MUL { *out = a * b; return true }
+    let ua0 = a as u64
+    let ub0 = b as u64
+    if op == IR_ADD { *out = sh_opt_trunc_val((ua0 + ub0) as i64, ty); return true }
+    if op == IR_SUB { *out = sh_opt_trunc_val((ua0 - ub0) as i64, ty); return true }
+    if op == IR_MUL { *out = sh_opt_trunc_val((ua0 * ub0) as i64, ty); return true }
     if op == IR_DIV {
         if b == 0 { return false }
         if is_u {
-            *out = ((a as u64) / (b as u64)) as i64
+            *out = sh_opt_trunc_val((ua0 / ub0) as i64, ty)
             return true
         }
-        if a == (0x8000000000000000 as i64) and b == -1 { return false }
-        *out = a / b
+        mut smin: i64 = 0x8000000000000000 as i64
+        if ty == IR_I8 { smin = -128 }
+        elif ty == IR_I16 { smin = -32768 }
+        elif ty == IR_I32 { smin = -2147483648 }
+        if a == smin and b == -1 { return false }
+        *out = sh_opt_trunc_val(a / b, ty)
         return true
     }
     if op == IR_MOD {
         if b == 0 { return false }
         if is_u {
-            *out = ((a as u64) % (b as u64)) as i64
+            *out = sh_opt_trunc_val((ua0 % ub0) as i64, ty)
             return true
         }
-        if a == (0x8000000000000000 as i64) and b == -1 { return false }
-        *out = a % b
+        mut smin: i64 = 0x8000000000000000 as i64
+        if ty == IR_I8 { smin = -128 }
+        elif ty == IR_I16 { smin = -32768 }
+        elif ty == IR_I32 { smin = -2147483648 }
+        if a == smin and b == -1 { return false }
+        *out = sh_opt_trunc_val(a % b, ty)
         return true
     }
-    if op == IR_AND { *out = a & b; return true }
-    if op == IR_OR { *out = a | b; return true }
-    if op == IR_XOR { *out = a ^ b; return true }
+    if op == IR_AND { *out = sh_opt_trunc_val(a & b, ty); return true }
+    if op == IR_OR { *out = sh_opt_trunc_val(a | b, ty); return true }
+    if op == IR_XOR { *out = sh_opt_trunc_val(a ^ b, ty); return true }
     if op == IR_SHL {
         if b < 0 or b >= 64 { return false }
-        *out = a << b
+        *out = sh_opt_trunc_val((ua0 << (b as u64)) as i64, ty)
         return true
     }
     if op == IR_SHR {
         if b < 0 or b >= 64 { return false }
-        if is_u { *out = ((a as u64) >> (b as u64)) as i64 }
-        else { *out = a >> b }
+        if is_u { *out = sh_opt_trunc_val((ua0 >> (b as u64)) as i64, ty) }
+        else { *out = sh_opt_trunc_val(a >> b, ty) }
         return true
     }
     if op == IR_CMP_EQ { if a == b { *out = 1 } else { *out = 0 }; return true }
     if op == IR_CMP_NE { if a != b { *out = 1 } else { *out = 0 }; return true }
     if cmp_unsigned {
-        let ua = a as u64
-        let ub = b as u64
-        if op == IR_CMP_LT { if ua < ub { *out = 1 } else { *out = 0 }; return true }
-        if op == IR_CMP_LE { if ua <= ub { *out = 1 } else { *out = 0 }; return true }
-        if op == IR_CMP_GT { if ua > ub { *out = 1 } else { *out = 0 }; return true }
-        if op == IR_CMP_GE { if ua >= ub { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_LT { if ua0 < ub0 { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_LE { if ua0 <= ub0 { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_GT { if ua0 > ub0 { *out = 1 } else { *out = 0 }; return true }
+        if op == IR_CMP_GE { if ua0 >= ub0 { *out = 1 } else { *out = 0 }; return true }
     } else {
         if op == IR_CMP_LT { if a < b { *out = 1 } else { *out = 0 }; return true }
         if op == IR_CMP_LE { if a <= b { *out = 1 } else { *out = 0 }; return true }
@@ -103,6 +142,7 @@ fn sh_opt_find_fn(mod_p: *ShIRModule, name: *u8) -> *ShIRFunc {
 
 fn sh_opt_is_inlinable(f: *ShIRFunc) -> bool {
     if f == null or f.is_extern or f.instr_count == 0 or f.instr_count > 32 { return false }
+    if f.param_count > 16 { return false }
     if f.next_temp_id < 0 or f.next_temp_id > 64 or f.next_label_id > 16 { return false }
     mut i: u64 = 0
     while i < f.instr_count {
@@ -132,12 +172,12 @@ fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
             i += 1
             continue
         }
-        if ins.arg_count != callee.param_count {
+        if ins.arg_count != callee.param_count or callee.param_count > 16 {
             i += 1
             continue
         }
         // Tek satirlik basit donus fonksiyonlarini dogrudan ac (orn. fn add(a,b){return a+b})
-        if caller.instr_count + callee.instr_count + 8 >= caller.instr_cap {
+        if caller.instr_count + callee.param_count + callee.instr_count + 8 >= caller.instr_cap {
             i += 1
             continue
         }
@@ -160,6 +200,11 @@ fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
         if has_branch or ret_cnt != 1 {
             i += 1
             continue
+        }
+
+        // Stack canary bayragini cagirana yay (callee dizi/tampon iceriyorsa caller da canary alir!)
+        if callee.has_stack_buf {
+            caller.has_stack_buf = true
         }
 
         let loc_off = caller.local_count as i32
@@ -214,14 +259,17 @@ fn sh_opt_inline_pass(mod_p: *ShIRModule, caller: *ShIRFunc) -> i64 {
             ai += 1
         }
 
+        mut seen_ret: bool = false
         k = 0
         while k < callee.instr_count {
             let ci = (callee.instrs as u64 + k * sizeof(ShIRInstr)) as *ShIRInstr
             let slot = (caller.instrs as u64 + w * sizeof(ShIRInstr)) as *ShIRInstr
             sh_memset(slot as *u8, 0, sizeof(ShIRInstr))
-            if ci.dead {
+            if ci.dead or seen_ret {
+                slot.op = IR_NOP
                 slot.dead = true
             } elif ci.op == IR_RET {
+                seen_ret = true
                 if dst_op.kind != OP_NONE and ci.src1.kind != OP_NONE {
                     slot.op = IR_MOV
                     slot.ty = dst_op.ty
@@ -286,12 +334,15 @@ fn sh_opt_tco(f: *ShIRFunc) -> i64 {
                 let ret_ins = (f.instrs as u64 + (i + 1) * sizeof(ShIRInstr)) as *ShIRInstr
                 let a0 = (call_ins.args as u64) as *ShIROperand
                 call_ins.op = IR_MOV
+                call_ins.ty = a0.ty
                 call_ins.dst.kind = OP_LOCAL
                 call_ins.dst.id = 0
                 call_ins.dst.ty = a0.ty
                 sh_op_copy(&call_ins.src1, a0)
                 call_ins.src2.kind = OP_NONE
                 call_ins.call_name = null
+                call_ins.args = null
+                call_ins.arg_count = 0
                 ret_ins.op = IR_JMP
                 ret_ins.src1.kind = OP_LABEL
                 ret_ins.src1.id = entry_lbl
@@ -312,14 +363,13 @@ fn sh_opt_licm(f: *ShIRFunc) -> i64 {
         let lbl = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if lbl.dead or lbl.op != IR_LABEL { i += 1; continue }
         let lid = lbl.src1.id
-        // Geri sicrama (back-edge) bul
+        // En SON geri sicramayi (back-edge) bul (continue sicramasinda erken durma!)
         mut back: u64 = 0
         mut j = i + 1
         while j < f.instr_count {
             let ji = (f.instrs as u64 + j * sizeof(ShIRInstr)) as *ShIRInstr
             if not ji.dead and ji.op == IR_JMP and ji.src1.kind == OP_LABEL and ji.src1.id == lid {
                 back = j
-                break
             }
             j += 1
         }
@@ -329,10 +379,10 @@ fn sh_opt_licm(f: *ShIRFunc) -> i64 {
         while k < back {
             let ins = (f.instrs as u64 + k * sizeof(ShIRInstr)) as *ShIRInstr
             if not ins.dead and ins.op == IR_MOV and ins.dst.kind == OP_TEMP and ins.src1.kind == OP_IMM_INT {
-                // Tek tanim kontrolu
+                // Tum fonksiyon boyunca tek tanim kontrolu
                 mut defs: i32 = 0
-                mut m = i + 1
-                while m < back {
+                mut m: u64 = 0
+                while m < f.instr_count {
                     let mi = (f.instrs as u64 + m * sizeof(ShIRInstr)) as *ShIRInstr
                     if not mi.dead and mi.dst.kind == OP_TEMP and mi.dst.id == ins.dst.id { defs += 1 }
                     m += 1
@@ -385,14 +435,14 @@ fn sh_opt_const_copy_prop(f: *ShIRFunc) -> i64 {
             continue
         }
 
-        if ins.src1.kind == OP_TEMP and ins.src1.id >= 0 and ins.src1.id < 512 {
+        if ins.src1.kind == OP_TEMP and not sh_opt_is_fp(ins.src1.ty) and ins.src1.id >= 0 and ins.src1.id < 512 {
             if has_const[ins.src1.id] {
                 ins.src1.kind = OP_IMM_INT
                 ins.src1.imm_int = const_val[ins.src1.id]
                 changed += 1
             }
         }
-        if ins.src2.kind == OP_TEMP and ins.src2.id >= 0 and ins.src2.id < 512 {
+        if ins.src2.kind == OP_TEMP and not sh_opt_is_fp(ins.src2.ty) and ins.src2.id >= 0 and ins.src2.id < 512 {
             if has_const[ins.src2.id] {
                 ins.src2.kind = OP_IMM_INT
                 ins.src2.imm_int = const_val[ins.src2.id]
@@ -401,7 +451,7 @@ fn sh_opt_const_copy_prop(f: *ShIRFunc) -> i64 {
         }
 
         if ins.dst.kind == OP_TEMP and ins.dst.id >= 0 and ins.dst.id < 512 {
-            if op == IR_MOV and ins.src1.kind == OP_IMM_INT {
+            if op == IR_MOV and ins.src1.kind == OP_IMM_INT and not sh_opt_is_fp(ins.ty) {
                 has_const[ins.dst.id] = true
                 const_val[ins.dst.id] = ins.src1.imm_int
             } else {
@@ -419,33 +469,47 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
     while i < f.instr_count {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if ins.dead { i += 1; continue }
+        let is_fp = sh_opt_is_fp(ins.ty) or sh_opt_is_fp(ins.src1.ty) or sh_opt_is_fp(ins.src2.ty)
 
-        if ins.src1.kind == OP_IMM_INT and ins.src2.kind == OP_IMM_INT {
+        if not is_fp and ins.src1.kind == OP_IMM_INT and ins.src2.kind == OP_IMM_INT {
             mut folded: i64 = 0
             let cmp_u = sh_opt_is_unsigned(ins.src1.ty) or sh_opt_is_unsigned(ins.src2.ty)
             if sh_opt_fold_bin(ins.op, ins.ty, cmp_u, ins.src1.imm_int, ins.src2.imm_int, &folded) {
                 ins.op = IR_MOV
                 ins.src1.kind = OP_IMM_INT
+                ins.src1.ty = ins.ty
                 ins.src1.imm_int = folded
                 ins.src2.kind = OP_NONE
                 changed += 1
             }
         }
-        if ins.op == IR_NEG and ins.src1.kind == OP_IMM_INT {
+        if not is_fp and ins.op == IR_CAST and ins.src1.kind == OP_IMM_INT {
             ins.op = IR_MOV
-            ins.src1.imm_int = -ins.src1.imm_int
+            ins.src1.imm_int = sh_opt_trunc_val(ins.src1.imm_int, ins.ty)
+            ins.src1.ty = ins.ty
             changed += 1
         }
-        if ins.op == IR_BITNOT and ins.src1.kind == OP_IMM_INT {
+        if not is_fp and ins.op == IR_NEG and ins.src1.kind == OP_IMM_INT {
+            let v = ins.src1.imm_int
+            if v != (0x8000000000000000 as i64) {
+                ins.op = IR_MOV
+                ins.src1.imm_int = sh_opt_trunc_val(-v, ins.ty)
+                ins.src1.ty = ins.ty
+                changed += 1
+            }
+        }
+        if not is_fp and ins.op == IR_BITNOT and ins.src1.kind == OP_IMM_INT {
             ins.op = IR_MOV
-            ins.src1.imm_int = ~ins.src1.imm_int
+            ins.src1.imm_int = sh_opt_trunc_val(~ins.src1.imm_int, ins.ty)
+            ins.src1.ty = ins.ty
             changed += 1
         }
 
-        if opt_level >= 1 {
+        if opt_level >= 1 and not is_fp {
             if (ins.op == IR_SUB or ins.op == IR_XOR) and sh_opt_op_eq(&ins.src1, &ins.src2) {
                 ins.op = IR_MOV
                 ins.src1.kind = OP_IMM_INT
+                ins.src1.ty = ins.ty
                 ins.src1.imm_int = 0
                 ins.src2.kind = OP_NONE
                 changed += 1
@@ -453,7 +517,7 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
             if ins.op == IR_MUL and ins.src2.kind == OP_IMM_INT {
                 mut sh: i64 = 0
                 if ins.src2.imm_int == 0 {
-                    ins.op = IR_MOV; ins.src1.kind = OP_IMM_INT; ins.src1.imm_int = 0; ins.src2.kind = OP_NONE
+                    ins.op = IR_MOV; ins.src1.kind = OP_IMM_INT; ins.src1.ty = ins.ty; ins.src1.imm_int = 0; ins.src2.kind = OP_NONE
                     changed += 1
                 } elif ins.src2.imm_int == 1 {
                     ins.op = IR_MOV; ins.src2.kind = OP_NONE
@@ -472,7 +536,7 @@ fn sh_opt_fold_and_reduce(f: *ShIRFunc, opt_level: i32) -> i64 {
                 changed += 1
             }
             if ins.op == IR_AND and ins.src2.kind == OP_IMM_INT and ins.src2.imm_int == 0 {
-                ins.op = IR_MOV; ins.src1.kind = OP_IMM_INT; ins.src1.imm_int = 0; ins.src2.kind = OP_NONE
+                ins.op = IR_MOV; ins.src1.kind = OP_IMM_INT; ins.src1.ty = ins.ty; ins.src1.imm_int = 0; ins.src2.kind = OP_NONE
                 changed += 1
             }
         }
@@ -519,7 +583,7 @@ fn sh_opt_dce(f: *ShIRFunc) -> i64 {
         let ins = (f.instrs as u64 + i * sizeof(ShIRInstr)) as *ShIRInstr
         if ins.dead or ins.is_volatile { i += 1; continue }
         let op = ins.op
-        if op == IR_CALL or op == IR_CALL_INDIRECT or op == IR_ASM or op == IR_STORE or op == IR_LABEL or op == IR_JMP or op == IR_JZ or op == IR_JNZ or op == IR_RET or op == IR_TRAP or op == IR_ZEROIZE or op == IR_ADD_OVF or op == IR_SUB_OVF or op == IR_MUL_OVF {
+        if op == IR_CALL or op == IR_CALL_INDIRECT or op == IR_ASM or op == IR_STORE or op == IR_LOAD or op == IR_DIV or op == IR_MOD or op == IR_LABEL or op == IR_JMP or op == IR_JZ or op == IR_JNZ or op == IR_RET or op == IR_TRAP or op == IR_ZEROIZE or op == IR_ADD_OVF or op == IR_SUB_OVF or op == IR_MUL_OVF {
             i += 1
             continue
         }

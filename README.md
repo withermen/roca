@@ -15,8 +15,11 @@
 
 ### 1. Saf Roca `v0.2.0` Derleyicisini (`Stage-1` → `Stage-2` → `Stage-3`) Derleme
 ```bash
-# Stage-1: Donmus saf Roca v0.1 bootstrap -> v0.2 Stage-1
-./build/roca_v01_bootstrap build selfhost/src/main.rca --target linux-x64 -O2 -o build/roca_v02_s1.o
+# Stage-0: C11 v0.1 onyukleyiciyi derle
+make
+
+# Stage-1: Donmus v0.1 onyukleyici -> saf Roca v0.2 Stage-1
+./build/roca build selfhost/src/main.rca --target linux-x64 -O2 -c -o build/roca_v02_s1.o
 gcc -no-pie build/roca_v02_s1.o -o build/roca_v02_stage1
 
 # Stage-2: v0.2 Stage-1 kendi kendini derler (sifir linker uyarisi!)
@@ -77,7 +80,7 @@ roca --version                     Sürüm bilgisini gösterir (roca-selfhost 0.
 | Seçenek | Açıklama |
 | :--- | :--- |
 | `-o <çıktı>` | Çıktı dosya adını belirler |
-| `--target <hedef>` | `linux-x64`, `arctian-x64`, `arctian-arm64`, `linux-arm64`, `win-x64`, `host` |
+| `--target <hedef>` | `host`, `linux-x64`, `arctian-x64`, `arctian-arm64`, `linux-arm64`, `win-x64` |
 | `--forbid-unsafe` | Tüm `unsafe` bloklarını, `unsafe fn` ve `extern` bildirimlerini yasaklar (`R0100`) |
 | `--strict-proof` | Statik kanıtlanamayan dinamik sınır/bölme erişimlerini derleme hatası yapar (`R0121`/`R0123`) |
 | `--freestanding` / `--no-canary` | Bare-metal çekirdekler için TLS `%fs:0x28` stack canary kodunu devre dışı bırakır |

@@ -73,7 +73,14 @@ def run_check(uri: str, text: str = None):
     tmp_path = None
     try:
         if text is not None:
-            fd, tmp_path = tempfile.mkstemp(suffix=".rca")
+            parent_dir = os.path.dirname(os.path.abspath(target)) if target else None
+            try:
+                if parent_dir and os.path.isdir(parent_dir):
+                    fd, tmp_path = tempfile.mkstemp(prefix=".roca_lsp_", suffix=".rca", dir=parent_dir)
+                else:
+                    fd, tmp_path = tempfile.mkstemp(suffix=".rca")
+            except OSError:
+                fd, tmp_path = tempfile.mkstemp(suffix=".rca")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
             target = tmp_path

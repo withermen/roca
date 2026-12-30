@@ -14,6 +14,9 @@ pub struct ShParser {
     pub had_error: bool
     pub panic_mode: bool
     pub allow_struct_lit: bool
+    pub in_cast_type: bool
+    pub in_match_arm: bool
+    pub depth: i32
     pub err_count: i32
     pub first_err_line: i32
     pub first_err_msg: *u8
@@ -26,6 +29,9 @@ pub fn sh_parser_init(p: *ShParser, lex: *ShLexer, arena: *ShArena) {
     p.had_error = false
     p.panic_mode = false
     p.allow_struct_lit = true
+    p.in_cast_type = false
+    p.in_match_arm = false
+    p.depth = 0
     p.err_count = 0
     p.first_err_line = 0
     p.first_err_msg = null
@@ -134,6 +140,8 @@ fn sh_p_expect_stmt_end(p: *ShParser) {
         sh_p_skip_seps(p)
     } elif k == TOK_RBRACE or k == TOK_EOF {
         return
+    } elif p.in_match_arm and k == TOK_COMMA {
+        return
     } else {
         sh_p_error_cur(p, "Deyim sonunda yeni satir veya ';' bekleniyordu")
     }
@@ -217,38 +225,49 @@ fn sh_p_prim_kind(t: *ShToken) -> i32 {
 fn sh_parse_type(p: *ShParser) -> *ShTypeNode {
     let line = p.cur.line
     let col = p.cur.col
+    if p.depth > 128 {
+        sh_p_error_cur(p, "Tip derinligi siniri (128) asildi")
+        return sh_ast_type(p.arena, TYPE_VOID, line, col)
+    }
+    p.depth += 1
 
     if sh_p_match(p, TOK_SECRET) {
         let inner = sh_parse_type(p)
+        p.depth -= 1
         if inner != null { inner.is_secret = true }
         return inner
     }
 
     if sh_p_match(p, TOK_QUESTION) {
         let elem = sh_parse_type(p)
+        p.depth -= 1
         return sh_ast_type_opt(p.arena, elem, line, col)
     }
 
     if sh_p_match(p, TOK_AMP) {
         let is_mr = sh_p_match(p, TOK_MUT)
         let elem = sh_parse_type(p)
+        p.depth -= 1
         return sh_ast_type_ref(p.arena, elem, is_mr, line, col)
     }
 
     if sh_p_match(p, TOK_STAR) {
         let is_vol = sh_p_match(p, TOK_VOLATILE)
         let elem = sh_parse_type(p)
+        p.depth -= 1
         return sh_ast_type_ptr(p.arena, elem, is_vol, line, col)
     }
 
     if sh_p_match(p, TOK_LBRACKET) {
         if sh_p_match(p, TOK_RBRACKET) {
             let elem = sh_parse_type(p)
+            p.depth -= 1
             return sh_ast_type_slice(p.arena, elem, line, col)
         }
         let sz = sh_parse_expr(p)
         sh_p_expect(p, TOK_RBRACKET, "Dizi tipi boyutundan sonra ']' bekleniyordu")
         let elem = sh_parse_type(p)
+        p.depth -= 1
         return sh_ast_type_array(p.arena, elem, sz, line, col)
     }
 
@@ -256,19 +275,28 @@ fn sh_parse_type(p: *ShParser) -> *ShTypeNode {
         sh_p_expect(p, TOK_LPAREN, "'fn' tipi sonrasinda '(' bekleniyordu")
         mut tmp: [32]*ShTypeNode
         mut pcount: u64 = 0
-        if p.cur.kind != TOK_RPAREN {
-            while true {
-                if p.cur.kind == TOK_IDENT and sh_p_peek(p).kind == TOK_COLON {
-                    sh_p_advance(p)
-                    sh_p_advance(p)
-                }
-                let pt = sh_parse_type(p)
-                if pcount < 32 {
-                    tmp[pcount] = pt
-                    pcount += 1
-                }
-                if not sh_p_match(p, TOK_COMMA) { break }
+        sh_p_skip_newlines(p)
+        while p.cur.kind != TOK_RPAREN and p.cur.kind != TOK_EOF {
+            if p.cur.kind == TOK_IDENT and sh_p_peek(p).kind == TOK_COLON {
+                sh_p_advance(p)
+                sh_p_advance(p)
             }
+            let prev_cast = p.in_cast_type
+            p.in_cast_type = false
+            let pt = sh_parse_type(p)
+            p.in_cast_type = prev_cast
+            if pcount < 32 {
+                tmp[pcount] = pt
+                pcount += 1
+            } else {
+                sh_p_error_cur(p, "'fn' tipinde en fazla 32 parametre desteklenir")
+            }
+            sh_p_skip_newlines(p)
+            if not sh_p_match(p, TOK_COMMA) {
+                sh_p_skip_newlines(p)
+                break
+            }
+            sh_p_skip_newlines(p)
         }
         sh_p_expect(p, TOK_RPAREN, "'fn' parametre tiplerinden sonra ')' bekleniyordu")
         mut ret_t: *ShTypeNode = null
@@ -280,8 +308,12 @@ fn sh_parse_type(p: *ShParser) -> *ShTypeNode {
             params = sh_arena_alloc(p.arena, pcount * sizeof(*ShTypeNode)) as **ShTypeNode
             if params != null {
                 sh_memcpy(params as *u8, (&tmp[0]) as *u8, pcount * sizeof(*ShTypeNode))
+            } else {
+                pcount = 0
+                sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
             }
         }
+        p.depth -= 1
         return sh_ast_type_fn(p.arena, params, pcount, ret_t, line, col)
     }
 
@@ -297,8 +329,9 @@ fn sh_parse_type(p: *ShParser) -> *ShTypeNode {
             tn = sh_ast_type_named(p.arena, sh_p_tok_str(p, &t), line, col)
         }
         // Deger araligi / refinement tipi: u64[0..7], i64[1..=100] veya i64 != 0
+        // Not: 'x as i64 != 0' belirsizligini onlemek icin cast baglaminda '!= 0' yutulmaz.
         if pk >= 0 and pk != TYPE_VOID and pk != TYPE_BOOL and tn != null {
-            if sh_p_match(p, TOK_LBRACKET) {
+            if not p.in_cast_type and sh_p_match(p, TOK_LBRACKET) {
                 let lo_e = sh_parse_expr(p)
                 mut inc: bool = false
                 if sh_p_match(p, TOK_DOTDOT_EQ) { inc = true }
@@ -310,7 +343,7 @@ fn sh_parse_type(p: *ShParser) -> *ShTypeNode {
                 tn.range_inclusive = inc
                 tn.range_lo = lo_e
                 tn.range_hi = hi_e
-            } elif sh_p_match(p, TOK_NEQ) {
+            } elif not p.in_cast_type and sh_p_match(p, TOK_NEQ) {
                 if p.cur.kind == TOK_INT and p.cur.int_val == 0 {
                     sh_p_advance(p)
                     tn.is_nonzero = true
@@ -319,9 +352,11 @@ fn sh_parse_type(p: *ShParser) -> *ShTypeNode {
                 }
             }
         }
+        p.depth -= 1
         return tn
     }
 
+    p.depth -= 1
     sh_p_error_cur(p, "Tip adi bekleniyordu")
     return sh_ast_type(p.arena, TYPE_VOID, line, col)
 }
@@ -373,15 +408,22 @@ fn sh_parse_attrs(p: *ShParser, out: *ShAttrs) {
             let cond = sh_parse_expr(p)
             sh_p_expect(p, TOK_RPAREN, "@requires sonrasinda ')' bekleniyordu")
             if rcnt < 16 { rtmp[rcnt] = cond; rcnt += 1 }
+            else { sh_p_error_cur(p, "En fazla 16 @requires kosulu desteklenir") }
         } elif sh_p_tok_eq(&nt, "ensures") {
             sh_p_expect(p, TOK_LPAREN, "@ensures sonrasinda '(' bekleniyordu")
             let cond = sh_parse_expr(p)
             sh_p_expect(p, TOK_RPAREN, "@ensures sonrasinda ')' bekleniyordu")
             if ecnt < 16 { etmp[ecnt] = cond; ecnt += 1 }
+            else { sh_p_error_cur(p, "En fazla 16 @ensures kosulu desteklenir") }
         } elif sh_p_tok_eq(&nt, "align") {
             sh_p_expect(p, TOK_LPAREN, "@align sonrasinda '(' bekleniyordu")
             if p.cur.kind == TOK_INT {
-                out.align = p.cur.int_val as u32
+                let av = p.cur.int_val
+                if av == 0 or av > 1048576 or (av & (av - 1)) != 0 {
+                    sh_p_error_cur(p, "@align degeri 1..1048576 arasinda 2'nin kuvveti olmalidir")
+                } else {
+                    out.align = av as u32
+                }
                 sh_p_advance(p)
             } else {
                 sh_p_error_cur(p, "@align icinde tamsayi bekleniyordu")
@@ -405,9 +447,13 @@ fn sh_parse_attrs(p: *ShParser, out: *ShAttrs) {
 
     if rcnt > 0 {
         let ra = sh_arena_alloc(p.arena, rcnt * sizeof(*ShExpr)) as **ShExpr
-        if ra != null { sh_memcpy(ra as *u8, (&rtmp[0]) as *u8, rcnt * sizeof(*ShExpr)) }
-        out.req_exprs = ra
-        out.req_count = rcnt
+        if ra != null {
+            sh_memcpy(ra as *u8, (&rtmp[0]) as *u8, rcnt * sizeof(*ShExpr))
+            out.req_exprs = ra
+            out.req_count = rcnt
+        } else {
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
+        }
     }
     if ecnt > 0 {
         let ea = sh_arena_alloc(p.arena, ecnt * sizeof(*ShExpr)) as **ShExpr
@@ -445,6 +491,8 @@ fn sh_parse_struct_lit(p: *ShParser, name_tok: *ShToken) -> *ShExpr {
             tmp[count].name = sh_p_tok_str(p, &ft)
             tmp[count].value = val
             count += 1
+        } else {
+            sh_p_error_cur(p, "Struct literalinde en fazla 64 alan desteklenir")
         }
         sh_p_skip_newlines(p)
         if not sh_p_match(p, TOK_COMMA) {
@@ -456,14 +504,18 @@ fn sh_parse_struct_lit(p: *ShParser, name_tok: *ShToken) -> *ShExpr {
     sh_p_expect(p, TOK_RBRACE, "Struct literal sonunda '}' bekleniyordu")
 
     let e = sh_ast_expr(p.arena, EXPR_STRUCT_LIT, name_tok.line, name_tok.col)
+    if e == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     e.name = type_name
     e.field_count = count
     if count > 0 {
         let arr = sh_arena_alloc(p.arena, count * sizeof(ShFieldInit)) as *ShFieldInit
         if arr != null {
             sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(ShFieldInit))
+            e.fields = arr
+        } else {
+            e.field_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
         }
-        e.fields = arr
     }
     return e
 }
@@ -480,6 +532,8 @@ fn sh_parse_array_lit(p: *ShParser, line: i32, col: i32) -> *ShExpr {
         if count < 128 {
             tmp[count] = el
             count += 1
+        } else {
+            sh_p_error_cur(p, "Dizi literalinde en fazla 128 eleman desteklenir")
         }
         sh_p_skip_newlines(p)
         if not sh_p_match(p, TOK_COMMA) {
@@ -490,21 +544,59 @@ fn sh_parse_array_lit(p: *ShParser, line: i32, col: i32) -> *ShExpr {
     }
     sh_p_expect(p, TOK_RBRACKET, "Dizi literal sonunda ']' bekleniyordu")
     let e = sh_ast_expr(p.arena, EXPR_ARRAY_LIT, line, col)
+    if e == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     e.arg_count = count
     if count > 0 {
         let arr = sh_arena_alloc(p.arena, count * sizeof(*ShExpr)) as **ShExpr
         if arr != null {
             sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(*ShExpr))
+            e.args = arr
+        } else {
+            e.arg_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
         }
-        e.args = arr
     }
     return e
+}
+
+fn sh_parse_if_expr(p: *ShParser, line: i32, col: i32) -> *ShExpr {
+    let prev = p.allow_struct_lit
+    p.allow_struct_lit = false
+    let cond = sh_parse_expr(p)
+    p.allow_struct_lit = prev
+    sh_p_expect(p, TOK_LBRACE, "if ifadesinde '{' bekleniyordu")
+    sh_p_skip_newlines(p)
+    p.allow_struct_lit = true
+    let then_e = sh_parse_expr(p)
+    p.allow_struct_lit = prev
+    sh_p_skip_newlines(p)
+    sh_p_expect(p, TOK_RBRACE, "if ifadesinde '}' bekleniyordu")
+    sh_p_skip_newlines(p)
+    mut else_e: *ShExpr = null
+    if sh_p_match(p, TOK_ELIF) {
+        else_e = sh_parse_if_expr(p, p.cur.line, p.cur.col)
+    } else {
+        sh_p_expect(p, TOK_ELSE, "if ifadesinde 'else' zorunludur")
+        sh_p_expect(p, TOK_LBRACE, "else ifadesinde '{' bekleniyordu")
+        sh_p_skip_newlines(p)
+        p.allow_struct_lit = true
+        else_e = sh_parse_expr(p)
+        p.allow_struct_lit = prev
+        sh_p_skip_newlines(p)
+        sh_p_expect(p, TOK_RBRACE, "else ifadesinde '}' bekleniyordu")
+    }
+    return sh_ast_expr_if(p.arena, cond, then_e, else_e, line, col)
 }
 
 fn sh_parse_primary(p: *ShParser) -> *ShExpr {
     mut t: ShToken
     sh_tok_copy(&t, &p.cur)
     let k = t.kind
+    if p.depth > 128 {
+        sh_p_error_cur(p, "Ifade derinligi siniri (128) asildi")
+        sh_p_advance(p)
+        return sh_ast_expr_int(p.arena, 0, t.line, t.col)
+    }
 
     if k == TOK_INT {
         sh_p_advance(p)
@@ -558,7 +650,10 @@ fn sh_parse_primary(p: *ShParser) -> *ShExpr {
             return sh_ast_expr_enum_init(p.arena, enum_name, var_name, payload, t.line, t.col)
         }
         if p.allow_struct_lit and p.cur.kind == TOK_LBRACE {
-            return sh_parse_struct_lit(p, &t)
+            p.depth += 1
+            let sl = sh_parse_struct_lit(p, &t)
+            p.depth -= 1
+            return sl
         }
         return sh_ast_expr_ident(p.arena, sh_p_tok_str(p, &t), t.line, t.col)
     }
@@ -567,7 +662,9 @@ fn sh_parse_primary(p: *ShParser) -> *ShExpr {
         sh_p_skip_newlines(p)
         let prev = p.allow_struct_lit
         p.allow_struct_lit = true
+        p.depth += 1
         let inner = sh_parse_expr(p)
+        p.depth -= 1
         p.allow_struct_lit = prev
         sh_p_skip_newlines(p)
         sh_p_expect(p, TOK_RPAREN, "Parantez ifadesi sonunda ')' bekleniyordu")
@@ -575,12 +672,18 @@ fn sh_parse_primary(p: *ShParser) -> *ShExpr {
     }
     if k == TOK_LBRACKET {
         sh_p_advance(p)
-        return sh_parse_array_lit(p, t.line, t.col)
+        p.depth += 1
+        let al = sh_parse_array_lit(p, t.line, t.col)
+        p.depth -= 1
+        return al
     }
     if k == TOK_SIZEOF {
         sh_p_advance(p)
         sh_p_expect(p, TOK_LPAREN, "sizeof sonrasinda '(' bekleniyordu")
+        let prev_cast = p.in_cast_type
+        p.in_cast_type = false
         let tn = sh_parse_type(p)
+        p.in_cast_type = prev_cast
         sh_p_expect(p, TOK_RPAREN, "sizeof sonrasinda ')' bekleniyordu")
         let e = sh_ast_expr(p.arena, EXPR_SIZEOF, t.line, t.col)
         e.type_node = tn
@@ -589,40 +692,21 @@ fn sh_parse_primary(p: *ShParser) -> *ShExpr {
     if k == TOK_ALIGNOF {
         sh_p_advance(p)
         sh_p_expect(p, TOK_LPAREN, "alignof sonrasinda '(' bekleniyordu")
+        let prev_cast = p.in_cast_type
+        p.in_cast_type = false
         let tn = sh_parse_type(p)
+        p.in_cast_type = prev_cast
         sh_p_expect(p, TOK_RPAREN, "alignof sonrasinda ')' bekleniyordu")
         let e = sh_ast_expr(p.arena, EXPR_ALIGNOF, t.line, t.col)
         e.type_node = tn
         return e
     }
-    if k == TOK_IF or k == TOK_ELIF {
+    if k == TOK_IF {
         sh_p_advance(p)
-        let prev = p.allow_struct_lit
-        p.allow_struct_lit = false
-        let cond = sh_parse_expr(p)
-        p.allow_struct_lit = prev
-        sh_p_expect(p, TOK_LBRACE, "if ifadesinde '{' bekleniyordu")
-        sh_p_skip_newlines(p)
-        p.allow_struct_lit = true
-        let then_e = sh_parse_expr(p)
-        p.allow_struct_lit = prev
-        sh_p_skip_newlines(p)
-        sh_p_expect(p, TOK_RBRACE, "if ifadesinde '}' bekleniyordu")
-        sh_p_skip_newlines(p)
-        mut else_e: *ShExpr = null
-        if p.cur.kind == TOK_ELIF {
-            else_e = sh_parse_primary(p)
-        } else {
-            sh_p_expect(p, TOK_ELSE, "if ifadesinde 'else' zorunludur")
-            sh_p_expect(p, TOK_LBRACE, "else ifadesinde '{' bekleniyordu")
-            sh_p_skip_newlines(p)
-            p.allow_struct_lit = true
-            else_e = sh_parse_expr(p)
-            p.allow_struct_lit = prev
-            sh_p_skip_newlines(p)
-            sh_p_expect(p, TOK_RBRACE, "else ifadesinde '}' bekleniyordu")
-        }
-        return sh_ast_expr_if(p.arena, cond, then_e, else_e, t.line, t.col)
+        p.depth += 1
+        let ie = sh_parse_if_expr(p, t.line, t.col)
+        p.depth -= 1
+        return ie
     }
 
     sh_p_error_cur(p, "Ifade bekleniyordu")
@@ -647,6 +731,8 @@ fn sh_parse_postfix(p: *ShParser) -> *ShExpr {
                 if argc < 32 {
                     tmp[argc] = arg
                     argc += 1
+                } else {
+                    sh_p_error_cur(p, "Fonksiyon cagrisinda en fazla 32 arguman desteklenir")
                 }
                 sh_p_skip_newlines(p)
                 if not sh_p_match(p, TOK_COMMA) {
@@ -661,6 +747,9 @@ fn sh_parse_postfix(p: *ShParser) -> *ShExpr {
                 args = sh_arena_alloc(p.arena, argc * sizeof(*ShExpr)) as **ShExpr
                 if args != null {
                     sh_memcpy(args as *u8, (&tmp[0]) as *u8, argc * sizeof(*ShExpr))
+                } else {
+                    argc = 0
+                    sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
                 }
             }
             expr = sh_ast_expr_call(p.arena, expr, args, argc, line, col)
@@ -707,7 +796,10 @@ fn sh_parse_cast(p: *ShParser) -> *ShExpr {
         mut t: ShToken
         sh_tok_copy(&t, &p.cur)
         sh_p_advance(p)
+        let prev_cast = p.in_cast_type
+        p.in_cast_type = true
         let target = sh_parse_type(p)
+        p.in_cast_type = prev_cast
         expr = sh_ast_expr_cast(p.arena, expr, target, t.line, t.col)
     }
     return expr
@@ -795,28 +887,47 @@ fn sh_tok_to_assign_op(kind: i32, out_op: *i32) -> bool {
 fn sh_parse_block(p: *ShParser) -> *ShStmt {
     let line = p.cur.line
     let col = p.cur.col
-    sh_p_expect(p, TOK_LBRACE, "Blok baslangicinda '{' bekleniyordu")
-    mut tmp: [256]*ShStmt
+    if p.depth > 128 {
+        sh_p_error_cur(p, "Blok ic ice derinlik siniri (128) asildi")
+        return sh_ast_stmt(p.arena, STMT_BLOCK, line, col)
+    }
+    if not sh_p_expect(p, TOK_LBRACE, "Blok baslangicinda '{' bekleniyordu") {
+        return sh_ast_stmt(p.arena, STMT_BLOCK, line, col)
+    }
+    p.depth += 1
+    let prev_ma = p.in_match_arm
+    p.in_match_arm = false
+    mut tmp: [512]*ShStmt
     mut count: u64 = 0
     sh_p_skip_seps(p)
     while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
         let st = sh_parse_stmt(p)
-        if st != null and count < 256 {
-            tmp[count] = st
-            count += 1
+        if st != null {
+            if count < 512 {
+                tmp[count] = st
+                count += 1
+            } else {
+                sh_p_error_cur(p, "Blok icinde en fazla 512 deyim desteklenir")
+            }
         }
         if p.panic_mode { sh_p_sync_stmt(p) }
         sh_p_skip_seps(p)
     }
+    p.in_match_arm = prev_ma
+    p.depth -= 1
     sh_p_expect(p, TOK_RBRACE, "Blok sonunda '}' bekleniyordu")
     let b = sh_ast_stmt(p.arena, STMT_BLOCK, line, col)
+    if b == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     b.stmt_count = count
     if count > 0 {
         let arr = sh_arena_alloc(p.arena, count * sizeof(*ShStmt)) as **ShStmt
         if arr != null {
             sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(*ShStmt))
+            b.stmts = arr
+        } else {
+            b.stmt_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
         }
-        b.stmts = arr
     }
     return b
 }
@@ -838,6 +949,7 @@ fn sh_parse_let_stmt(p: *ShParser, is_mut: bool, line: i32, col: i32) -> *ShStmt
     }
     sh_p_expect_stmt_end(p)
     let s = sh_ast_stmt(p.arena, STMT_LET, line, col)
+    if s == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     s.is_mut = is_mut
     s.name = name
     s.type_node = ty
@@ -864,14 +976,18 @@ fn sh_parse_if_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
             elif_tmp[elif_count].cond = ec
             elif_tmp[elif_count].block = eb
             elif_count += 1
+        } else {
+            sh_p_error_cur(p, "if deyiminde en fazla 32 elif dali desteklenir")
         }
         sh_p_skip_newlines(p)
     }
     mut else_blk: *ShStmt = null
-    if sh_p_match(p, TOK_ELSE) {
+    if p.cur.kind == TOK_ELSE and sh_p_peek(p).kind != TOK_FAT_ARROW {
+        sh_p_advance(p)
         else_blk = sh_parse_block(p)
     }
     let s = sh_ast_stmt(p.arena, STMT_IF, line, col)
+    if s == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     s.expr1 = cond
     s.body1 = then_blk
     s.body2 = else_blk
@@ -880,8 +996,11 @@ fn sh_parse_if_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
         let arr = sh_arena_alloc(p.arena, elif_count * sizeof(ShElifBranch)) as *ShElifBranch
         if arr != null {
             sh_memcpy(arr as *u8, (&elif_tmp[0]) as *u8, elif_count * sizeof(ShElifBranch))
+            s.elifs = arr
+        } else {
+            s.elif_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
         }
-        s.elifs = arr
     }
     return s
 }
@@ -891,7 +1010,9 @@ fn sh_parse_match_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
     p.allow_struct_lit = false
     let expr = sh_parse_expr(p)
     p.allow_struct_lit = prev
-    sh_p_expect(p, TOK_LBRACE, "match ifadesinden sonra '{' bekleniyordu")
+    if not sh_p_expect(p, TOK_LBRACE, "match ifadesinden sonra '{' bekleniyordu") {
+        return sh_ast_stmt(p.arena, STMT_MATCH, line, col)
+    }
     mut tmp: [64]ShMatchArm
     mut count: u64 = 0
     while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
@@ -910,7 +1031,10 @@ fn sh_parse_match_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
         }
         sh_p_expect(p, TOK_FAT_ARROW, "match kolunda '=>' bekleniyordu")
         sh_p_skip_newlines(p)
+        let prev_ma = p.in_match_arm
+        p.in_match_arm = true
         let body = sh_parse_stmt(p)
+        p.in_match_arm = prev_ma
         if count < 64 {
             tmp[count].pattern = pat
             mut bname: *u8 = null
@@ -920,18 +1044,24 @@ fn sh_parse_match_stmt(p: *ShParser, line: i32, col: i32) -> *ShStmt {
             tmp[count].bind_name = bname
             tmp[count].body = body
             count += 1
+        } else {
+            sh_p_error_cur(p, "match deyiminde en fazla 64 kol desteklenir")
         }
     }
     sh_p_expect(p, TOK_RBRACE, "match blogu sonunda '}' bekleniyordu")
     let s = sh_ast_stmt(p.arena, STMT_MATCH, line, col)
+    if s == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     s.expr1 = expr
     s.arm_count = count
     if count > 0 {
         let arr = sh_arena_alloc(p.arena, count * sizeof(ShMatchArm)) as *ShMatchArm
         if arr != null {
             sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(ShMatchArm))
+            s.arms = arr
+        } else {
+            s.arm_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
         }
-        s.arms = arr
     }
     return s
 }
@@ -1152,6 +1282,8 @@ fn sh_parse_fn_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_extern: bool
             ptmp[pcount].name = sh_p_tok_str(p, &pt)
             ptmp[pcount].type_node = ty
             pcount += 1
+        } else {
+            sh_p_error_cur(p, "Fonksiyon en fazla 32 parametre alabilir")
         }
         sh_p_skip_newlines(p)
         if not sh_p_match(p, TOK_COMMA) {
@@ -1176,6 +1308,7 @@ fn sh_parse_fn_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_extern: bool
         body = sh_parse_block(p)
     }
     let d = sh_ast_decl(p.arena, DECL_FN, line, col)
+    if d == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     d.is_pub = is_pub
     sh_attrs_copy(&d.attrs, attrs)
     d.is_extern = is_extern
@@ -1184,8 +1317,13 @@ fn sh_parse_fn_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_extern: bool
     d.param_count = pcount
     if pcount > 0 {
         let pa = sh_arena_alloc(p.arena, pcount * sizeof(ShParam)) as *ShParam
-        if pa != null { sh_memcpy(pa as *u8, (&ptmp[0]) as *u8, pcount * sizeof(ShParam)) }
-        d.params = pa
+        if pa != null {
+            sh_memcpy(pa as *u8, (&ptmp[0]) as *u8, pcount * sizeof(ShParam))
+            d.params = pa
+        } else {
+            d.param_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
+        }
     }
     d.type_node = ret_t
     d.body = body
@@ -1199,7 +1337,9 @@ fn sh_parse_struct_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_union: b
     }
     let name = sh_p_tok_str(p, &p.cur)
     sh_p_advance(p)
-    sh_p_expect(p, TOK_LBRACE, "Struct/Union adindan sonra '{' bekleniyordu")
+    if not sh_p_expect(p, TOK_LBRACE, "Struct/Union adindan sonra '{' bekleniyordu") {
+        return null
+    }
     mut ftmp: [64]ShStructField
     mut fcount: u64 = 0
     mut mtmp: [32]*ShDecl
@@ -1213,12 +1353,19 @@ fn sh_parse_struct_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_union: b
         if muns { mattrs.flags = mattrs.flags | ATTR_UNSAFE }
         if sh_p_match(p, TOK_FN) {
             let m = sh_parse_fn_decl(p, mpub, &mattrs, false, null, p.cur.line, p.cur.col)
-            if m != null { m.is_unsafe = muns }
-            if m != null and mcount < 32 {
-                mtmp[mcount] = m
-                mcount += 1
+            if m != null {
+                m.is_unsafe = muns
+                if mcount < 32 {
+                    mtmp[mcount] = m
+                    mcount += 1
+                } else {
+                    sh_p_error_cur(p, "Struct icinde en fazla 32 metot desteklenir")
+                }
             }
         } elif p.cur.kind == TOK_IDENT {
+            if muns or mattrs.flags != ATTR_NONE or mattrs.align != 0 or mattrs.section_name != null {
+                sh_p_error_cur(p, "Struct alanlari uzerinde dekorator veya 'unsafe' kullanilamaz")
+            }
             mut ft: ShToken
             sh_tok_copy(&ft, &p.cur)
             sh_p_advance(p)
@@ -1229,11 +1376,15 @@ fn sh_parse_struct_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_union: b
                 ftmp[fcount].type_node = fty
                 ftmp[fcount].is_pub = mpub
                 fcount += 1
+            } else {
+                sh_p_error_cur(p, "Struct icinde en fazla 64 alan desteklenir")
             }
             sh_p_match(p, TOK_COMMA)
         } else {
             sh_p_error_cur(p, "Struct icinde alan veya metot bekleniyordu")
-            sh_p_advance(p)
+            if p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
+                sh_p_advance(p)
+            }
         }
         sh_p_skip_seps(p)
     }
@@ -1241,20 +1392,31 @@ fn sh_parse_struct_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_union: b
     mut kind: i32 = DECL_STRUCT
     if is_union { kind = DECL_UNION }
     let d = sh_ast_decl(p.arena, kind, line, col)
+    if d == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     d.is_pub = is_pub
     sh_attrs_copy(&d.attrs, attrs)
     d.name = name
     d.field_count = fcount
     if fcount > 0 {
         let fa = sh_arena_alloc(p.arena, fcount * sizeof(ShStructField)) as *ShStructField
-        if fa != null { sh_memcpy(fa as *u8, (&ftmp[0]) as *u8, fcount * sizeof(ShStructField)) }
-        d.fields = fa
+        if fa != null {
+            sh_memcpy(fa as *u8, (&ftmp[0]) as *u8, fcount * sizeof(ShStructField))
+            d.fields = fa
+        } else {
+            d.field_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
+        }
     }
     d.method_count = mcount
     if mcount > 0 {
         let ma = sh_arena_alloc(p.arena, mcount * sizeof(*ShDecl)) as **ShDecl
-        if ma != null { sh_memcpy(ma as *u8, (&mtmp[0]) as *u8, mcount * sizeof(*ShDecl)) }
-        d.methods = ma
+        if ma != null {
+            sh_memcpy(ma as *u8, (&mtmp[0]) as *u8, mcount * sizeof(*ShDecl))
+            d.methods = ma
+        } else {
+            d.method_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
+        }
     }
     return d
 }
@@ -1266,14 +1428,16 @@ fn sh_parse_enum_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, line: i32, co
     }
     let name = sh_p_tok_str(p, &p.cur)
     sh_p_advance(p)
-    sh_p_expect(p, TOK_LBRACE, "Enum adindan sonra '{' bekleniyordu")
+    if not sh_p_expect(p, TOK_LBRACE, "Enum adindan sonra '{' bekleniyordu") {
+        return null
+    }
     mut vtmp: [64]ShEnumVariant
     mut vcount: u64 = 0
     sh_p_skip_seps(p)
     while p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF {
         if p.cur.kind != TOK_IDENT {
             sh_p_error_cur(p, "Enum varyant adi bekleniyordu")
-            sh_p_advance(p)
+            if p.cur.kind != TOK_RBRACE and p.cur.kind != TOK_EOF { sh_p_advance(p) }
             sh_p_skip_seps(p)
             continue
         }
@@ -1293,20 +1457,28 @@ fn sh_parse_enum_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, line: i32, co
             vtmp[vcount].value = val
             vtmp[vcount].payload_type = pty
             vcount += 1
+        } else {
+            sh_p_error_cur(p, "Enum icinde en fazla 64 varyant desteklenir")
         }
         sh_p_match(p, TOK_COMMA)
         sh_p_skip_seps(p)
     }
     sh_p_expect(p, TOK_RBRACE, "Enum sonunda '}' bekleniyordu")
     let d = sh_ast_decl(p.arena, DECL_ENUM, line, col)
+    if d == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     d.is_pub = is_pub
     sh_attrs_copy(&d.attrs, attrs)
     d.name = name
     d.variant_count = vcount
     if vcount > 0 {
         let va = sh_arena_alloc(p.arena, vcount * sizeof(ShEnumVariant)) as *ShEnumVariant
-        if va != null { sh_memcpy(va as *u8, (&vtmp[0]) as *u8, vcount * sizeof(ShEnumVariant)) }
-        d.variants = va
+        if va != null {
+            sh_memcpy(va as *u8, (&vtmp[0]) as *u8, vcount * sizeof(ShEnumVariant))
+            d.variants = va
+        } else {
+            d.variant_count = 0
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
+        }
     }
     return d
 }
@@ -1322,6 +1494,7 @@ fn sh_parse_type_alias(p: *ShParser, is_pub: bool, attrs: *ShAttrs, line: i32, c
     let target = sh_parse_type(p)
     sh_p_match(p, TOK_SEMI)
     let d = sh_ast_decl(p.arena, DECL_TYPE_ALIAS, line, col)
+    if d == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     d.is_pub = is_pub
     sh_attrs_copy(&d.attrs, attrs)
     d.name = name
@@ -1342,6 +1515,7 @@ fn sh_parse_const_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, line: i32, c
     let val = sh_parse_expr(p)
     sh_p_expect_stmt_end(p)
     let d = sh_ast_decl(p.arena, DECL_CONST, line, col)
+    if d == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     d.is_pub = is_pub
     sh_attrs_copy(&d.attrs, attrs)
     d.name = name
@@ -1363,6 +1537,7 @@ fn sh_parse_global_decl(p: *ShParser, is_pub: bool, attrs: *ShAttrs, is_mut: boo
     if sh_p_match(p, TOK_EQ) { init_e = sh_parse_expr(p) }
     sh_p_expect_stmt_end(p)
     let d = sh_ast_decl(p.arena, DECL_GLOBAL, line, col)
+    if d == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     d.is_pub = is_pub
     d.is_mut = is_mut
     sh_attrs_copy(&d.attrs, attrs)
@@ -1390,15 +1565,23 @@ fn sh_parse_import_decl(p: *ShParser, line: i32, col: i32) -> *ShDecl {
         if pcount < 16 {
             ptmp[pcount] = sh_p_tok_str(p, &p.cur)
             pcount += 1
+        } else {
+            sh_p_error_cur(p, "import yolunda en fazla 16 parca desteklenir")
         }
         sh_p_advance(p)
     }
     sh_p_expect_stmt_end(p)
     let d = sh_ast_decl(p.arena, DECL_IMPORT, line, col)
+    if d == null { sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi"); return null }
     d.import_count = pcount
     let pa = sh_arena_alloc(p.arena, pcount * sizeof(*u8)) as **u8
-    if pa != null { sh_memcpy(pa as *u8, (&ptmp[0]) as *u8, pcount * sizeof(*u8)) }
-    d.import_parts = pa
+    if pa != null {
+        sh_memcpy(pa as *u8, (&ptmp[0]) as *u8, pcount * sizeof(*u8))
+        d.import_parts = pa
+    } else {
+        d.import_count = 0
+        sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
+    }
     return d
 }
 
@@ -1417,11 +1600,27 @@ fn sh_parse_decl(p: *ShParser) -> *ShDecl {
             abi = sh_p_decode_string(p, &p.cur, &slen)
             sh_p_advance(p)
         }
+        let is_uns = sh_p_match(p, TOK_UNSAFE)
+        if is_uns { attrs.flags = attrs.flags | ATTR_UNSAFE }
         sh_p_expect(p, TOK_FN, "extern sonrasinda 'fn' bekleniyordu")
-        return sh_parse_fn_decl(p, is_pub, &attrs, true, abi, line, col)
+        let fd = sh_parse_fn_decl(p, is_pub, &attrs, true, abi, line, col)
+        if fd != null and is_uns { fd.is_unsafe = true }
+        return fd
     }
     if sh_p_match(p, TOK_UNSAFE) {
         attrs.flags = attrs.flags | ATTR_UNSAFE
+        if sh_p_match(p, TOK_EXTERN) {
+            mut abi: *u8 = null
+            if p.cur.kind == TOK_STRING {
+                mut slen: u64 = 0
+                abi = sh_p_decode_string(p, &p.cur, &slen)
+                sh_p_advance(p)
+            }
+            sh_p_expect(p, TOK_FN, "unsafe extern sonrasinda 'fn' bekleniyordu")
+            let fd = sh_parse_fn_decl(p, is_pub, &attrs, true, abi, line, col)
+            if fd != null { fd.is_unsafe = true }
+            return fd
+        }
         sh_p_expect(p, TOK_FN, "'unsafe' sonrasinda 'fn' bekleniyordu")
         let fd = sh_parse_fn_decl(p, is_pub, &attrs, false, null, line, col)
         if fd != null { fd.is_unsafe = true }
@@ -1455,14 +1654,18 @@ fn sh_parse_decl(p: *ShParser) -> *ShDecl {
 }
 
 pub fn sh_parse_program(p: *ShParser, out: *ShProgram) {
-    mut tmp: [1024]*ShDecl
+    mut tmp: [4096]*ShDecl
     mut count: u64 = 0
     sh_p_skip_seps(p)
     while p.cur.kind != TOK_EOF {
         let d = sh_parse_decl(p)
-        if d != null and count < 1024 {
-            tmp[count] = d
-            count += 1
+        if d != null {
+            if count < 4096 {
+                tmp[count] = d
+                count += 1
+            } else {
+                sh_p_error_cur(p, "Program en fazla 4096 ust duzey bildirim icerebilir")
+            }
         }
         if p.panic_mode { sh_p_sync_stmt(p) }
         sh_p_skip_seps(p)
@@ -1472,8 +1675,12 @@ pub fn sh_parse_program(p: *ShParser, out: *ShProgram) {
         let arr = sh_arena_alloc(p.arena, count * sizeof(*ShDecl)) as **ShDecl
         if arr != null {
             sh_memcpy(arr as *u8, (&tmp[0]) as *u8, count * sizeof(*ShDecl))
+            out.decls = arr
+        } else {
+            out.count = 0
+            out.decls = null
+            sh_p_error_cur(p, "Derleyici bellegi (arena) tukendi")
         }
-        out.decls = arr
     } else {
         out.decls = null
     }

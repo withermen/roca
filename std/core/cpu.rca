@@ -1,69 +1,85 @@
 // Roca Standart Cekirdek Kutuphanesi - x86_64 CPU ve MMIO Islemleri (Freestanding)
 
 pub fn irq_disable() {
-    asm { "cli" }
+    unsafe { asm { "cli" } }
 }
 
 pub fn irq_enable() {
-    asm { "sti" }
+    unsafe { asm { "sti" } }
 }
 
 pub fn cpu_halt() {
-    asm { "hlt" }
+    unsafe { asm { "hlt" } }
 }
 
 pub fn cpu_pause() {
-    asm { "pause" }
+    unsafe { asm { "pause" } }
 }
 
 pub fn cpu_mfence() {
-    asm { "mfence" }
+    unsafe { asm { "mfence" } }
 }
 
 pub fn cpu_lfence() {
-    asm { "lfence" }
+    unsafe { asm { "lfence" } }
 }
 
 pub fn cpu_sfence() {
-    asm { "sfence" }
+    unsafe { asm { "sfence" } }
 }
 
 pub fn mmio_read8(addr: u64) -> u8 {
-    let p = addr as *volatile u8
-    return *p
+    unsafe {
+        let p = addr as *volatile u8
+        return *p
+    }
 }
 
 pub fn mmio_read16(addr: u64) -> u16 {
-    let p = addr as *volatile u16
-    return *p
+    unsafe {
+        let p = addr as *volatile u16
+        return *p
+    }
 }
 
 pub fn mmio_read32(addr: u64) -> u32 {
-    let p = addr as *volatile u32
-    return *p
+    unsafe {
+        let p = addr as *volatile u32
+        return *p
+    }
 }
 
 pub fn mmio_read64(addr: u64) -> u64 {
-    let p = addr as *volatile u64
-    return *p
+    unsafe {
+        let p = addr as *volatile u64
+        return *p
+    }
 }
 
 pub fn mmio_write8(addr: u64, val: u8) {
-    let p = addr as *volatile u8
-    *p = val
+    unsafe {
+        let p = addr as *volatile u8
+        *p = val
+    }
 }
 
 pub fn mmio_write16(addr: u64, val: u16) {
-    let p = addr as *volatile u16
-    *p = val
+    unsafe {
+        let p = addr as *volatile u16
+        *p = val
+    }
 }
 
 pub fn mmio_write32(addr: u64, val: u32) {
-    let p = addr as *volatile u32
-    *p = val
+    unsafe {
+        let p = addr as *volatile u32
+        *p = val
+    }
 }
 
 pub fn mmio_write64(addr: u64, val: u64) {
-    let p = addr as *volatile u64
-    *p = val
+    unsafe {
+        let p = addr as *volatile u64
+        *p = val
+    }
 }

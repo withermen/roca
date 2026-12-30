@@ -117,9 +117,12 @@ pub fn sh_arena_reset(a: *ShArena) {
 pub fn sh_arena_alloc_aligned(a: *ShArena, size: u64, align: u64) -> *u8 {
     mut al: u64 = align
     if al == 0 { al = 8 }
+    if (al & (al - 1)) != 0 { return null }
     let mask = al - 1
+    if a.off > a.cap { return null }
+    if mask > (0xFFFFFFFFFFFFFFFF - a.off) { return null }
     let aligned = (a.off + mask) & (~mask)
-    if aligned + size > a.cap {
+    if aligned > a.cap or size > (a.cap - aligned) {
         return null
     }
     let ptr = (a.base as u64 + aligned) as *u8
@@ -133,6 +136,7 @@ pub fn sh_arena_alloc(a: *ShArena, size: u64) -> *u8 {
 }
 
 pub fn sh_arena_strdup_n(a: *ShArena, s: *u8, len: u64) -> *u8 {
+    if len == 0xFFFFFFFFFFFFFFFF { return null }
     let dst = sh_arena_alloc_aligned(a, len + 1, 1)
     if dst == null { return null }
     if s != null and len > 0 {
@@ -171,7 +175,7 @@ pub fn sh_buf_reset(b: *ShBuf) {
 }
 
 pub fn sh_buf_push_u8(b: *ShBuf, v: u8) {
-    if b.len + 1 > b.cap {
+    if b.len >= b.cap {
         b.overflow = true
         return
     }
@@ -181,11 +185,19 @@ pub fn sh_buf_push_u8(b: *ShBuf, v: u8) {
 }
 
 pub fn sh_buf_push_u16(b: *ShBuf, v: u16) {
+    if b.len > b.cap or (b.cap - b.len) < 2 {
+        b.overflow = true
+        return
+    }
     sh_buf_push_u8(b, (v & 0xFF) as u8)
     sh_buf_push_u8(b, ((v >> 8) & 0xFF) as u8)
 }
 
 pub fn sh_buf_push_u32(b: *ShBuf, v: u32) {
+    if b.len > b.cap or (b.cap - b.len) < 4 {
+        b.overflow = true
+        return
+    }
     sh_buf_push_u8(b, (v & 0xFF) as u8)
     sh_buf_push_u8(b, ((v >> 8) & 0xFF) as u8)
     sh_buf_push_u8(b, ((v >> 16) & 0xFF) as u8)
@@ -197,13 +209,17 @@ pub fn sh_buf_push_i32(b: *ShBuf, v: i32) {
 }
 
 pub fn sh_buf_push_u64(b: *ShBuf, v: u64) {
+    if b.len > b.cap or (b.cap - b.len) < 8 {
+        b.overflow = true
+        return
+    }
     sh_buf_push_u32(b, (v & 0xFFFFFFFF) as u32)
     sh_buf_push_u32(b, ((v >> 32) & 0xFFFFFFFF) as u32)
 }
 
 pub fn sh_buf_push_bytes(b: *ShBuf, src: *u8, n: u64) {
     if src == null or n == 0 { return }
-    if b.len + n > b.cap {
+    if b.len > b.cap or n > (b.cap - b.len) {
         b.overflow = true
         return
     }
@@ -214,7 +230,7 @@ pub fn sh_buf_push_bytes(b: *ShBuf, src: *u8, n: u64) {
 
 pub fn sh_buf_push_zeros(b: *ShBuf, n: u64) {
     if n == 0 { return }
-    if b.len + n > b.cap {
+    if b.len > b.cap or n > (b.cap - b.len) {
         b.overflow = true
         return
     }
@@ -229,7 +245,7 @@ pub fn sh_buf_push_cstr(b: *ShBuf, s: *u8) {
 }
 
 pub fn sh_buf_patch_u32(b: *ShBuf, off: u64, v: u32) {
-    if off + 4 > b.len { return }
+    if b.len < 4 or off > (b.len - 4) { return }
     let p0 = (b.data as u64 + off) as *u8
     let p1 = (b.data as u64 + off + 1) as *u8
     let p2 = (b.data as u64 + off + 2) as *u8
@@ -245,7 +261,7 @@ pub fn sh_buf_patch_i32(b: *ShBuf, off: u64, v: i32) {
 }
 
 pub fn sh_buf_patch_u64(b: *ShBuf, off: u64, v: u64) {
-    if off + 8 > b.len { return }
+    if b.len < 8 or off > (b.len - 8) { return }
     sh_buf_patch_u32(b, off, (v & 0xFFFFFFFF) as u32)
     sh_buf_patch_u32(b, off + 4, ((v >> 32) & 0xFFFFFFFF) as u32)
 }

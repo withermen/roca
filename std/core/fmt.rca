@@ -9,22 +9,27 @@ pub struct FmtBuf {
 
 pub fn fmt_init(fb: *FmtBuf, buf: *u8, cap: u64) {
     if fb == null { return }
-    fb.buf = buf
-    fb.cap = cap
-    fb.len = 0
-    if buf != null and cap > 0 {
-        *buf = 0
+    unsafe {
+        fb.buf = buf
+        fb.cap = cap
+        fb.len = 0
+        if buf != null and cap > 0 {
+            *buf = 0
+        }
     }
 }
 
 pub fn fmt_putc(fb: *FmtBuf, ch: u8) {
-    if fb == null or fb.buf == null or fb.cap == 0 { return }
-    if fb.len + 1 < fb.cap {
-        let p = (fb.buf as u64 + fb.len) as *u8
-        *p = ch
-        fb.len += 1
-        let np = (fb.buf as u64 + fb.len) as *u8
-        *np = 0
+    if fb == null { return }
+    unsafe {
+        if fb.buf == null or fb.cap == 0 { return }
+        if fb.len < fb.cap - 1 {
+            let p = (fb.buf as u64 +% fb.len) as *u8
+            *p = ch
+            fb.len += 1
+            let np = (fb.buf as u64 +% fb.len) as *u8
+            *np = 0
+        }
     }
 }
 
@@ -32,8 +37,11 @@ pub fn fmt_puts(fb: *FmtBuf, s: *u8) {
     if fb == null or s == null { return }
     mut i: u64 = 0
     while true {
-        let p = (s as u64 + i) as *u8
-        let ch = *p
+        mut ch: u8 = 0
+        unsafe {
+            let p = (s as u64 +% i) as *u8
+            ch = *p
+        }
         if ch == 0 { break }
         fmt_putc(fb, ch)
         i += 1
@@ -46,7 +54,7 @@ pub fn fmt_u64(fb: *FmtBuf, val: u64) {
         fmt_putc(fb, 48) // '0'
         return
     }
-    mut tmp: [24]u8
+    mut tmp: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut v = val
     mut n: i32 = 0
     while v > 0 and n < 24 {
@@ -65,7 +73,7 @@ pub fn fmt_i64(fb: *FmtBuf, val: i64) {
     if fb == null { return }
     if val < 0 {
         fmt_putc(fb, 45) // '-'
-        let uv = (0 - val) as u64
+        let uv = (0 as u64) -% (val as u64)
         fmt_u64(fb, uv)
     } else {
         fmt_u64(fb, val as u64)
@@ -79,7 +87,7 @@ pub fn fmt_hex(fb: *FmtBuf, val: u64) {
         fmt_putc(fb, 48)
         return
     }
-    mut tmp: [20]u8
+    mut tmp: [20]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut v = val
     mut n: i32 = 0
     while v > 0 and n < 16 {
@@ -100,5 +108,5 @@ pub fn fmt_hex(fb: *FmtBuf, val: u64) {
 
 pub fn fmt_len(fb: *FmtBuf) -> u64 {
     if fb == null { return 0 }
-    return fb.len
+    unsafe { return fb.len }
 }

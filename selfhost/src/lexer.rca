@@ -121,6 +121,7 @@ fn sh_lookup_keyword(start: *u8, len: u64) -> i32 {
 
 fn sh_parse_escape(lx: *ShLexer, out_ch: *u64) -> bool {
     if lx.pos >= lx.len { return false }
+    if sh_peek_at(lx, 0) == 10 { return false }
     let esc = sh_advance(lx)
     if esc == 110 { *out_ch = 10; return true }   // 'n'
     if esc == 114 { *out_ch = 13; return true }   // 'r'
@@ -156,34 +157,70 @@ fn sh_u64_to_f64_exact(n: u64) -> f64 {
     return sh_bits_to_f64(((1023 + msb) << 52) | mant)
 }
 
+fn sh_f64_pow10(exp: i32) -> f64 {
+    mut res = sh_bits_to_f64(0x3FF0000000000000) // 1.0
+    mut base = sh_bits_to_f64(0x4024000000000000) // 10.0
+    mut e = exp
+    while e > 0 {
+        if (e & 1) != 0 { res = res * base }
+        e = e >> 1
+        if e > 0 { base = base * base }
+    }
+    return res
+}
+
 fn sh_parse_f64(start: *u8, len: u64) -> f64 {
-    let ten = sh_bits_to_f64(0x4024000000000000)      // 10.0
-    let tenth = sh_bits_to_f64(0x3FB999999999999A)    // 0.1
+    let zero = sh_bits_to_f64(0)
+    let inf = sh_bits_to_f64(0x7FF0000000000000)
     mut i: u64 = 0
-    mut val: f64 = sh_bits_to_f64(0)
+    mut mant: u64 = 0
+    mut sig_digits: i32 = 0
+    mut dec_exp: i32 = 0
+
+    // Integer part: accumulate up to 18 exact decimal digits; extra digits adjust dec_exp
     while i < len {
         let c = *((start as u64 + i) as *u8)
         if c == 95 { i += 1; continue }
         if c == 46 or c == 101 or c == 69 { break }
         if sh_is_digit(c) {
-            val = val * ten + sh_u64_to_f64_exact((c - 48) as u64)
+            let d = (c - 48) as u64
+            if sig_digits == 0 and d == 0 {
+                i += 1
+                continue
+            }
+            if sig_digits < 18 {
+                mant = mant * 10 + d
+                sig_digits += 1
+            } else {
+                if dec_exp < 10000 { dec_exp += 1 }
+            }
         }
         i += 1
     }
+    // Fractional part
     if i < len and *((start as u64 + i) as *u8) == 46 {
         i += 1
-        mut scale: f64 = tenth
         while i < len {
             let c = *((start as u64 + i) as *u8)
             if c == 95 { i += 1; continue }
             if c == 101 or c == 69 { break }
             if sh_is_digit(c) {
-                val = val + sh_u64_to_f64_exact((c - 48) as u64) * scale
-                scale = scale * tenth
+                let d = (c - 48) as u64
+                if sig_digits == 0 and d == 0 {
+                    if dec_exp > -10000 { dec_exp -= 1 }
+                    i += 1
+                    continue
+                }
+                if sig_digits < 18 {
+                    mant = mant * 10 + d
+                    sig_digits += 1
+                    if dec_exp > -10000 { dec_exp -= 1 }
+                }
             }
             i += 1
         }
     }
+    // Explicit exponent
     if i < len and (*((start as u64 + i) as *u8) == 101 or *((start as u64 + i) as *u8) == 69) {
         i += 1
         mut neg: bool = false
@@ -197,14 +234,30 @@ fn sh_parse_f64(start: *u8, len: u64) -> f64 {
             let c = *((start as u64 + i) as *u8)
             if c == 95 { i += 1; continue }
             if sh_is_digit(c) {
-                exp = exp * 10 + ((c - 48) as i32)
+                if exp < 10000 {
+                    exp = exp * 10 + ((c - 48) as i32)
+                }
             }
             i += 1
         }
-        mut k: i32 = 0
-        while k < exp {
-            if neg { val = val * tenth } else { val = val * ten }
-            k += 1
+        if neg { dec_exp = dec_exp - exp } else { dec_exp = dec_exp + exp }
+    }
+
+    if mant == 0 { return zero }
+    if dec_exp > 309 { return inf }
+    if dec_exp < -340 { return zero }
+
+    mut val = sh_u64_to_f64_exact(mant)
+    if dec_exp > 0 {
+        val = val * sh_f64_pow10(dec_exp)
+    } elif dec_exp < 0 {
+        mut ne = 0 - dec_exp
+        if ne > 308 {
+            val = val / sh_f64_pow10(308)
+            ne = ne - 308
+        }
+        if ne > 0 {
+            val = val / sh_f64_pow10(ne)
         }
     }
     return val
@@ -239,18 +292,28 @@ fn sh_lex_number(lx: *ShLexer, out: *ShToken) -> i32 {
         sh_advance(lx)
         mut val: u64 = 0
         mut has_digits: bool = false
+        mut overflow: bool = false
         while lx.pos < lx.len {
             let c = sh_peek_at(lx, 0)
             if c == 95 { sh_advance(lx); continue }
             if not sh_is_hex_digit(c) { break }
             has_digits = true
             let d = sh_hex_val(c) as u64
-            val = (val << 4) | d
+            if val > 0x0FFFFFFFFFFFFFFF {
+                overflow = true
+            } else {
+                val = (val << 4) | d
+            }
+            sh_advance(lx)
+        }
+        mut bad_suffix: bool = false
+        while lx.pos < lx.len and sh_is_alnum(sh_peek_at(lx, 0)) {
+            bad_suffix = true
             sh_advance(lx)
         }
         let length = lx.pos - start_pos
         lx.prev_was_newline = false
-        if not has_digits {
+        if not has_digits or overflow or bad_suffix {
             return sh_set_tok(out, TOK_ERROR, start, length, line, col)
         }
         sh_set_tok(out, TOK_INT, start, length, line, col)
@@ -264,17 +327,27 @@ fn sh_lex_number(lx: *ShLexer, out: *ShToken) -> i32 {
         sh_advance(lx)
         mut val: u64 = 0
         mut has_digits: bool = false
+        mut overflow: bool = false
         while lx.pos < lx.len {
             let c = sh_peek_at(lx, 0)
             if c == 95 { sh_advance(lx); continue }
             if not sh_is_bin_digit(c) { break }
             has_digits = true
-            val = (val << 1) | ((c - 48) as u64)
+            if val > 0x7FFFFFFFFFFFFFFF {
+                overflow = true
+            } else {
+                val = (val << 1) | ((c - 48) as u64)
+            }
+            sh_advance(lx)
+        }
+        mut bad_suffix: bool = false
+        while lx.pos < lx.len and sh_is_alnum(sh_peek_at(lx, 0)) {
+            bad_suffix = true
             sh_advance(lx)
         }
         let length = lx.pos - start_pos
         lx.prev_was_newline = false
-        if not has_digits {
+        if not has_digits or overflow or bad_suffix {
             return sh_set_tok(out, TOK_ERROR, start, length, line, col)
         }
         sh_set_tok(out, TOK_INT, start, length, line, col)
@@ -285,11 +358,19 @@ fn sh_lex_number(lx: *ShLexer, out: *ShToken) -> i32 {
     // Decimal veya float
     mut is_float: bool = false
     mut int_val: u64 = 0
+    mut int_overflow: bool = false
     while lx.pos < lx.len {
         let c = sh_peek_at(lx, 0)
         if c == 95 { sh_advance(lx); continue }
         if not sh_is_digit(c) { break }
-        int_val = int_val * 10 + ((c - 48) as u64)
+        let d = (c - 48) as u64
+        if not int_overflow {
+            if int_val > (0xFFFFFFFFFFFFFFFF - d) / 10 {
+                int_overflow = true
+            } else {
+                int_val = int_val * 10 + d
+            }
+        }
         sh_advance(lx)
     }
 
@@ -325,9 +406,21 @@ fn sh_lex_number(lx: *ShLexer, out: *ShToken) -> i32 {
         }
     }
 
+    mut bad_suffix: bool = false
+    while lx.pos < lx.len and sh_is_alnum(sh_peek_at(lx, 0)) {
+        bad_suffix = true
+        sh_advance(lx)
+    }
+
     let length = lx.pos - start_pos
     lx.prev_was_newline = false
+    if bad_suffix {
+        return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+    }
     if not is_float {
+        if int_overflow {
+            return sh_set_tok(out, TOK_ERROR, start, length, line, col)
+        }
         sh_set_tok(out, TOK_INT, start, length, line, col)
         out.int_val = int_val
         return TOK_INT
@@ -357,6 +450,7 @@ fn sh_lex_string(lx: *ShLexer, out: *ShToken) -> i32 {
         if c == 10 { break }
         if c == 92 {
             sh_advance(lx)
+            if lx.pos >= lx.len or sh_peek_at(lx, 0) == 10 { break }
             mut dummy: u64 = 0
             if not sh_parse_escape(lx, &dummy) {
                 ok = false

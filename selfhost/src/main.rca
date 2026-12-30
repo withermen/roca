@@ -18,6 +18,8 @@ import pkg
 extern "C" fn fopen(path: *u8, mode: *u8) -> *u8
 extern "C" fn fread(ptr: *u8, size: u64, count: u64, stream: *u8) -> u64
 extern "C" fn fwrite(ptr: *u8, size: u64, count: u64, stream: *u8) -> u64
+extern "C" fn fseek(stream: *u8, offset: i64, whence: i32) -> i32
+extern "C" fn ftell(stream: *u8) -> i64
 extern "C" fn fclose(stream: *u8) -> i32
 extern "C" fn puts(s: *u8) -> i32
 extern "C" fn malloc(size: u64) -> *u8
@@ -51,7 +53,7 @@ pub fn sh_compile_options_default(o: *ShCompileOptions) {
 
 pub struct ShCompileResult {
     pub ok: bool
-    pub err_stage: i32 // 1=parse, 2=sema, 3=safety
+    pub err_stage: i32 // 1=parse, 2=sema, 3=safety, 4=codegen
     pub decl_count: u64
     pub func_count: u64
     pub opt_changes: i64
@@ -143,13 +145,19 @@ pub fn sh_compile_ex(
     let chk_div = not opts.no_safety
     let chk_ovf = not opts.no_safety and not opts.legacy_unsafe
     let ir_mod = sh_ir_build_cfg(&prog, &sema_ctx, &arena, chk_bounds, chk_div, chk_ovf)
+    if ir_mod == null {
+        res.err_stage = 4
+        res.err_code = "R0400"
+        res.err_msg = "IR uretimi sirasinda arena bellegi tukendi"
+        return false
+    }
     res.func_count = ir_mod.func_count
     res.opt_changes = sh_opt_module(ir_mod, opts.opt_level as i32)
 
     mut cg_ovf: bool = false
     let target = opts.target as i32
     if target == TARGET_X64_BIN {
-        res.out_len = sh_mc_x64_compile_bin(ir_mod, out_buf, out_cap, true)
+        res.out_len = sh_mc_x64_compile_bin(ir_mod, out_buf, out_cap, false)
         cg_ovf = sh_mc_x64_had_overflow()
     } elif target == TARGET_X64_ELF64 {
         res.out_len = sh_mc_x64_emit_elf64_cfg(ir_mod, out_buf, out_cap, code_scratch, code_cap, opts.enable_canary)
@@ -269,10 +277,11 @@ fn sh_print_source_snippet(src: *u8, src_len: u64, target_line: i32, target_col:
 fn sh_print_diagnostic(res: *ShCompileResult, src: *u8, src_len: u64) {
     mut line_mem: [512]u8
     mut lb: ShBuf
-    sh_buf_init(&lb, &line_mem[0], 512)
+    sh_buf_init(&lb, &line_mem[0], 511)
 
     if res.err_stage == 1 { sh_buf_push_str(&lb, "Hata ") }
     elif res.err_stage == 2 { sh_buf_push_str(&lb, "Sema Hatasi ") }
+    elif res.err_stage == 4 { sh_buf_push_str(&lb, "Kod Uretim Hatasi ") }
     else { sh_buf_push_str(&lb, "Guvenlik Hatasi ") }
 
     if res.err_code != null {
@@ -292,16 +301,16 @@ fn sh_print_diagnostic(res: *ShCompileResult, src: *u8, src_len: u64) {
     sh_buf_push_str(&lb, "]: ")
     if res.err_msg != null { sh_buf_push_str(&lb, res.err_msg) }
     else { sh_buf_push_str(&lb, "Derleme basarisiz") }
-    sh_buf_push_u8(&lb, 0)
+    line_mem[lb.len] = 0
     puts(&line_mem[0])
 
     sh_print_source_snippet(src, src_len, res.err_line, res.err_col)
 
     if res.err_hint != null {
-        sh_buf_init(&lb, &line_mem[0], 512)
+        sh_buf_init(&lb, &line_mem[0], 511)
         sh_buf_push_str(&lb, "  ipucu: ")
         sh_buf_push_str(&lb, res.err_hint)
-        sh_buf_push_u8(&lb, 0)
+        line_mem[lb.len] = 0
         puts(&line_mem[0])
     }
 }
@@ -309,7 +318,7 @@ fn sh_print_diagnostic(res: *ShCompileResult, src: *u8, src_len: u64) {
 fn sh_print_check_summary(res: *ShCompileResult) {
     mut line_mem: [256]u8
     mut lb: ShBuf
-    sh_buf_init(&lb, &line_mem[0], 256)
+    sh_buf_init(&lb, &line_mem[0], 255)
     sh_buf_push_str(&lb, "Kontrol basarili (kanit: sinir=")
     sh_buf_push_u64_dec(&lb, res.proven_bounds)
     sh_buf_push_str(&lb, ", bolme=")
@@ -319,7 +328,7 @@ fn sh_print_check_summary(res: *ShCompileResult) {
     sh_buf_push_str(&lb, "; unsafe=")
     sh_buf_push_u64_dec(&lb, res.unsafe_blocks)
     sh_buf_push_str(&lb, ")")
-    sh_buf_push_u8(&lb, 0)
+    line_mem[lb.len] = 0
     puts(&line_mem[0])
 }
 
@@ -327,13 +336,51 @@ fn sh_print_check_summary(res: *ShCompileResult) {
 // Dosya I/O, Import Yukleyici ve roca.pkg Politika Algilama
 // ============================================================
 fn sh_read_file(path: *u8, buf: *u8, cap: u64, out_len: *u64) -> bool {
+    if cap == 0 { return false }
     let f = fopen(path, "rb")
     if f == null { return false }
-    let n = fread(buf, 1, cap - 1, f)
+    let n = fread(buf, 1, cap, f)
     fclose(f)
+    if n >= cap { return false } // Sessiz kesme yerine hata dondur
     *((buf as u64 + n) as *u8) = 0
     *out_len = n
     return true
+}
+
+fn sh_read_file_alloc(path: *u8, out_len: *u64) -> *u8 {
+    let f = fopen(path, "rb")
+    if f == null { return null }
+    if fseek(f, 0, 2) != 0 {
+        fclose(f)
+        return null
+    }
+    let sz = ftell(f)
+    if sz < 0 {
+        fclose(f)
+        return null
+    }
+    if fseek(f, 0, 0) != 0 {
+        fclose(f)
+        return null
+    }
+    let usz = sz as u64
+    let buf = malloc(usz + 1)
+    if buf == null {
+        fclose(f)
+        return null
+    }
+    mut got: u64 = 0
+    if usz > 0 {
+        got = fread(buf, 1, usz, f)
+    }
+    fclose(f)
+    if got != usz {
+        free(buf)
+        return null
+    }
+    *((buf as u64 + usz) as *u8) = 0
+    *out_len = usz
+    return buf
 }
 
 fn sh_write_file(path: *u8, buf: *u8, len: u64) -> bool {
@@ -358,102 +405,146 @@ fn sh_extract_dir(path: *u8, out_dir: *u8, cap: u64) {
         *((out_dir as u64 + 1) as *u8) = 0
         return
     }
+    if last_sep == 0 {
+        *((out_dir as u64) as *u8) = 47 // '/'
+        *((out_dir as u64 + 1) as *u8) = 0
+        return
+    }
     mut len = last_sep as u64
     if len + 1 >= cap { len = cap - 1 }
     sh_memcpy(out_dir, path, len)
     *((out_dir as u64 + len) as *u8) = 0
 }
 
-fn sh_join_file_path(dir: *u8, fname: *u8, out_path: *u8, cap: u64) {
-    mut p: u64 = 0
+fn sh_join_file_path(dir: *u8, fname: *u8, out_path: *u8, cap: u64) -> bool {
+    if cap == 0 { return false }
     let dlen = sh_strlen(dir)
-    if dlen + 1 < cap {
-        sh_memcpy(out_path, dir, dlen)
-        p = dlen
-    }
-    if p + 1 < cap { *((out_path as u64 + p) as *u8) = 47; p += 1 }
     let flen = sh_strlen(fname)
-    if p + flen < cap {
-        sh_memcpy((out_path as u64 + p) as *u8, fname, flen)
-        p += flen
+    if dlen + 1 + flen + 1 > cap {
+        *((out_path as u64) as *u8) = 0
+        return false
     }
-    *((out_path as u64 + p) as *u8) = 0
+    sh_memcpy(out_path, dir, dlen)
+    *((out_path as u64 + dlen) as *u8) = 47
+    sh_memcpy((out_path as u64 + dlen + 1) as *u8, fname, flen)
+    *((out_path as u64 + dlen + 1 + flen) as *u8) = 0
+    return true
 }
 
-fn sh_mod_to_relpath(mod_name: *u8, mod_len: u64, out_rel: *u8, cap: u64) {
-    mut p: u64 = 0
+fn sh_is_valid_mod_name(mod_name: *u8, mod_len: u64) -> bool {
+    if mod_name == null or mod_len == 0 or mod_len > 200 { return false }
+    let first = *((mod_name as u64) as *u8)
+    let last = *((mod_name as u64 + mod_len - 1) as *u8)
+    if first == 46 or last == 46 { return false } // '.tmp.evil' veya 'foo.' yasak
     mut i: u64 = 0
-    while i < mod_len and p + 5 < cap {
-        mut c = *((mod_name as u64 + i) as *u8)
-        if c == 46 { c = 47 } // '.' -> '/'
-        *((out_rel as u64 + p) as *u8) = c
-        p += 1
+    mut prev_dot: bool = false
+    while i < mod_len {
+        let c = *((mod_name as u64 + i) as *u8)
+        if c == 46 {
+            if prev_dot { return false } // '..' yasak
+            prev_dot = true
+        } else {
+            let ok = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+            if not ok { return false }
+            prev_dot = false
+        }
         i += 1
     }
-    let ext = ".rca"
-    if p + 5 < cap {
-        sh_memcpy((out_rel as u64 + p) as *u8, ext, 4)
-        p += 4
+    return true
+}
+
+fn sh_mod_to_relpath(mod_name: *u8, mod_len: u64, out_rel: *u8, cap: u64) -> bool {
+    if not sh_is_valid_mod_name(mod_name, mod_len) { return false }
+    if mod_len + 5 > cap { return false }
+    mut i: u64 = 0
+    while i < mod_len {
+        mut c = *((mod_name as u64 + i) as *u8)
+        if c == 46 { c = 47 } // '.' -> '/'
+        *((out_rel as u64 + i) as *u8) = c
+        i += 1
     }
-    *((out_rel as u64 + p) as *u8) = 0
+    sh_memcpy((out_rel as u64 + mod_len) as *u8, ".rca", 4)
+    *((out_rel as u64 + mod_len + 4) as *u8) = 0
+    return true
 }
 
-fn sh_join_mod_path(dir: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) {
+fn sh_join_mod_path(dir: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) -> bool {
     mut rel: [256]u8
-    sh_mod_to_relpath(mod_name, mod_len, &rel[0], 256)
-    sh_join_file_path(dir, &rel[0], out_path, cap)
+    if not sh_mod_to_relpath(mod_name, mod_len, &rel[0], 256) { return false }
+    return sh_join_file_path(dir, &rel[0], out_path, cap)
 }
 
-fn sh_build_lib_path(prefix: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) {
+fn sh_build_lib_path(prefix: *u8, mod_name: *u8, mod_len: u64, out_path: *u8, cap: u64) -> bool {
+    if not sh_is_valid_mod_name(mod_name, mod_len) { return false }
+    if cap == 0 { return false }
     mut b: ShBuf
-    sh_buf_init(&b, out_path, cap)
+    sh_buf_init(&b, out_path, cap - 1)
     sh_buf_push_str(&b, prefix)
     sh_buf_push_bytes(&b, mod_name, mod_len)
     sh_buf_push_str(&b, "/src/lib.rca")
-    sh_buf_push_u8(&b, 0)
+    *((out_path as u64 + b.len) as *u8) = 0
+    return not b.overflow
 }
 
-fn sh_apply_pkg_policy(input_path: *u8, opts: *ShCompileOptions) -> bool {
-    mut dir: [512]u8
-    sh_extract_dir(input_path, &dir[0], 512)
+fn sh_apply_pkg_policy_from_dir(dir: *u8, input_path: *u8, opts: *ShCompileOptions, out_found: *bool) -> bool {
+    *out_found = false
     mut mpath: [512]u8
-    sh_join_file_path(&dir[0], "roca.pkg", &mpath[0], 512)
+    if not sh_join_file_path(dir, "roca.pkg", &mpath[0], 512) { return true }
 
-    mut mbuf: [8192]u8
     mut mlen: u64 = 0
-    if not sh_read_file(&mpath[0], &mbuf[0], 8192, &mlen) {
-        return true
-    }
+    let mbuf = sh_read_file_alloc(&mpath[0], &mlen)
+    if mbuf == null { return true }
+    *out_found = true
+
     mut mf: ShPkgManifest
-    if not sh_pkg_parse_manifest(&mbuf[0], mlen, &mf) {
+    let ok_parse = sh_pkg_parse_manifest(mbuf, mlen, &mf)
+    free(mbuf)
+    if not ok_parse {
         puts("Guvenlik Hatasi [R0300] [1:1]: Gecersiz roca.pkg manifest dosyasi")
         return false
     }
     if mf.has_allow_unsafe and not mf.allow_unsafe {
         opts.forbid_unsafe = true
+        opts.no_safety = false
     }
     if mf.strict_proof {
         opts.strict_proof = true
+        opts.no_safety = false
     }
     if mf.has_sha256 {
-        let raw_tmp = malloc(524288)
-        if raw_tmp != null {
-            mut rlen: u64 = 0
-            mut ok_hash = false
-            if sh_read_file(input_path, raw_tmp, 524288, &rlen) {
-                ok_hash = sh_pkg_verify_sha256(raw_tmp, rlen, &mf.expected_sha256[0])
-            }
-            free(raw_tmp)
-            if not ok_hash {
-                puts("Guvenlik Hatasi [R0301] [1:1]: Paket butunluk hatasi — kaynak dosya SHA-256 ozeti roca.pkg ile uyusmuyor")
-                return false
-            }
+        mut rlen: u64 = 0
+        let raw_tmp = sh_read_file_alloc(input_path, &rlen)
+        if raw_tmp == null {
+            puts("Guvenlik Hatasi [R0301] [1:1]: Paket butunluk dogrulamasi icin kaynak dosya okunamadi")
+            return false
+        }
+        let ok_hash = sh_pkg_verify_sha256(raw_tmp, rlen, &mf.expected_sha256[0])
+        free(raw_tmp)
+        if not ok_hash {
+            puts("Guvenlik Hatasi [R0301] [1:1]: Paket butunluk hatasi — kaynak dosya SHA-256 ozeti roca.pkg ile uyusmuyor")
+            return false
         }
     }
     return true
 }
 
-mut g_loaded_names: [64][64]u8
+fn sh_apply_pkg_policy(input_path: *u8, opts: *ShCompileOptions) -> bool {
+    mut dir: [512]u8
+    sh_extract_dir(input_path, &dir[0], 512)
+    mut found: bool = false
+    if not sh_apply_pkg_policy_from_dir(&dir[0], input_path, opts, &found) { return false }
+    if found { return true }
+
+    // Ust dizinde roca.pkg ara (orn. selfhost/src/main.rca -> selfhost/roca.pkg)
+    mut pdir: [512]u8
+    if sh_join_file_path(&dir[0], "..", &pdir[0], 512) {
+        if not sh_apply_pkg_policy_from_dir(&pdir[0], input_path, opts, &found) { return false }
+        if found { return true }
+    }
+    return true
+}
+
+mut g_loaded_names: [256][256]u8
 mut g_loaded_count: u64
 
 fn sh_is_mod_loaded(name: *u8, len: u64) -> bool {
@@ -465,46 +556,67 @@ fn sh_is_mod_loaded(name: *u8, len: u64) -> bool {
     return false
 }
 
-fn sh_mark_mod_loaded(name: *u8, len: u64) {
-    if g_loaded_count >= 64 or len >= 63 { return }
+fn sh_mark_mod_loaded(name: *u8, len: u64) -> bool {
+    if g_loaded_count >= 256 or len >= 255 { return false }
     sh_memcpy(&g_loaded_names[g_loaded_count][0], name, len)
     g_loaded_names[g_loaded_count][len] = 0
     g_loaded_count += 1
+    return true
+}
+
+fn sh_try_load_candidate(cand_path: *u8, out: *ShBuf, depth: i32) -> bool {
+    let saved_len = out.len
+    let saved_ovf = out.overflow
+    let saved_loaded = g_loaded_count
+    if sh_load_with_imports(cand_path, out, depth) { return true }
+    out.len = saved_len
+    out.overflow = saved_ovf
+    g_loaded_count = saved_loaded
+    return false
 }
 
 fn sh_resolve_and_load_mod(dir: *u8, mod_name: *u8, mod_len: u64, out: *ShBuf, depth: i32) -> bool {
+    if not sh_is_valid_mod_name(mod_name, mod_len) { return false }
     mut mpath: [512]u8
     // 1. Ayni dizinde (orn. selfhost/src/mem.rca veya alt dizin)
-    sh_join_mod_path(dir, mod_name, mod_len, &mpath[0], 512)
-    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+    if sh_join_mod_path(dir, mod_name, mod_len, &mpath[0], 512) {
+        if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+    }
 
     // 2. Calisma dizininden nokta->slash yolu (orn. std/core/mem.rca)
     mut rel: [256]u8
-    sh_mod_to_relpath(mod_name, mod_len, &rel[0], 256)
-    if sh_load_with_imports(&rel[0], out, depth) { return true }
+    if not sh_mod_to_relpath(mod_name, mod_len, &rel[0], 256) { return false }
+    if sh_try_load_candidate(&rel[0], out, depth) { return true }
 
     // 3. libs/<mod>/src/lib.rca (orn. rocaui)
-    sh_build_lib_path("libs/", mod_name, mod_len, &mpath[0], 512)
-    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+    if sh_build_lib_path("libs/", mod_name, mod_len, &mpath[0], 512) {
+        if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+    }
 
     // 4. Ust dizinlerde std/ veya libs/ aramasi
-    sh_join_file_path("..", &rel[0], &mpath[0], 512)
-    if sh_load_with_imports(&mpath[0], out, depth) { return true }
-    sh_join_file_path("../..", &rel[0], &mpath[0], 512)
-    if sh_load_with_imports(&mpath[0], out, depth) { return true }
-    sh_build_lib_path("../libs/", mod_name, mod_len, &mpath[0], 512)
-    if sh_load_with_imports(&mpath[0], out, depth) { return true }
-    sh_build_lib_path("../../libs/", mod_name, mod_len, &mpath[0], 512)
-    if sh_load_with_imports(&mpath[0], out, depth) { return true }
+    if sh_join_file_path("..", &rel[0], &mpath[0], 512) {
+        if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+    }
+    if sh_join_file_path("../..", &rel[0], &mpath[0], 512) {
+        if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+    }
+    if sh_build_lib_path("../libs/", mod_name, mod_len, &mpath[0], 512) {
+        if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+    }
+    if sh_build_lib_path("../../libs/", mod_name, mod_len, &mpath[0], 512) {
+        if sh_try_load_candidate(&mpath[0], out, depth) { return true }
+    }
     return false
 }
 
 fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
-    if depth > 16 { return false }
-    let tmp = malloc(262144)
-    if tmp == null { return false }
+    if depth > 32 { return false }
+    let plen = sh_strlen(path)
+    if sh_is_mod_loaded(path, plen) { return true }
     mut tlen: u64 = 0
-    if not sh_read_file(path, tmp, 262144, &tlen) {
+    let tmp = sh_read_file_alloc(path, &tlen)
+    if tmp == null { return false }
+    if not sh_mark_mod_loaded(path, plen) {
         free(tmp)
         return false
     }
@@ -512,6 +624,7 @@ fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
     sh_extract_dir(path, &dir[0], 512)
 
     mut pos: u64 = 0
+    mut in_block_comment: bool = false
     while pos < tlen {
         let line_start = pos
         while pos < tlen and *((tmp as u64 + pos) as *u8) != 10 { pos += 1 }
@@ -520,7 +633,7 @@ fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
         let line_ptr = (tmp as u64 + line_start) as *u8
         let line_len = line_end - line_start
 
-        if line_len > 7 and sh_memcmp(line_ptr, "import ", 7) == 0 {
+        if not in_block_comment and line_len > 7 and sh_memcmp(line_ptr, "import ", 7) == 0 {
             mut mstart: u64 = 7
             while mstart < line_len and *((line_ptr as u64 + mstart) as *u8) == 32 { mstart += 1 }
             mut mend = mstart
@@ -533,27 +646,61 @@ fn sh_load_with_imports(path: *u8, out: *ShBuf, depth: i32) -> bool {
                 }
             }
             let mlen = mend - mstart
-            if mlen > 0 and not sh_is_mod_loaded((line_ptr as u64 + mstart) as *u8, mlen) {
-                sh_mark_mod_loaded((line_ptr as u64 + mstart) as *u8, mlen)
-                if not sh_resolve_and_load_mod(&dir[0], (line_ptr as u64 + mstart) as *u8, mlen, out, depth + 1) {
+            if mlen > 0 {
+                let mptr = (line_ptr as u64 + mstart) as *u8
+                if not sh_is_valid_mod_name(mptr, mlen) {
                     free(tmp)
                     return false
                 }
-                sh_buf_push_u8(out, 10)
+                if not sh_is_mod_loaded(mptr, mlen) {
+                    if not sh_mark_mod_loaded(mptr, mlen) {
+                        free(tmp)
+                        return false
+                    }
+                    if not sh_resolve_and_load_mod(&dir[0], mptr, mlen, out, depth + 1) {
+                        free(tmp)
+                        return false
+                    }
+                    sh_buf_push_u8(out, 10)
+                }
             }
             continue
+        }
+        // Blok yorumu (/* ... */) takibi (satir ici string/yorum basit tarama)
+        mut ci: u64 = 0
+        mut in_str: bool = false
+        while ci < line_len {
+            let cc = *((line_ptr as u64 + ci) as *u8)
+            if in_block_comment {
+                if cc == 42 and ci + 1 < line_len and *((line_ptr as u64 + ci + 1) as *u8) == 47 {
+                    in_block_comment = false
+                    ci += 2
+                    continue
+                }
+            } elif in_str {
+                if cc == 92 and ci + 1 < line_len { ci += 2; continue }
+                if cc == 34 { in_str = false }
+            } else {
+                if cc == 34 { in_str = true }
+                elif cc == 47 and ci + 1 < line_len {
+                    let nc = *((line_ptr as u64 + ci + 1) as *u8)
+                    if nc == 47 { break } // '//'
+                    if nc == 42 { in_block_comment = true; ci += 2; continue } // '/*'
+                }
+            }
+            ci += 1
         }
         sh_buf_push_bytes(out, line_ptr, line_len)
         sh_buf_push_u8(out, 10)
     }
     free(tmp)
-    return true
+    return not out.overflow
 }
 
 fn sh_print_help() {
     puts("Roca Self-Host Derleyici v0.2.0 (Saf Roca, 0 C Kodu)")
     puts("Kullanim:")
-    puts("  roca build <dosya.rca> [-o cikti] [--target host|arctian-x64|arctian-arm64|linux-x64|win-x64]")
+    puts("  roca build <dosya.rca> [-o cikti] [--target host|arctian-x64|arctian-arm64|linux-x64|linux-arm64|win-x64]")
     puts("                         [--emit-bin] [--forbid-unsafe] [--strict-proof]")
     puts("                         [--no-canary|--freestanding] [--legacy-unsafe] [--no-safety] [-O0|-O1|-O2]")
     puts("  roca check <dosya.rca> [--forbid-unsafe] [--strict-proof] [--legacy-unsafe] [--no-safety]")
@@ -565,7 +712,7 @@ fn sh_print_help() {
 mut g_arena: [4194304]u8
 mut g_code_scratch: [2097152]u8
 mut g_out_buf: [4194304]u8
-mut g_src_buf: [1048576]u8
+mut g_src_buf: [4194304]u8
 
 fn sh_self_test_v02_security() -> i64 {
     // 5. Guvenli sinir ihlali: unsafe disinda ham pointer dereferansi reddedilmeli
@@ -625,7 +772,7 @@ fn sh_self_test() -> i64 {
     if res_x64.out_len < 64 { return 23 }
     if g_out_buf[0] != (0x7F as u8) or g_out_buf[1] != 69 or g_out_buf[2] != 76 or g_out_buf[3] != 70 { return 24 }
     if g_out_buf[4] != 2 or g_out_buf[18] != 62 { return 25 }
-    if g_out_buf[60] != 11 { return 26 }
+    if g_out_buf[60] != 12 { return 26 }
 
     // 2. x86_64 PE/COFF (.obj) testi
     mut res_coff: ShCompileResult
@@ -641,7 +788,7 @@ fn sh_self_test() -> i64 {
     }
     if res_a64.out_len < 64 { return 31 }
     if g_out_buf[0] != (0x7F as u8) or g_out_buf[18] != 183 { return 32 }
-    if g_out_buf[60] != 10 { return 33 }
+    if g_out_buf[60] != 11 { return 33 }
 
     // 4. Guvenlik analizi testi: sabit sifira bolme yakalanmali
     let bad_div = "fn main() -> i64 {\n    let x = 10 / 0\n    return x\n}\n"
@@ -659,12 +806,14 @@ fn sh_self_test() -> i64 {
 
 fn sh_cmd_hash(path: *u8) -> i64 {
     mut flen: u64 = 0
-    if not sh_read_file(path, &g_src_buf[0], 1048576, &flen) {
+    let fbuf = sh_read_file_alloc(path, &flen)
+    if fbuf == null {
         puts("Hata: Dosya okunamadi")
         return 1
     }
     mut hex: [65]u8
-    sh_sha256_hex(&g_src_buf[0], flen, &hex[0])
+    sh_sha256_hex(fbuf, flen, &hex[0])
+    free(fbuf)
     puts(&hex[0])
     return 0
 }
@@ -708,18 +857,29 @@ fn main(argc: i32, argv: **u8) -> i64 {
     mut i: i32 = 2
     while i < argc {
         let arg = *((argv as u64 + (i as u64) * 8) as **u8)
-        if sh_streq(arg, "-o") and i + 1 < argc {
+        if sh_streq(arg, "-o") {
+            if i + 1 >= argc {
+                puts("Hata: -o secenegi cikti dosya adi gerektirir")
+                return 1
+            }
             i += 1
             output_path = *((argv as u64 + (i as u64) * 8) as **u8)
-        } elif sh_streq(arg, "--target") and i + 1 < argc {
+        } elif sh_streq(arg, "--target") {
+            if i + 1 >= argc {
+                puts("Hata: --target secenegi hedef adi gerektirir")
+                return 1
+            }
             i += 1
             let tv = *((argv as u64 + (i as u64) * 8) as **u8)
-            if sh_streq(tv, "arctian-x64") or sh_streq(tv, "linux-x64") {
+            if sh_streq(tv, "arctian-x64") or sh_streq(tv, "linux-x64") or sh_streq(tv, "host") {
                 opts.target = TARGET_X64_ELF64 as i64
             } elif sh_streq(tv, "arctian-arm64") or sh_streq(tv, "linux-arm64") {
                 opts.target = TARGET_ARM64_ELF64 as i64
-            } elif sh_streq(tv, "win-x64") or sh_streq(tv, "host") {
+            } elif sh_streq(tv, "win-x64") {
                 opts.target = TARGET_X64_COFF as i64
+            } else {
+                puts("Hata: Bilinmeyen hedef (--target host|linux-x64|arctian-x64|linux-arm64|arctian-arm64|win-x64)")
+                return 1
             }
         } elif sh_streq(arg, "--emit-bin") {
             emit_bin = true
@@ -741,6 +901,9 @@ fn main(argc: i32, argv: **u8) -> i64 {
             opts.opt_level = 2
         } elif sh_streq(arg, "-c") {
             opts.target = opts.target
+        } elif *arg == 45 { // '-' ile baslayan bilinmeyen bayrak
+            puts("Hata: Bilinmeyen secenek bayragi")
+            return 1
         } else {
             input_path = arg
         }
@@ -765,13 +928,13 @@ fn main(argc: i32, argv: **u8) -> i64 {
 
     g_loaded_count = 0
     mut src_buf_obj: ShBuf
-    sh_buf_init(&src_buf_obj, &g_src_buf[0], 1048576)
-    if not sh_load_with_imports(input_path, &src_buf_obj, 0) {
-        puts("Hata: Dosya veya import okunamadi")
+    sh_buf_init(&src_buf_obj, &g_src_buf[0], 4194303)
+    if not sh_load_with_imports(input_path, &src_buf_obj, 0) or src_buf_obj.overflow {
+        puts("Hata: Dosya veya import okunamadi (veya 4 MB kaynak siniri asildi)")
         return 1
     }
-    sh_buf_push_u8(&src_buf_obj, 0)
-    let src_len = src_buf_obj.len - 1
+    g_src_buf[src_buf_obj.len] = 0
+    let src_len = src_buf_obj.len
 
     mut arena_cap: u64 = 536870912
     let arena_ptr = malloc(arena_cap)

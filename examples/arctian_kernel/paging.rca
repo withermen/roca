@@ -126,7 +126,7 @@ pub fn paging_map_page(va: u64, pa: u64, flags: u64) -> i32 {
     }
 
     let pt = pt_phys as *u64
-    pt[i1] = (pa & PTE_ADDR_MASK) | (flags & 0xFFF) | PTE_PRESENT
+    pt[i1] = (pa & PTE_ADDR_MASK) | (flags & 0x8000000000000FFF) | PTE_PRESENT
     invlpg(va)
     return 0
 }

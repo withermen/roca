@@ -1,10 +1,12 @@
 // Roca Standart Cekirdek Kutuphanesi - Bellek Islemleri (Freestanding)
 
 pub fn mem_copy(dst: *u8, src: *u8, n: usize) -> *u8 {
-    let mut i: usize = 0
-    while i < n {
-        dst[i] = src[i]
-        i += 1
+    unsafe {
+        let mut i: usize = 0
+        while i < n {
+            dst[i] = src[i]
+            i += 1
+        }
     }
     return dst
 }
@@ -15,27 +17,31 @@ pub fn mem_move(dst: *u8, src: *u8, n: usize) -> *u8 {
     if d_addr == s_addr or n == 0 {
         return dst
     }
-    if d_addr < s_addr or d_addr >= s_addr + (n as u64) {
-        let mut i: usize = 0
-        while i < n {
-            dst[i] = src[i]
-            i += 1
-        }
-    } else {
-        let mut i: usize = n
-        while i > 0 {
-            i -= 1
-            dst[i] = src[i]
+    unsafe {
+        if d_addr < s_addr or (d_addr - s_addr) >= (n as u64) {
+            let mut i: usize = 0
+            while i < n {
+                dst[i] = src[i]
+                i += 1
+            }
+        } else {
+            let mut i: usize = n
+            while i > 0 {
+                i -= 1
+                dst[i] = src[i]
+            }
         }
     }
     return dst
 }
 
 pub fn mem_set(dst: *u8, val: u8, n: usize) -> *u8 {
-    let mut i: usize = 0
-    while i < n {
-        dst[i] = val
-        i += 1
+    unsafe {
+        let mut i: usize = 0
+        while i < n {
+            dst[i] = val
+            i += 1
+        }
     }
     return dst
 }
@@ -45,12 +51,14 @@ pub fn mem_zero(dst: *u8, n: usize) -> *u8 {
 }
 
 pub fn mem_cmp(a: *u8, b: *u8, n: usize) -> i64 {
-    let mut i: usize = 0
-    while i < n {
-        if a[i] != b[i] {
-            return (a[i] as i64) - (b[i] as i64)
+    unsafe {
+        let mut i: usize = 0
+        while i < n {
+            if a[i] != b[i] {
+                return (a[i] as i64) - (b[i] as i64)
+            }
+            i += 1
         }
-        i += 1
     }
     return 0
 }
